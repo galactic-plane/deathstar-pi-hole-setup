@@ -912,7 +912,7 @@ ds_security_next_steps() {
     fi
     if ! _dss_scheduled 'suricata-update'; then
         _dsh_warn "Suricata loads its rules once - no cron job runs suricata-update, so they go stale (the live Pi updates them daily at 04:00)"
-        _dsh_fix "Add it with 'crontab -e' (cron reloads the rules for you): 0 4 * * * cd ${dir} && docker compose exec -T suricata suricata-update"
+        _dsh_fix "Add it with 'crontab -e' (suricata-update reloads the rules itself): 0 4 * * * cd ${dir} && docker compose exec -T suricata suricata-update"
     fi
     if ! _dss_scheduled 'suricata-log-rotate|eve\.json'; then
         _dsh_warn "Nothing rotates ${dir}/suricata/log/eve.json, so it grows without limit (the live Pi rotates it daily at 04:30)"
