@@ -1,0 +1,150 @@
+# Death Star Pi - security services for the internet-monitoring stack
+#
+# Template shipped by deathstar-pi-hole-setup (lib/security_stack.sh).
+#
+# The live Pi's ~/internet-monitoring/docker-compose.yml defines these five
+# services by hand. A fresh install gets the upstream internet-pi compose file,
+# which does not, so the setup renders the services that are MISSING from the
+# base file into ~/internet-monitoring/docker-compose.override.yml. Compose
+# merges that file automatically, so the playbook-owned base file is never
+# edited. A service the base file already defines is never touched.
+#
+# Services: unbound, suricata, ntopng, alertmanager, ntfy
+#
+# Rules the renderer relies on - keep them when editing:
+#   * top-level keys at column 0, service names at two spaces
+#   * a named volume is rendered with the service whose name prefixes it
+#     (ntopng_data and ntopng_redis belong to ntopng)
+#
+# Validate: docker compose -f docker-compose.security.yml config -q
+
+volumes:
+  suricata_etc: {}
+  suricata_lib: {}
+  suricata_log: {}
+  ntopng_data: {}
+  ntopng_redis: {}
+  alertmanager_data: {}
+  ntfy_cache: {}
+
+networks:
+  back-tier:
+    name: internet-monitoring-back-tier
+
+services:
+  # Recursive DNS resolver with DNSSEC. Pi-hole's only upstream (unbound#5335).
+  # Published on loopback only; Pi-hole reaches it over back-tier.
+  unbound:
+    image: mvance/unbound-rpi:1.22.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+    ports:
+      - "127.0.0.1:5335:5335/tcp"
+      - "127.0.0.1:5335:5335/udp"
+    # The image's own check queries port 53; Unbound listens on 5335
+    healthcheck:
+      test: ["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - back-tier
+
+  # Network IDS (detection only). Needs the host network to see the Pi's
+  # interface. Rules come from suricata-update (ET Open); the setup loads them
+  # once, see ds_suricata_ensure_rules.
+  suricata:
+    image: jasonish/suricata:8.0
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    command: ["-i", "${DS_CAPTURE_IFACE:-eth0}"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - suricata_etc:/etc/suricata
+      - suricata_lib:/var/lib/suricata
+      - suricata_log:/var/log/suricata
+    tmpfs:
+      - /var/run/suricata
+
+  # Traffic analysis, built locally from ./ntopng (Dockerfile + the three ntop
+  # .debs). There is no registry image: never `docker compose pull` this one.
+  # UI on 127.0.0.1:3000 only; it sees traffic to and from the Pi plus
+  # broadcasts, because the Pi is not the network gateway.
+  ntopng:
+    build:
+      context: ./ntopng
+      dockerfile: Dockerfile
+    image: ntopng-arm64:7.1
+    pull_policy: never
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    command:
+      - "-i"
+      - "${DS_CAPTURE_IFACE:-eth0}"
+      - "-w"
+      - "127.0.0.1:3000"
+      - "-r"
+      - "127.0.0.1:6380"
+      - "-d"
+      - "/var/lib/ntopng"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ntopng_data:/var/lib/ntopng
+      - ntopng_redis:/var/lib/redis
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Alert routing: Prometheus -> Alertmanager -> ntfy. Loopback only.
+  alertmanager:
+    image: prom/alertmanager:latest
+    restart: always
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - back-tier
+
+  # Push notifications. Alertmanager posts to topic deathstar-alerts; phones
+  # subscribe to http://<pi>:8085/deathstar-alerts.
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    restart: always
+    command: ["serve"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
+      - ntfy_cache:/var/cache/ntfy
+    ports:
+      - "8085:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    networks:
+      - back-tier

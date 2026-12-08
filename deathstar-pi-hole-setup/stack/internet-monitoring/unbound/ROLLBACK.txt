@@ -1,0 +1,72 @@
+Unbound rollback notes
+======================
+
+Config (live):   ~/internet-monitoring/unbound/unbound.conf
+Config (repo):   deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf
+Container:       internet-monitoring-unbound-1   (image mvance/unbound-rpi:1.22.0)
+Listens on:      port 5335 (Docker network name "unbound"; host 127.0.0.1:5335)
+Used by:         Pi-hole, as its only upstream resolver
+
+Current tuning (fixed 2026-12-07)
+---------------------------------
+  tcp-idle-timeout: 300000     # MILLISECONDS (= 5 minutes)
+  incoming-num-tcp: 100
+
+The earlier value "tcp-idle-timeout: 300" was a units error: Unbound reads the
+number as milliseconds, so it meant 300 ms (not 300 seconds). It caused about
+900 TCP warnings a day. Never go back to 300.
+
+Unbound 1.22 caps tcp-idle-timeout at 120000 ms (2 minutes), so 300000 is
+accepted but 120000 is what is applied. To see the applied value:
+  docker exec internet-monitoring-unbound-1 \
+      unbound-checkconf -o tcp-idle-timeout /opt/unbound/etc/unbound/unbound.conf
+
+Before changing the config
+--------------------------
+  cd ~/internet-monitoring
+  cp unbound/unbound.conf unbound/unbound.conf.bak-$(date +%Y%m%d)
+
+Validate a config, then restart
+-------------------------------
+A throwaway container has no DNSSEC trust anchor yet (the image creates it when
+Unbound starts), so create one first. unbound-anchor exits 1 when it creates the
+file - that is normal, hence the ";" instead of "&&".
+
+  cd ~/internet-monitoring
+  docker compose run --rm --no-deps --entrypoint sh unbound -c \
+      'mkdir -p /opt/unbound/etc/unbound/var; unbound-anchor -a /opt/unbound/etc/unbound/var/root.key; unbound-checkconf /opt/unbound/etc/unbound/unbound.conf'
+  # "unbound-checkconf: no errors in ..." means it is safe to restart:
+  docker compose up -d --force-recreate unbound
+
+Recreate (not just "restart"): the config is a single-file bind mount, and an
+editor that replaces the file leaves a running container looking at the old
+copy. update.sh runs the same validation and recreates Unbound for you.
+
+Roll back to a backup
+---------------------
+  cd ~/internet-monitoring
+  ls unbound/unbound.conf.bak-*
+  cp unbound/unbound.conf.bak-YYYYMMDD unbound/unbound.conf
+  # validate (command above), then:
+  docker compose up -d --force-recreate unbound
+
+Known good backups on the live Pi: unbound.conf.bak-20261207 and
+unbound.conf.bak-20261207b (the .bak files are git-ignored on purpose).
+
+Verify afterwards
+-----------------
+  dig @127.0.0.1 -p 5335 cloudflare.com +short          # answers
+  dig @127.0.0.1 -p 5335 dnssec-failed.org              # SERVFAIL (DNSSEC works)
+  docker logs --since 10m internet-monitoring-unbound-1 | grep -ci warning
+  ./status.sh                                           # Unbound checks pass
+
+If Unbound cannot be fixed quickly
+----------------------------------
+Pi-hole stops resolving when its only upstream is down. To restore DNS for the
+whole network at once, point Pi-hole at public resolvers, then fix Unbound:
+
+  docker exec pihole pihole-FTL --config dns.upstreams '["1.1.1.1","1.0.0.1"]'
+
+and later point it back:
+
+  docker exec pihole pihole-FTL --config dns.upstreams '["unbound#5335"]'

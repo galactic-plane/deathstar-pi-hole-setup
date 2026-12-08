@@ -1,0 +1,18 @@
+global:
+  resolve_timeout: 5m
+
+# Every alert goes to one receiver: the ntfy topic deathstar-alerts.
+route:
+  receiver: ntfy
+  group_by: ["alertname", "instance"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: ntfy
+    webhook_configs:
+      # ntfy's built-in "alertmanager" template turns the webhook JSON into a
+      # readable notification (title, severity, resolved state).
+      - url: "http://ntfy:80/deathstar-alerts?template=alertmanager"
+        send_resolved: true
