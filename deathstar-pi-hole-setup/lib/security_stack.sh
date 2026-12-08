@@ -78,6 +78,15 @@ DS_NTOPNG_IMAGE="ntopng-arm64:7.1"
 DS_FING_CONTAINER="${DS_FING_CONTAINER:-FingAgent}"
 DS_FING_IMAGE="${DS_FING_IMAGE:-fing/fing-agent:latest}"
 
+# Container name of the Unbound service (Compose project "internet-monitoring")
+DS_UNBOUND_CONTAINER="${DS_UNBOUND_CONTAINER:-internet-monitoring-unbound-1}"
+
+# Host port ntfy is published on. ntfy has no login, so the compose template
+# binds it to the Pi's tailnet address, never to all interfaces: the address is
+# NTFY_BIND_ADDRESS in ~/internet-monitoring/.env (see ds_security_ensure_ntfy_env;
+# the template's own default is the live Pi's tailnet address, 100.115.237.31).
+DS_NTFY_PORT=8085
+
 # The Bridge is a separate app this repo does not manage. It serves HTTPS on
 # this port, and its firewall rule must survive the UFW reset in setup.sh.
 DS_BRIDGE_PORT="${DS_BRIDGE_PORT:-8443}"
@@ -293,6 +302,37 @@ ds_security_ensure_capture_env() {
     _dsh_ok "Suricata and ntopng will watch ${iface} (change DS_CAPTURE_IFACE in ${dir}/.env to use another interface)"
 }
 
+# The Pi's tailnet IPv4 address; nothing when Tailscale is missing or not connected
+ds_security_tailnet_ip() {
+    local addr=""
+    command -v tailscale >/dev/null 2>&1 || return 0
+    addr=$(tailscale ip -4 2>/dev/null | head -n 1) || addr=""
+    if [[ -z "${addr}" ]] && command -v sudo >/dev/null 2>&1; then
+        addr=$(sudo -n tailscale ip -4 2>/dev/null | head -n 1) || addr=""
+    fi
+    if [[ "${addr}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s' "${addr}"
+    fi
+    return 0
+}
+
+# Store NTFY_BIND_ADDRESS in ~/internet-monitoring/.env unless it is already
+# set: the Pi's tailnet address, or loopback when there is none. ntfy has no
+# login, so it is never published on all interfaces unless you choose that.
+ds_security_ensure_ntfy_env() {
+    local dir addr
+    dir="$(ds_monitoring_dir)"
+    ds_env_read "${dir}" "NTFY_BIND_ADDRESS" >/dev/null && return 0
+    addr="$(ds_security_tailnet_ip)"
+    if [[ -z "${addr}" ]]; then
+        addr="127.0.0.1"
+        _dsh_warn "No Tailscale address found - ntfy is published on 127.0.0.1 only, so phones cannot subscribe yet"
+        _dsh_fix "When Tailscale is up, set NTFY_BIND_ADDRESS to the Pi's tailnet address (tailscale ip -4) in ${dir}/.env, then: cd ${dir} && docker compose up -d ntfy"
+    fi
+    ds_env_write "${dir}" "NTFY_BIND_ADDRESS" "${addr}" || return 1
+    _dsh_ok "ntfy will be published on ${addr}:${DS_NTFY_PORT} only (change NTFY_BIND_ADDRESS in ${dir}/.env to use another address)"
+}
+
 #-------------------------------------------------------------------------------
 # Function: ds_security_ensure_override
 # Makes docker-compose.override.yml define exactly the security services the
@@ -333,6 +373,7 @@ ds_security_ensure_override() {
     fi
 
     printf '%s\n' "${missing[@]}" | grep -qxE 'suricata|ntopng' && { ds_security_ensure_capture_env || return 1; }
+    printf '%s\n' "${missing[@]}" | grep -qx ntfy && { ds_security_ensure_ntfy_env || return 1; }
 
     tmp=$(mktemp) || return 1
     if ! ds_security_render_override "${tmp}" "${missing[@]}"; then
@@ -735,18 +776,47 @@ ds_pihole_upstream_uses_unbound() {
     [[ "${upstreams}" == *"5335"* ]]
 }
 
+# The "address:port" ntfy is published on, read from its container (empty when
+# it is not running or publishes nothing)
+ds_security_ntfy_binding() {
+    local cid
+    cid=$(_dss_compose ps -q ntfy 2>/dev/null | head -n 1)
+    [[ -n "${cid}" ]] || return 0
+    _dsh_docker port "${cid}" 80/tcp 2>/dev/null | head -n 1
+}
+
+# http://address:port that ntfy answers on, for the access URLs the scripts
+# print. $1 is the host name to show when ntfy is published on every interface.
+# Nothing when it is not running or publishes no port.
+ds_security_ntfy_url() {
+    local binding host
+    binding="$(ds_security_ntfy_binding)"
+    [[ -n "${binding}" ]] || return 0
+    host="${binding%:*}"
+    case "${host}" in
+        0.0.0.0 | "[::]" | "::") host="${1:-localhost}" ;;
+        *) ;;
+    esac
+    printf 'http://%s:%s' "${host}" "${binding##*:}"
+}
+
 # What to do by hand after the install (Pi-hole's DNS is never changed for you)
 ds_security_next_steps() {
-    local rc=0
+    local rc=0 ntfy_url
     ds_pihole_upstream_uses_unbound || rc=$?
     if [[ "${rc}" -eq 1 ]]; then
         _dsh_warn "Pi-hole is not using Unbound yet (its upstreams: $(_dsh_docker exec pihole pihole-FTL --config dns.upstreams 2>/dev/null))"
-        _dsh_fix "Check Unbound answers: dig @127.0.0.1 -p 5335 cloudflare.com +short"
+        _dsh_fix "Check that Unbound answers (it publishes no port, so ask it inside its container): docker exec ${DS_UNBOUND_CONTAINER} drill -p 5335 @127.0.0.1 cloudflare.com"
         _dsh_fix "Then switch Pi-hole over: docker exec pihole pihole-FTL --config dns.upstreams '[\"unbound#5335\"]'"
         _dsh_fix "Pi-hole looks up the name 'unbound' when it starts - run 'docker restart pihole' after Unbound is recreated"
     fi
     _dsh_info "ntopng listens on 127.0.0.1:3000 only - from your computer run 'ssh -L 3000:127.0.0.1:3000 <user>@<pi>', open http://127.0.0.1:3000 and set the admin password at first login"
-    _dsh_info "ntfy: subscribe to topic deathstar-alerts at http://<pi>:8085"
+    ntfy_url="$(ds_security_ntfy_url "<pi>")"
+    if [[ -n "${ntfy_url}" ]]; then
+        _dsh_info "ntfy: subscribe to topic deathstar-alerts at ${ntfy_url}/deathstar-alerts (published on that address only, no login - from the tailnet)"
+    else
+        _dsh_info "ntfy is not published yet - once it runs, subscribe to topic deathstar-alerts on the Pi's tailnet address, port ${DS_NTFY_PORT}"
+    fi
 }
 
 # After an update that replaced the Unbound container. Pi-hole looks up the

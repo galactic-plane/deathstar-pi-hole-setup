@@ -2370,10 +2370,13 @@ console.print(panel)
     fi
     
     # Get Pi's IP address for service URLs
-    local pi_ip
+    local pi_ip ntfy_url=""
     pi_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     if [[ -z "${pi_ip}" ]]; then
         pi_ip="<YOUR_PI_IP>"
+    fi
+    if [[ "${ENABLE_MONITORING}" == "Y" ]]; then
+        ntfy_url="$(ds_security_ntfy_url "${pi_ip}")"
     fi
     
     echo -e "${CYAN}Services Installed:${NC}"
@@ -2394,11 +2397,11 @@ console.print(panel)
         echo -e "    └ Prometheus: ${BLUE}http://${DS_NEW_HOSTNAME}:${DS_PROMETHEUS_PORT}${NC}"
         echo -e "    └ Alternative: ${BLUE}http://${pi_ip}:${DS_PROMETHEUS_PORT}${NC}"
         echo -e "  ${GREEN}✓${NC} Security services (in the monitoring stack)"
-        echo -e "    └ Unbound: recursive DNS resolver on 127.0.0.1:5335"
+        echo -e "    └ Unbound: recursive DNS resolver on port 5335, inside Docker only (Pi-hole can reach it, nothing else)"
         echo -e "    └ Suricata: network intrusion detection (alerts only, nothing is blocked)"
         echo -e "    └ ntopng: traffic analysis, ${BLUE}http://127.0.0.1:3000${NC} on the Pi itself"
         echo -e "    └ Alertmanager: ${BLUE}http://127.0.0.1:9093${NC} on the Pi itself, sends alerts to ntfy"
-        echo -e "    └ ntfy: push notifications, topic deathstar-alerts, ${BLUE}http://${pi_ip}:8085${NC}"
+        echo -e "    └ ntfy: push notifications, topic deathstar-alerts, ${BLUE}${ntfy_url:-<not published yet>}${NC} (no login - published on one address only)"
     fi
     
     [[ "${ENABLE_SHELLY}" == "Y" ]] && echo -e "  ${GREEN}✓${NC} Shelly plug monitoring"

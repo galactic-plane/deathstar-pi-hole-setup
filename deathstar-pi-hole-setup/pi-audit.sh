@@ -51,7 +51,10 @@ PROMETHEUS_PORT="${DS_AUDIT_PROMETHEUS_PORT:-9090}"
 GRAFANA_PORT="${DS_AUDIT_GRAFANA_PORT:-3030}"
 NTOPNG_URL="http://127.0.0.1:3000"
 ALERTMANAGER_URL="http://127.0.0.1:9093"
-NTFY_URL="http://127.0.0.1:8085"
+# Unbound publishes no host port and ntfy is published on the Pi's tailnet
+# address, so neither has a fixed URL here: see check_unbound and check_ntfy.
+UNBOUND_PORT=5335
+NTFY_CONTAINER_PORT=80
 FING_CONTAINER="FingAgent"
 FING_URL="${DS_AUDIT_FING_URL:-http://127.0.0.1:49090}"
 BRIDGE_DIR="${DS_AUDIT_BRIDGE_DIR:-${HOME}/network-dashboard}"
@@ -249,6 +252,51 @@ loopback_only() {
         esac
     done <<<"${addrs}"
     return 0
+}
+
+# The host bindings a container publishes for TCP, one "address:port" per line
+# (nothing when it publishes no port). Asks Docker, so it holds for any address
+# the port was published on: loopback, one interface, or all of them.
+published_bindings() {
+    local out line
+    have docker || return 0
+    out=$(timeout 10 docker port "$1" 2>/dev/null) || out=""
+    while IFS= read -r line; do
+        if [[ "${line}" == *"/tcp -> "* ]]; then
+            printf '%s\n' "${line#*"/tcp -> "}"
+        fi
+    done <<<"${out}"
+}
+
+# How far the "address:port" lines in $1 reach: all (every interface), address
+# (one address other than loopback), loopback, or none
+bindings_scope() {
+    local binding host scope="none"
+    while IFS= read -r binding; do
+        [[ -n "${binding}" ]] || continue
+        host="${binding%:*}"
+        case "${host}" in
+            0.0.0.0 | "[::]") scope="all" ;;
+            127.* | "[::1]") [[ "${scope}" == "none" ]] && scope="loopback" ;;
+            *) [[ "${scope}" == "all" ]] || scope="address" ;;
+        esac
+    done <<<"$1"
+    printf '%s' "${scope}"
+}
+
+# A URL that reaches the first "address:port" line in $1 from the Pi itself
+# (a port bound to every interface also answers on loopback)
+binding_url() {
+    local binding="${1%%$'\n'*}" host port
+    [[ -n "${binding}" ]] || return 1
+    host="${binding%:*}"
+    port="${binding##*:}"
+    case "${host}" in
+        0.0.0.0) host="127.0.0.1" ;;
+        "[::]") host="[::1]" ;;
+        *) ;;
+    esac
+    printf 'http://%s:%s' "${host}" "${port}"
 }
 
 load_containers() {
@@ -480,7 +528,7 @@ check_monitoring() {
 # Security services
 #===============================================================================
 check_unbound() {
-    local out rc last value tcp_conns answer ad_re logs log_lines
+    local out rc last value tcp_conns answer ad_re logs log_lines bindings
     section "Unbound"
     check_container unbound "Unbound" || return 0
 
@@ -498,8 +546,8 @@ check_unbound() {
     value="${value//[[:space:]]/}"
     if [[ "${value}" =~ ^[0-9]+$ ]]; then
         if ((value < 1000)); then
-            warn "Unbound tcp-idle-timeout is ${value} - the unit is milliseconds, so this is under one second (the tuned value is 300000, 5 minutes)"
-            fix "Set tcp-idle-timeout: 300000 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
+            warn "Unbound tcp-idle-timeout is ${value} - the unit is milliseconds, so this is under one second (the tuned value is 120000, 2 minutes)"
+            fix "Set tcp-idle-timeout: 120000 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
         else
             pass "Unbound tcp-idle-timeout is ${value} ms ($((value / 1000)) s)"
         fi
@@ -518,15 +566,15 @@ check_unbound() {
         fi
     fi
 
-    if have dig; then
-        answer=$(timeout 10 dig @127.0.0.1 -p 5335 +time=3 +tries=1 +dnssec cloudflare.com A 2>&1)
-    else
-        answer=$(timeout 15 docker exec "${C_NAME}" drill -p 5335 -D @127.0.0.1 cloudflare.com A 2>&1)
-    fi
-    # dig prints "flags: qr rd ra ad;" and drill "flags: qr rd ra ad ;"
+    # Unbound publishes no host port: only containers on its Docker network (Pi-hole) can reach
+    # it, so it is asked from inside its own container, as its healthcheck does
+    answer=$(timeout 15 docker exec "${C_NAME}" drill -p "${UNBOUND_PORT}" -D @127.0.0.1 cloudflare.com A 2>&1)
+    # drill prints "flags: qr rd ra ad ;" when the answer was DNSSEC-validated
     ad_re='flags:[^;]*[[:space:]]ad([[:space:];]|$)'
-    if [[ "${answer}" == *NOERROR* && "${answer}" =~ [[:space:]]IN[[:space:]]+A[[:space:]] ]]; then
-        pass "Unbound resolves names (127.0.0.1:5335)"
+    if [[ "${answer}" == *"executable file not found"* ]]; then
+        note "Could not ask Unbound: its container has no drill command"
+    elif [[ "${answer}" == *NOERROR* && "${answer}" =~ [[:space:]]IN[[:space:]]+A[[:space:]] ]]; then
+        pass "Unbound resolves names (asked inside its container, port ${UNBOUND_PORT})"
         if [[ "${answer}" =~ ${ad_re} ]]; then
             pass "Unbound validates DNSSEC (answer carries the ad flag)"
         else
@@ -534,9 +582,19 @@ check_unbound() {
             fix "cd ~/internet-monitoring && docker compose logs --tail 50 unbound"
         fi
     else
-        fail "Unbound does not resolve names on 127.0.0.1:5335"
-        fix "cd ~/internet-monitoring && docker compose logs --tail 50 unbound"
+        fail "Unbound does not resolve names (asked inside its container on port ${UNBOUND_PORT})"
+        fix "docker exec ${C_NAME} drill -p ${UNBOUND_PORT} @127.0.0.1 cloudflare.com (the container's own healthcheck), then docker logs --tail 50 ${C_NAME}"
     fi
+
+    bindings=$(published_bindings "${C_NAME}")
+    case "$(bindings_scope "${bindings}")" in
+        none) pass "Unbound publishes no port - only Pi-hole, on the same Docker network, can reach it" ;;
+        loopback) note "Unbound is published on ${bindings//$'\n'/, } - harmless, but the live Pi publishes nothing" ;;
+        *)
+            warn "Unbound is published on ${bindings//$'\n'/, } - other hosts can query it; the live Pi publishes nothing"
+            fix "Remove the ports: lines of the unbound service in ~/internet-monitoring/docker-compose.yml, then docker compose up -d unbound"
+            ;;
+    esac
 
     logs=$(timeout 20 docker logs --since 1h "${C_NAME}" 2>&1) || logs=""
     log_lines=$(grep -ciE 'warn|error|fail' <<<"${logs}") || log_lines=0
@@ -666,17 +724,42 @@ check_alertmanager() {
 }
 
 check_ntfy() {
-    local body
+    local bindings scope where url body
     section "ntfy"
     check_container ntfy "ntfy" || return 0
 
-    body=$(http_body "${NTFY_URL}/v1/health")
-    if [[ "${body}" =~ \"healthy\"[[:space:]]*:[[:space:]]*true ]]; then
-        pass "ntfy answers on port 8085 and is healthy"
+    # ntfy is published on one address (the Pi's tailnet address on the live Pi), not on
+    # loopback: ask Docker where, and fall back to its own container when it publishes nothing
+    bindings=$(published_bindings "${C_NAME}")
+    scope=$(bindings_scope "${bindings}")
+    if [[ -n "${bindings}" ]]; then
+        where="${bindings//$'\n'/, }"
+        url=$(binding_url "${bindings}")
+        body=$(http_body "${url}/v1/health")
     else
-        fail "ntfy does not answer on port 8085"
+        where="inside its container, no published port"
+        body=$(timeout 15 docker exec "${C_NAME}" wget -q -O - "http://127.0.0.1:${NTFY_CONTAINER_PORT}/v1/health" 2>/dev/null) || body=""
+    fi
+    if [[ "${body}" =~ \"healthy\"[[:space:]]*:[[:space:]]*true ]]; then
+        pass "ntfy answers and is healthy (${where})"
+    else
+        fail "ntfy does not answer (${where})"
         fix "cd ~/internet-monitoring && docker compose logs --tail 50 ntfy"
     fi
+
+    # ntfy has no login: the address it is published on is the only access control
+    case "${scope}" in
+        none)
+            warn "ntfy publishes no port - phones and other devices cannot subscribe to it"
+            fix "Publish it on the Pi's tailnet address (NTFY_BIND_ADDRESS in ~/internet-monitoring/.env), then docker compose up -d ntfy"
+            ;;
+        all)
+            warn "ntfy is published on all interfaces (${where}) and has no login - the live Pi binds its tailnet address only"
+            fix "Bind the tailnet address in ntfy's ports: line (NTFY_BIND_ADDRESS in ~/internet-monitoring/.env), then docker compose up -d ntfy"
+            ;;
+        loopback) note "ntfy is published on ${where} only - other devices cannot subscribe to it" ;;
+        *) pass "ntfy is published on ${where} only, not on all interfaces" ;;
+    esac
 }
 
 check_security_services() {

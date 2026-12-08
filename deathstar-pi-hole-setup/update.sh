@@ -527,9 +527,12 @@ cleanup_docker() {
     print_status "🧹 Cleaning up unused Docker resources..."
     
     # Remove unused images only. Images used by any container, running or not,
-    # are kept - including the locally built ntopng image, which cannot be
-    # pulled back. (docker system prune would also delete any stopped
-    # containers and unused networks, including ones you stopped on purpose.)
+    # are kept - including the locally built ntopng image. That image is in no
+    # registry, so it cannot be pulled back, but it can be rebuilt from its
+    # Dockerfile (docker compose build ntopng in ~/internet-monitoring, which
+    # the monitoring update above does on every run). (docker system prune
+    # would also delete any stopped containers and unused networks, including
+    # ones you stopped on purpose.)
     if docker image prune --all -f; then
         print_success "✅ Cleaned up unused Docker images"
     else
@@ -779,7 +782,7 @@ check_non_docker_updates() {
 
 # Main update function
 main() {
-    local attention_item
+    local attention_item ntfy_url
 
     # Start performance monitoring for entire script
     log_performance_start "update_total"
@@ -949,12 +952,15 @@ main() {
             echo
         fi
         
+        # Clean up unused Docker resources. This runs BEFORE the Fing pull: a
+        # Fing image that was just pulled is not used by any container yet (the
+        # agent is recreated by hand), so a cleanup after the pull would delete
+        # the update again.
+        cleanup_docker
+
         # Fing agent (started with docker run, outside the compose projects)
         update_fing_agent
         echo
-
-        # Clean up unused Docker resources
-        cleanup_docker
         
         # Refresh PADD installation
         refresh_padd
@@ -1077,7 +1083,10 @@ main() {
     if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
         echo -e "  📊 Grafana:        http://${NEW_HOSTNAME}:${GRAFANA_PORT}"
         echo -e "  📈 Prometheus:     http://${NEW_HOSTNAME}:${PROMETHEUS_PORT}"
-        echo -e "  🔔 ntfy:           http://${NEW_HOSTNAME}:8085"
+        ntfy_url="$(ds_security_ntfy_url "${NEW_HOSTNAME}")"
+        if [[ -n "${ntfy_url}" ]]; then
+            echo -e "  🔔 ntfy:           ${ntfy_url}  (no login - published on this address only)"
+        fi
         echo -e "  🌐 ntopng:         http://127.0.0.1:3000 (only on the Pi - use ssh -L 3000:127.0.0.1:3000)"
     fi
     echo

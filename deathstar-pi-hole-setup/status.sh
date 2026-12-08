@@ -228,6 +228,14 @@ check_port() {
     fi
 }
 
+# Function to print the local address the first TCP listener on a port is bound
+# to (nothing if there is none). A Docker-published port shows the address it
+# was published on, e.g. ntfy on the Pi's tailnet IP.
+listen_address() {
+    local port="$1"
+    ss -H -ltn "sport = :${port}" 2>/dev/null | awk 'NR == 1 { sub(/:[0-9]+$/, "", $4); print $4 }'
+}
+
 # Function to test HTTP endpoint
 test_http_endpoint() {
     local url="$1"
@@ -1284,6 +1292,7 @@ check_logs() {
 
 # Function to show access URLs
 show_access_info() {
+    local ntfy_addr
     print_separator
     echo -e "${BLUE}🔗 ACCESS INFORMATION${NC}"
     print_separator
@@ -1318,7 +1327,15 @@ show_access_info() {
     
     # Security services and the Bridge: shown only when something listens
     if check_port 8085; then
-        echo -e "  🔔 ntfy alerts:      http://${PI_IP}:8085  (topic deathstar-alerts)"
+        ntfy_addr=$(listen_address 8085)
+        case "${ntfy_addr}" in
+            "" | "*" | "0.0.0.0" | "[::]")
+                echo -e "  🔔 ntfy alerts:      http://${PI_IP}:8085  (topic deathstar-alerts) ${YELLOW}- listens on every interface and has no login${NC}"
+                ;;
+            *)
+                echo -e "  🔔 ntfy alerts:      http://${ntfy_addr}:8085  (topic deathstar-alerts, reachable on that address only)"
+                ;;
+        esac
     fi
     if check_port 3000; then
         echo -e "  🌐 ntopng:           http://127.0.0.1:3000  (on this Pi only: ssh -L 3000:127.0.0.1:3000 <user>@${NEW_HOSTNAME})"
