@@ -2,22 +2,24 @@
 
 ![Death Star Pi-hole Setup](pihole.png)
 
-A comprehensive, themed Raspberry Pi management system for deploying and managing Pi-hole, Grafana, Prometheus, and internet monitoring services. Features dual-environment operation with development tools for your host machine and deployment scripts for your Raspberry Pi.
+A comprehensive, themed Raspberry Pi management system for deploying and managing Pi-hole, Grafana, Prometheus, internet monitoring, and a local security stack (Unbound, Suricata, ntopng, Alertmanager and ntfy). Features dual-environment operation with development tools for your host machine and deployment scripts for your Raspberry Pi.
 
 ## Features
 
 ### Host Development Environment
 - **One-click deployment** - Push scripts to Pi with `./push_to_pi.sh`
+- **Drift detection** - `./push_to_pi.sh` compares the Pi's copy of the scripts with this repo before it overwrites anything; `./integrity-check.sh --drift` runs the same check read-only
 - **Interactive SSH connection** - Connect to Pi with `./connect_to_pi.sh`
 - **Comprehensive validation** - Pre-deployment integrity checks with `./integrity-check.sh`
 - **Rich terminal output** - Enhanced visuals with Python Rich library integration
 - **Smart configuration** - Centralized JSON configuration with automatic fallbacks
 
 ### Raspberry Pi Target Environment
-- **Complete Pi-hole setup** - Ad-blocking DNS server with custom blocklists
+- **Pi-hole in Docker** - Network-wide ad blocking DNS server, deployed by the [internet-pi](https://github.com/geerlingguy/internet-pi) playbook
 - **Monitoring stack** - Grafana + Prometheus for system and network monitoring
+- **Security stack** - Unbound (local recursive resolver), Suricata (intrusion detection), ntopng (traffic view), Alertmanager and ntfy (alert push), installed next to Prometheus and Grafana
 - **Progress tracking** - Resumable installation process that survives reboots
-- **Status monitoring** - Real-time health checks and diagnostic information
+- **Status monitoring** - Health checks for the services above, the Fing agent and the Death Star Bridge
 - **Easy maintenance** - Update, status check, and removal scripts
 
 ### Advanced Features
@@ -32,22 +34,33 @@ A comprehensive, themed Raspberry Pi management system for deploying and managin
 deathstar-pi-hole-setup/
 ├── HOST ENVIRONMENT (Development Tools)
 │   ├── connect_to_pi.sh      # SSH connection with failover
-│   ├── push_to_pi.sh         # Deploy scripts to Pi via rsync
+│   ├── push_to_pi.sh         # Deploy scripts to Pi via rsync (drift-aware)
+│   ├── drift_check.sh        # Library: compares the Pi's scripts with this repo
 │   ├── integrity-check.sh    # Pre-deployment validation
 │   ├── config.json           # Master configuration file
-│   └── config_loader.sh      # Configuration loading system
+│   ├── config_loader.sh      # Configuration loading system
+│   └── .env.example          # Template for your private Pi address and user
 │
-└── PI ENVIRONMENT (Target Scripts)
+└── PI ENVIRONMENT (Target Scripts, deployed to ~/Repo/deathstar-pi-hole-setup/)
     ├── setup.sh              # Main installation script (resumable)
     ├── status.sh             # System status and diagnostics
     ├── update.sh             # Update all services
     ├── remove.sh             # Complete system removal
+    ├── pi-audit.sh           # Read-only security audit (status.sh uses it)
+    ├── stack/internet-monitoring/   # Files for the five security services
+    │   ├── docker-compose.security.yml  # Unbound, Suricata, ntopng, Alertmanager, ntfy
+    │   ├── unbound/          # unbound.conf and ROLLBACK.txt
+    │   ├── ntopng/           # Dockerfile (built locally) and entrypoint.sh
+    │   ├── alertmanager/     # alertmanager.yml
+    │   └── ntfy/             # server.yml
     └── lib/                  # Shared library components
         ├── config.json       # Pi-side configuration
         ├── config_loader.sh  # Configuration system
         ├── log_handler.sh    # Advanced logging system
         ├── rich_helper.py    # Enhanced terminal output
-        └── rich_installer.sh # Rich library installation
+        ├── rich_installer.sh # Rich library installation
+        ├── security_stack.sh # Installs and updates the five security services
+        └── stack_hardening.sh # Keeps passwords in .env files, hardens Pi-hole and Grafana
 ```
 
 ## Quick Start
@@ -59,12 +72,13 @@ deathstar-pi-hole-setup/
 - Bash 4.0+
 - SSH client
 - rsync
+- `sha256sum` (or `shasum`) for the drift check
 - Python 3.6+ (for enhanced output)
 
 **Raspberry Pi Requirements:**
-- Raspberry Pi OS (aarch64 recommended)
+- Debian 13 (trixie), aarch64 - tested on a Raspberry Pi 5
 - SSH access enabled
-- Internet connection
+- Internet connection (the ntopng packages are downloaded from `packages.ntop.org` when its image is built)
 
 ### 1. Initial Setup
 
@@ -115,10 +129,27 @@ Validate and deploy in one step:
 - SSH key generation and setup (if needed)
 - Directory structure creation (`~/Repo/deathstar-pi-hole-setup/`)
 - Secure file transfer via rsync over SSH
+- A drift check before anything on the Pi is overwritten (see below)
 - Connection testing and failover mechanisms
 - Interactive prompts if credentials aren't provided
 
-**Pro Tip:** Both scripts support command-line arguments for username and IP, or they'll prompt you interactively if not provided. First-time users will be guided through the SSH key setup process automatically.
+**Pro Tip:** Both scripts read the Pi's address and username from `.env` (or `config.json`) and show them as the default at their prompts, so you can just press Enter. First-time users will be guided through the SSH key setup process automatically.
+
+#### Drift Check
+
+The Pi runs the scripts that `./push_to_pi.sh` copied there, so a hand edit on the Pi, or a Pi that is behind this repo, would otherwise go unnoticed. Before every push, `./push_to_pi.sh` compares the Pi's copy with this repo:
+
+- **Behind / missing / retired files** (the repo is ahead) are expected and are simply updated or removed.
+- **Changed on the Pi, different with no push record, or an extra file only on the Pi** blocks the push. You are asked to confirm, or you pass `--force` (quick mode stops instead of asking). If you go ahead, the files the push replaces or deletes are first saved under `backups/<UTC time>/` in the Pi directory.
+- After a verified push it writes `MANIFEST.sha256` on the Pi. This is the record the next push compares against. Check it on the Pi with `cd ~/Repo/deathstar-pi-hole-setup && sha256sum -c --quiet MANIFEST.sha256`.
+- Secrets and caches are never pushed, compared or deleted: `.env`, `*.key`, `*.pem`, `fing_api_key`, `*.log`, `__pycache__` and similar.
+
+The first push to a Pi that was set up before this feature has no push record, so files that differ show as "differs" and need one confirmation (or `--force`). Later pushes are quiet when nothing drifted.
+
+```bash
+./push_to_pi.sh --check-drift   # report only; exit 0 in sync, 1 differs or nothing deployed, 2 cannot check
+./integrity-check.sh --drift    # the same check as one category of the integrity report
+```
 
 ### 4. Install on Raspberry Pi
 
@@ -130,24 +161,33 @@ cd ~/Repo/deathstar-pi-hole-setup
 
 The installation is **resumable** - if it gets interrupted, simply run `./setup.sh` again to continue where it left off.
 
+The security services (see [Security Stack](#security-stack)) are installed after the monitoring stack is up. They are checked and completed on **every** `./setup.sh` run, not only the first, so re-running it never removes them and a Pi installed before they existed gets them on its next run.
+
 ## Available Commands
 
 ### Host Environment Commands
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `./push_to_pi.sh` | Deploy scripts to Pi | `./push_to_pi.sh [user] [ip]` |
-| `./connect_to_pi.sh` | SSH to Pi with connection testing | `./connect_to_pi.sh [user] [ip]` |
-| `./integrity-check.sh` | Validate scripts before deployment | `./integrity-check.sh` |
+| `./push_to_pi.sh` | Deploy scripts to Pi (checks for drift first) | `./push_to_pi.sh` |
+| `./push_to_pi.sh --check-drift` | Compare the Pi's scripts with this repo, change nothing | `./push_to_pi.sh --check-drift` |
+| `./push_to_pi.sh --status` | Show the Pi's deployment state and drift summary | `./push_to_pi.sh --status` |
+| `./push_to_pi.sh --quick` | Non-interactive push; stops on drift unless `--force` | `./push_to_pi.sh --quick [--force]` |
+| `./connect_to_pi.sh` | SSH to Pi with connection testing | `./connect_to_pi.sh` |
+| `./integrity-check.sh` | Validate scripts, configs and the security-stack files before deployment (offline) | `./integrity-check.sh` |
+| `./integrity-check.sh --drift` | Also compare the Pi's scripts with this repo (read-only, over SSH) | `./integrity-check.sh --drift` |
+| `./integrity-check.sh --urls` | Also check that the pinned ntopng package URLs resolve | `./integrity-check.sh --urls` |
+| `./integrity-check.sh --online` | `--drift` and `--urls` together | `./integrity-check.sh --online` |
 
 ### Pi Environment Commands
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `./setup.sh` | Install all components (resumable) | `./setup.sh` |
-| `./status.sh` | Check system status and health | `./status.sh` |
-| `./update.sh` | Update all installed services | `./update.sh` |
-| `./remove.sh` | Remove all components | `./remove.sh` |
+| `./setup.sh` | Install all components (resumable; re-runs converge the security services) | `./setup.sh [--status \| --reset \| --debug]` |
+| `./status.sh` | Check system status and health, including the security services | `./status.sh` |
+| `./pi-audit.sh` | Read-only security audit (what `status.sh` uses for the security stack) | `./pi-audit.sh [--security] [--no-color]` |
+| `./update.sh` | Update all installed services (menu: Docker Compose or Ansible playbook) | `./update.sh` |
+| `./remove.sh` | Remove components (writes a removal plan first; see below) | `./remove.sh` |
 
 ## Detailed Documentation
 
@@ -223,7 +263,9 @@ The system uses a comprehensive JSON configuration file that controls:
   },
   "deployment": {
     "rsync": {
-      "options": ["-avz", "--progress"]
+      "options": ["-avz", "--progress"],
+      "files_to_sync": ["LICENSE", "deathstar-pi-hole-setup/setup.sh", "..."],
+      "exclude_patterns": ["integrity-check*", "drift_check*", "..."]
     },
     "validation": {
       "required_files": ["..."],
@@ -233,6 +275,8 @@ The system uses a comprehensive JSON configuration file that controls:
   }
 }
 ```
+
+`deployment.rsync.files_to_sync` lists the **deploy set**: the files `./push_to_pi.sh` copies to the Pi and `./drift_check.sh` compares. That is everything under `deathstar-pi-hole-setup/` (apart from caches, logs, `.env` files and keys) plus `LICENSE`, including `pi-audit.sh`, `lib/security_stack.sh` and the security-stack assets under `stack/internet-monitoring/`. `./integrity-check.sh` compares the list (and `validation.required_files`) with the files that are really deployed, so a new Pi-side file that nobody listed, or a listed file that is gone, is reported.
 
 ## Enhanced Terminal Output
 
@@ -247,24 +291,55 @@ The system features rich terminal output powered by Python's Rich library:
 
 ## Installation Components
 
-The setup script installs and configures:
+`./setup.sh` installs and configures the following. Pi-hole and the monitoring stack come from the [internet-pi](https://github.com/geerlingguy/internet-pi) Ansible playbook, which setup clones to `~/Repo/internet-pi` and runs for you.
 
 ### Core Services
-- **Pi-hole** - Network-wide ad blocking DNS server
-- **Unbound** - Recursive DNS resolver for enhanced privacy
-- **DHCP Server** - Network management and device tracking
+- **Pi-hole** - Network-wide ad blocking DNS server, in Docker (`~/pi-hole`)
+- **PADD** - Pi-hole statistics display, installed inside the Pi-hole container
 
-### Monitoring Stack
-- **Grafana** - Web-based analytics and monitoring dashboards
+### Monitoring Stack (`~/internet-monitoring`)
+- **Grafana** - Web-based analytics and monitoring dashboards (port 3030)
 - **Prometheus** - Time-series database and monitoring system
 - **Node Exporter** - System metrics collection
-- **Custom dashboards** - Pre-configured Pi-hole and system monitoring
+- **Blackbox and speedtest exporters** - Ping and internet speed measurements
+- **Pi-hole exporter** - Pi-hole metrics for Prometheus (part of the Pi-hole stack)
+- **Shelly plug, Starlink and AirGradient exporters** - only if you choose them during setup
+
+### Security Stack (added to the monitoring stack)
+- **Unbound, Suricata, ntopng, Alertmanager and ntfy** - see [Security Stack](#security-stack)
 
 ### System Enhancements
-- **Automated updates** - Cron jobs for security updates
-- **Log rotation** - Automated log management
-- **Backup systems** - Configuration backup and restore
-- **Performance tuning** - Optimized for Raspberry Pi hardware
+- **Raspberry Pi 5 tuning** - memory cgroups, 16 MB GPU memory and a console boot target (timestamped backups of `cmdline.txt` and `config.txt` are kept)
+- **Hardening** - unattended security upgrades, fail2ban for SSH, a UFW firewall, SSH and sysctl hardening
+- **Tailscale** (optional) - see [Tailscale](#tailscale-optional)
+
+## Security Stack
+
+Five security services run in the `internet-monitoring` stack, next to Prometheus and Grafana. `./setup.sh` installs them, `./update.sh` keeps them current, `./status.sh` checks them (through `./pi-audit.sh`), and `./remove.sh` removes them together with the stack.
+
+| Service | Image | Role | Listens on |
+|---|---|---|---|
+| Unbound | `mvance/unbound-rpi:1.22.0` | Local recursive DNS resolver with DNSSEC | `127.0.0.1:5335` |
+| Suricata | `jasonish/suricata:8.0` | Intrusion detection (IDS only; host network) | No port |
+| ntopng | `ntopng-arm64:7.1`, built on the Pi | Traffic and flow view | `127.0.0.1:3000` |
+| Alertmanager | `prom/alertmanager` | Routes Prometheus alerts | `127.0.0.1:9093` |
+| ntfy | `binwiederhier/ntfy` | Push notifications, topic `deathstar-alerts` | port `8085` |
+
+How it works:
+- **Added next to the playbook's file, never inside it.** internet-pi rewrites `~/internet-monitoring/docker-compose.yml` on every playbook run, so any service missing from it is described in `~/internet-monitoring/docker-compose.override.yml` (it starts with a `Generated by deathstar-pi-hole-setup` marker; a file without that marker is never touched). A service the main file already defines is left alone.
+- **Safe to re-run.** Config files (`unbound/unbound.conf` with its `ROLLBACK.txt`, `alertmanager/alertmanager.yml`, `ntfy/server.yml`, the ntopng `Dockerfile` and `entrypoint.sh`) are only created when missing and never overwritten, so your edits survive. Running `./setup.sh` again only adds what is missing.
+- **ntopng is built, never pulled.** There is no registry image. The build downloads pinned ntopng packages for Debian 13 (trixie, arm64) from `https://packages.ntop.org/apt/trixie_pi`. A `.deb` already in `~/internet-monitoring/ntopng/`, or committed under `stack/internet-monitoring/ntopng/`, is used instead of downloading. Check that the pinned URLs resolve with `./integrity-check.sh --urls`.
+- **Unbound** ships with `tcp-idle-timeout: 300000` (milliseconds, i.e. 5 minutes) and `incoming-num-tcp: 100`. Unbound 1.22 caps the idle timeout at 120000 ms, so that is the value it applies. `./update.sh` runs `unbound-checkconf` before it restarts Unbound.
+- **Pi-hole is not switched to Unbound for you.** Pi-hole looks an upstream's hostname up once, when it starts, so a recreated Unbound could leave it pointing at a stale address. To opt in: `docker exec pihole pihole-FTL --config dns.upstreams '["unbound#5335"]'`, and run `docker restart pihole` whenever Unbound is recreated. Until you do, `./status.sh` shows a warning for it.
+- **ntopng sees only what reaches the Pi** (traffic to and from it, plus broadcasts). It is not a whole-network view, and this project does not set up port mirroring or make the Pi your gateway. Its web UI listens on the Pi only: `ssh -L 3000:127.0.0.1:3000 <user>@<pi>`, then open `http://127.0.0.1:3000` and set the admin password at first login.
+- **Suricata's rules are loaded once**, by `./setup.sh`, when Suricata has none. Nothing here refreshes them afterwards, `./update.sh` included; [docs/pi/README.md](docs/pi/README.md#suricata) has the command to do it yourself.
+
+### Fing agent and the Death Star Bridge
+
+Two more services run on the live Pi outside this installer. This repo does not install them; `./status.sh` checks both, and `./update.sh` also pulls the Fing agent image:
+
+- **Fing agent** (container `FingAgent`, image `fing/fing-agent:latest`, local API on port 49090). `./update.sh` pulls its image; recreate the container yourself to use it. `./remove.sh` leaves it alone (only the "remove Docker completely" option takes every container with it). Its API key lives in `~/network-dashboard/fing_api_key` (mode 600) and is never printed or committed.
+- **Death Star Bridge** (`~/network-dashboard/app.py`, HTTPS only on port 8443 with a private CA). `./status.sh` checks it; `./remove.sh` leaves it alone. Its CA key stays on the Pi, and this repo never touches it. `./setup.sh` keeps the Bridge's UFW rule when it rebuilds the firewall rules.
 
 ## Router Configuration (Final Setup Step)
 
@@ -365,17 +440,34 @@ The `status.sh` script provides comprehensive system diagnostics:
 
 **Checks include:**
 - Service health (Pi-hole, Grafana, Prometheus)
+- **Security stack: Unbound, Suricata, ntopng, Alertmanager and ntfy**
+- **The Fing agent and the Death Star Bridge**
 - Network connectivity and DNS resolution
 - System resources (CPU, memory, disk)
 - Log file analysis and error detection
 - Configuration validation
 
+### Security Audit
+
+`status.sh` gets the security-stack, Fing and Bridge results from `pi-audit.sh`. That script is **read-only**: it restarts nothing, changes no configuration, firewall or file, and writes no files. Run it on its own when you want just those checks, or from cron:
+
+```bash
+./pi-audit.sh               # everything: Pi vitals, containers, Pi-hole, Prometheus/Grafana,
+                            # security services, Fing agent, Bridge, Tailscale, OS updates
+./pi-audit.sh --security    # only the security services, the Fing agent and the Bridge
+```
+
+Each line is `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]`, and a `[FIX]` line names the command that resolves the line above it. The exit status is `0` when everything passed, `1` for warnings, `2` for failures and `64` for bad usage. The repo's copy lives in `~/Repo/deathstar-pi-hole-setup/`. None of the scripts touches a `~/pi-audit.sh` you already run from cron, so that one stays as it is.
+
 ### Performance Monitoring
 
 Access monitoring dashboards:
-- **Grafana**: `http://your-pi-ip:3000`
+- **Grafana**: `http://your-pi-ip:3030`
 - **Pi-hole Admin**: `http://your-pi-ip/admin`
 - **Prometheus**: `http://your-pi-ip:9090`
+- **ntfy**: `http://your-pi-ip:8085` (topic `deathstar-alerts`)
+- **ntopng**: `http://127.0.0.1:3000` on the Pi itself (from your computer: `ssh -L 3000:127.0.0.1:3000 <user>@<pi>`)
+- **Death Star Bridge**: `https://your-pi-ip:8443` (HTTPS only, private CA)
 
 ## Secrets and Private Settings
 
@@ -387,13 +479,16 @@ stored in it. On the Pi, every password is kept out of the config files:
 | Pi-hole and pihole-exporter | `~/pi-hole/.env` (mode 600) | Compose file reads `${PIHOLE_PASSWORD}` |
 | Grafana | Grafana's own database (hashed) | Used once for first start, then deleted from `config.monitoring` and `config.yml` |
 | Shelly plug exporter | `~/shelly-plug-prometheus/.env` (mode 600) | Compose file reads `${SHELLY_HTTP_PASSWORD}` |
-| Prometheus, node exporter, blackbox, speedtest, AirGradient, Starlink | - | No credentials |
+| ntopng | Its own data volume | You set the admin password at first login; nothing is stored in this repo |
+| Prometheus, node exporter, blackbox, speedtest, AirGradient, Starlink, Unbound, Suricata, Alertmanager, ntfy | - | No credentials |
 | Tailscale | Tailscale admin console | Browser login; no key stored on the Pi |
 
 | Other private item | Where it lives | Committed? |
 |---|---|---|
 | internet-pi `config.yml` | `~/Repo/internet-pi/` on the Pi (mode 600, no passwords) | Never |
 | Your Pi's address and username | `.env` in this repo folder (git-ignored, see `.env.example`) | Never |
+| Fing API key | `~/network-dashboard/fing_api_key` on the Pi (mode 600) | Never. It is git-ignored, flagged by `./integrity-check.sh`, and never pushed by `./push_to_pi.sh` |
+| Death Star Bridge CA key | `~/network-dashboard/ca/ca.key` on the Pi (mode 600) | Never. It does not leave the Pi, and `*.key` and `*.pem` are git-ignored and never pushed |
 
 After the first deploy, the scripts also keep the Pi-hole stack hardened:
 DNS listening mode `all` (so devices on a VPN such as Tailscale can use it), no
@@ -434,6 +529,8 @@ servers** on, and add your local domain as a search domain.
 - **SSH security** - Configurable authentication methods
 - **Input validation** - Parameter validation and sanitization
 - **Secure defaults** - Security-first configuration options
+- **Security services** - Unbound, Suricata, ntopng, Alertmanager and ntfy, checked by `./status.sh` (see [Security Stack](#security-stack))
+- **Secret hygiene** - The Fing API key, the Bridge CA key and `.env` files are git-ignored, never pushed to the Pi, and flagged by `./integrity-check.sh` if git would add them
 
 ## Development and Maintenance
 
@@ -441,7 +538,7 @@ servers** on, and add your local domain as a search domain.
 
 1. **Edit scripts** on host system
 2. **Validate changes** with `./integrity-check.sh`
-3. **Deploy updates** with `./push_to_pi.sh`
+3. **Deploy updates** with `./push_to_pi.sh` (it compares the Pi's copy first, see [Drift Check](#drift-check))
 4. **Test remotely** via `./connect_to_pi.sh`
 
 ### Maintenance Tasks
@@ -453,12 +550,16 @@ servers** on, and add your local domain as a search domain.
 # Check system health
 ./status.sh
 
-# View logs
-./status.sh --logs
+# Read-only security audit
+./pi-audit.sh
 
 # Complete removal (if needed)
 ./remove.sh
 ```
+
+`./update.sh` asks which method to use (Docker Compose, recommended, or the Ansible playbook). Either way it also refreshes Pi-hole's blocklists (gravity), brings the security services up to date (ntopng is rebuilt, not pulled; Unbound's config is validated before any restart) and pulls the Fing agent image. One service failing does not stop the rest; what needs your attention is listed at the end.
+
+`./remove.sh` writes a removal plan to `~/deathstar_removal_config.json` on its first run. Set `"enabled": true` for what you want gone and run it again. Removing `internet_monitoring` **removes the whole stack, including Unbound, Suricata, ntopng, Alertmanager and ntfy**. The Death Star Bridge, the Fing agent and `pi-audit.sh` are never removed. If Pi-hole uses Unbound as its upstream, point it elsewhere first.
 
 ### Logging
 
@@ -475,8 +576,8 @@ Advanced logging system features:
 
 **Connection Problems:**
 ```bash
-# Test connectivity
-./connect_to_pi.sh username <your-pi-ip>
+# Test connectivity (uses the address and user from .env or config.json)
+./connect_to_pi.sh
 
 # Check SSH configuration
 ssh -v username@<your-pi-ip>
@@ -487,27 +588,34 @@ ssh -v username@<your-pi-ip>
 # Run integrity check
 ./integrity-check.sh
 
+# Does the Pi's copy of the scripts still match this repo?
+./push_to_pi.sh --check-drift
+
 # Verify file permissions
 ls -la deathstar-pi-hole-setup/
 ```
 
 **Pi-side Issues:**
 ```bash
-# Check service status
+# Check service status (includes the security services)
 ./status.sh
 
-# View detailed logs
-journalctl -u pihole-FTL -f
+# View detailed logs (Pi-hole runs in Docker)
+docker logs -f pihole
 
-# Reset and reinstall
-./remove.sh
+# Re-run setup: it is safe to repeat and also completes the security services
 ./setup.sh
+
+# Start setup over from the first step (forgets its saved progress; removes nothing)
+./setup.sh --reset
 ```
+
+**A security service will not start:** `./status.sh` names it and prints a `[FIX]` line. For ntopng, the usual cause is that its image could not be built because the `.deb` packages could not be downloaded; see the ntopng item under [Security Stack](#security-stack).
 
 ### Log Locations
 
-- **Setup logs**: `/var/log/deathstar-setup.log`
-- **Pi-hole logs**: `/var/log/pihole.log`
+- **Script logs** (`setup.sh`, `update.sh`, `status.sh`, `remove.sh`): `deathstar-pi.log`, `deathstar-pi-debug.log`, `deathstar-pi-errors.log` and `deathstar-pi-performance.log` in the `lib/` folder of the scripts on the Pi (`~/Repo/deathstar-pi-hole-setup/lib/`)
+- **Container logs**: `docker logs <container>`, for example `docker logs pihole` or `docker logs internet-monitoring-unbound-1`
 - **System logs**: `journalctl -u service-name`
 
 ## Contributing

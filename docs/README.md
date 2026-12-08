@@ -24,20 +24,24 @@ docs/
 
 | Script | Purpose | Documentation |
 |--------|---------|---------------|
-| `push_to_pi.sh` | Deploy files to Pi via rsync | [Host Scripts](host/README.md#push_to_pi.sh) |
-| `connect_to_pi.sh` | SSH connection with automated setup | [Host Scripts](host/README.md#connect_to_pi.sh) |
-| `integrity-check.sh` | Pre-deployment validation | [Host Scripts](host/README.md#integrity-check.sh) |
-| `config_loader.sh` | Configuration management library | [Host Scripts](host/README.md#config_loader.sh) |
+| `push_to_pi.sh` | Deploy files to Pi via rsync, with a drift check before and after | [Host Scripts](host/README.md#push_to_pish) |
+| `connect_to_pi.sh` | SSH connection with automated setup | [Host Scripts](host/README.md#connect_to_pish) |
+| `integrity-check.sh` | Pre-deployment validation (offline; `--urls` and `--drift` add network checks) | [Host Scripts](host/README.md#integrity-checksh) |
+| `drift_check.sh` | Library: does the Pi's copy of the scripts match the repo? | [Host Scripts](host/README.md#drift_checksh) |
+| `config_loader.sh` | Configuration management library | [Host Scripts](host/README.md#config_loadersh) |
 
 ### Raspberry Pi Environment (Target System)
 **Scripts that run on your Raspberry Pi**
 
 | Script | Purpose | Documentation |
 |--------|---------|---------------|
-| `setup.sh` | Complete Pi-hole system installation | [Pi Scripts](pi/README.md#setup.sh) |
-| `status.sh` | System health and diagnostics | [Pi Scripts](pi/README.md#status.sh) |
-| `update.sh` | Update all installed services | [Pi Scripts](pi/README.md#update.sh) |
-| `remove.sh` | Complete system removal | [Pi Scripts](pi/README.md#remove.sh) |
+| `setup.sh` | Complete installation: Pi-hole, monitoring stack and security stack | [Pi Scripts](pi/README.md#setupsh) |
+| `status.sh` | System health and diagnostics, including the security stack | [Pi Scripts](pi/README.md#statussh) |
+| `pi-audit.sh` | Read-only audit of the security services, Fing agent and Bridge (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
+| `update.sh` | Update all installed services | [Pi Scripts](pi/README.md#updatesh) |
+| `remove.sh` | Plan-based removal; removing the monitoring stack removes the security services | [Pi Scripts](pi/README.md#removesh) |
+
+The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack).
 
 ---
 
@@ -51,22 +55,25 @@ docs/
 ### Specific Use Cases
 
 #### Setting Up Development Environment
-- [Host Scripts: push_to_pi.sh](host/README.md#push_to_pi.sh)
-- [Host Scripts: connect_to_pi.sh](host/README.md#connect_to_pi.sh)
+- [Host Scripts: push_to_pi.sh](host/README.md#push_to_pish)
+- [Host Scripts: connect_to_pi.sh](host/README.md#connect_to_pish)
 
 #### Installing Pi-hole System
-- [Pi Scripts: setup.sh](pi/README.md#setup.sh)
+- [Pi Scripts: setup.sh](pi/README.md#setupsh)
+- [Pi Scripts: Security Stack](pi/README.md#security-stack)
 
 #### Monitoring and Maintenance
-- [Pi Scripts: status.sh](pi/README.md#status.sh)
-- [Pi Scripts: update.sh](pi/README.md#update.sh)
+- [Pi Scripts: status.sh](pi/README.md#statussh)
+- [Pi Scripts: pi-audit.sh](pi/README.md#pi-auditsh)
+- [Pi Scripts: update.sh](pi/README.md#updatesh)
 
 #### Troubleshooting Issues
-- [Host Scripts: integrity-check.sh](host/README.md#integrity-check.sh)
-- [Pi Scripts: status.sh](pi/README.md#status.sh)
+- [Host Scripts: integrity-check.sh](host/README.md#integrity-checksh)
+- [Host Scripts: drift check](host/README.md#drift-check) (does the Pi still match the repo?)
+- [Pi Scripts: status.sh](pi/README.md#statussh)
 
 #### Removing Installation
-- [Pi Scripts: remove.sh](pi/README.md#remove.sh)
+- [Pi Scripts: remove.sh](pi/README.md#removesh)
 
 ---
 
@@ -113,9 +120,9 @@ Each script documentation includes:
 
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
-| Host | 4 scripts | ~2,500 lines | [Detailed docs](host/README.md) |
-| Pi | 4 main + 4 lib | ~6,500 lines | [Detailed docs](pi/README.md) |
-| **Total** | **12 components** | **~9,000 lines** | **Complete coverage** |
+| Host | 5 scripts | ~4,300 lines | [Detailed docs](host/README.md) |
+| Pi | 5 main + 6 lib | ~11,000 lines | [Detailed docs](pi/README.md) |
+| **Total** | **16 components** | **~15,300 lines** | **Complete coverage** |
 
 ---
 
