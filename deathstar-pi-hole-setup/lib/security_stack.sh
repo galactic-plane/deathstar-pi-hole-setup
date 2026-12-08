@@ -59,6 +59,7 @@ DS_SECURITY_SERVICES=(unbound suricata ntopng alertmanager ntfy)
 # when missing (path:mode)
 DS_SECURITY_ASSETS=(
     "unbound/unbound.conf:644"
+    "unbound/ROLLBACK.txt:644"
     "alertmanager/alertmanager.yml:644"
     "ntfy/server.yml:644"
     "ntopng/Dockerfile:644"
