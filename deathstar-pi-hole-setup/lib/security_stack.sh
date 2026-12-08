@@ -316,11 +316,21 @@ ds_security_capture_iface() {
     echo "${iface:-eth0}"
 }
 
+# True when <dir>/.env gives VAR a value. The exit status of ds_env_read cannot
+# tell: it also succeeds, printing nothing, for a variable that is missing from
+# an .env that exists - and on a fresh install .env already exists by the time
+# the second of these settings is written.
+_dss_env_is_set() {
+    local value
+    value="$(ds_env_read "$1" "$2" || true)"
+    [[ -n "${value}" ]]
+}
+
 # Store DS_CAPTURE_IFACE in ~/internet-monitoring/.env unless it is already set
 ds_security_ensure_capture_env() {
     local dir iface
     dir="$(ds_monitoring_dir)"
-    ds_env_read "${dir}" "DS_CAPTURE_IFACE" >/dev/null && return 0
+    _dss_env_is_set "${dir}" "DS_CAPTURE_IFACE" && return 0
     iface="$(ds_security_capture_iface)"
     ds_env_write "${dir}" "DS_CAPTURE_IFACE" "${iface}" || return 1
     _dsh_ok "Suricata and ntopng will watch ${iface} (change DS_CAPTURE_IFACE in ${dir}/.env to use another interface)"
@@ -346,7 +356,7 @@ ds_security_tailnet_ip() {
 ds_security_ensure_ntfy_env() {
     local dir addr
     dir="$(ds_monitoring_dir)"
-    ds_env_read "${dir}" "NTFY_BIND_ADDRESS" >/dev/null && return 0
+    _dss_env_is_set "${dir}" "NTFY_BIND_ADDRESS" && return 0
     addr="$(ds_security_tailnet_ip)"
     if [[ -z "${addr}" ]]; then
         addr="127.0.0.1"
@@ -856,9 +866,23 @@ ds_security_ntfy_url() {
     printf 'http://%s:%s' "${host}" "${binding##*:}"
 }
 
+# True when a cron job (the user's crontab, /etc/cron.d, /etc/cron.daily) or a
+# logrotate rule matches the extended regular expression $1. The live Pi keeps
+# Suricata current this way (suricata-update at 04:00, eve.json rotation at
+# 04:30); a fresh install has neither, so ds_security_next_steps says so.
+_dss_scheduled() {
+    local pattern="$1" crontab_text
+    crontab_text="$(crontab -l 2>/dev/null || true)"
+    if grep -Eq "^[^#]*(${pattern})" <<<"${crontab_text}"; then
+        return 0
+    fi
+    grep -Erqs "^[^#]*(${pattern})" /etc/cron.d /etc/cron.daily /etc/logrotate.d 2>/dev/null
+}
+
 # What to do by hand after the install (Pi-hole's DNS is never changed for you)
 ds_security_next_steps() {
-    local rc=0 ntfy_url
+    local rc=0 ntfy_url dir
+    dir="$(ds_monitoring_dir)"
     ds_pihole_upstream_uses_unbound || rc=$?
     if [[ "${rc}" -eq 1 ]]; then
         _dsh_warn "Pi-hole is not using Unbound yet (its upstreams: $(_dsh_docker exec pihole pihole-FTL --config dns.upstreams 2>/dev/null))"
@@ -872,6 +896,17 @@ ds_security_next_steps() {
         _dsh_info "ntfy: subscribe to topic deathstar-alerts at ${ntfy_url}/deathstar-alerts (published on that address only, no login - from the tailnet)"
     else
         _dsh_info "ntfy is not published yet - once it runs, subscribe to topic deathstar-alerts on the Pi's tailnet address, port ${DS_NTFY_PORT}"
+    fi
+    if ! _dss_scheduled 'suricata-update'; then
+        _dsh_warn "Suricata loads its rules once - no cron job runs suricata-update, so they go stale (the live Pi updates them daily at 04:00)"
+        _dsh_fix "Add it with 'crontab -e' (cron reloads the rules for you): 0 4 * * * cd ${dir} && docker compose exec -T suricata suricata-update"
+    fi
+    if ! _dss_scheduled 'suricata-log-rotate|eve\.json'; then
+        _dsh_warn "Nothing rotates ${dir}/suricata/log/eve.json, so it grows without limit (the live Pi rotates it daily at 04:30)"
+        _dsh_fix "Add a logrotate rule - the steps are in docs/pi/README.md, section 'Suricata upkeep'"
+    fi
+    if ! command -v crontab >/dev/null 2>&1; then
+        _dsh_fix "The 'crontab' command is missing - install cron first: sudo apt install cron"
     fi
 }
 
