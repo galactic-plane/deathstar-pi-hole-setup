@@ -34,5 +34,6 @@ COPY entrypoint.sh /entrypoint.sh
 RUN chmod 0755 /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]
-# docker-compose.yml overrides this; it matches the compose command
-CMD ["-i", "eth0", "-w", "127.0.0.1:3000", "-r", "127.0.0.1:6380", "-d", "/var/lib/ntopng"]
+# docker-compose.yml overrides this; it matches the compose command (Redis
+# runs inside the container on 6379, so there is no -r flag)
+CMD ["-i", "eth0", "-w", "127.0.0.1:3000", "-d", "/var/lib/ntopng", "--dont-change-user"]

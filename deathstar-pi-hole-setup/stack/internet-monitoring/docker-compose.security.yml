@@ -11,19 +11,24 @@
 #
 # Services: unbound, suricata, ntopng, alertmanager, ntfy
 #
+# Where the live Pi's choices matter, this template makes the same ones:
+#   * Unbound publishes no port (Docker-internal; only Pi-hole talks to it)
+#   * ntfy is published on the Pi's tailnet address only (it has no login)
+#   * Suricata keeps its state in ./suricata/etc, ./suricata/lib, ./suricata/log
+#   * ntopng's Redis stays on port 6379 with its dump in /var/lib/ntopng
+#   * every container log is capped at 3 files of 10 MB
+#
 # Rules the renderer relies on - keep them when editing:
 #   * top-level keys at column 0, service names at two spaces
 #   * a named volume is rendered with the service whose name prefixes it
-#     (ntopng_data and ntopng_redis belong to ntopng)
+#     (ntopng_data belongs to ntopng); bind mounts need no entry
+#   * every service spells out its own logging: block - a YAML anchor at the
+#     top level would not be copied into the override file
 #
 # Validate: docker compose -f docker-compose.security.yml config -q
 
 volumes:
-  suricata_etc: {}
-  suricata_lib: {}
-  suricata_log: {}
   ntopng_data: {}
-  ntopng_redis: {}
   alertmanager_data: {}
   ntfy_cache: {}
 
@@ -35,16 +40,15 @@ services:
   # Recursive DNS resolver with DNSSEC. Meant to be Pi-hole's only upstream
   # (unbound#5335); a fresh install leaves Pi-hole's upstream alone until you
   # switch it over (setup prints the command).
-  # Published on loopback only; Pi-hole reaches it over back-tier.
+  # Publishes no host port, like the live Pi: only containers on back-tier
+  # (Pi-hole) can reach it. To test it, ask from inside its own container:
+  #   docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com
   unbound:
     image: mvance/unbound-rpi:1.22.0
     restart: always
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
-    ports:
-      - "127.0.0.1:5335:5335/tcp"
-      - "127.0.0.1:5335:5335/udp"
     # The image's own check queries port 53; Unbound listens on 5335
     healthcheck:
       test: ["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]
@@ -52,12 +56,20 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - back-tier
 
   # Network IDS (detection only). Needs the host network to see the Pi's
   # interface. Rules come from suricata-update (ET Open); the setup loads them
-  # once, see ds_suricata_ensure_rules.
+  # once, see ds_suricata_ensure_rules. Keeping them fresh and rotating
+  # eve.json are two cron jobs the live Pi runs and a fresh install does not
+  # (docs/pi/README.md, "Suricata upkeep"). Bind mounts, as on the live Pi: the
+  # image fills an empty ./suricata/etc with its default configuration.
   suricata:
     image: jasonish/suricata:8.0
     restart: always
@@ -69,16 +81,26 @@ services:
     command: ["-i", "${DS_CAPTURE_IFACE:-eth0}"]
     volumes:
       - /etc/localtime:/etc/localtime:ro
-      - suricata_etc:/etc/suricata
-      - suricata_lib:/var/lib/suricata
-      - suricata_log:/var/log/suricata
+      - ./suricata/etc:/etc/suricata
+      - ./suricata/lib:/var/lib/suricata
+      - ./suricata/log:/var/log/suricata
     tmpfs:
       - /var/run/suricata
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Traffic analysis, built locally from ./ntopng (Dockerfile + the three ntop
   # .debs). There is no registry image: never `docker compose pull` this one.
   # UI on 127.0.0.1:3000 only; it sees traffic to and from the Pi plus
   # broadcasts, because the Pi is not the network gateway.
+  # ntopng keeps its settings and admin password in a Redis that runs inside
+  # the container on the default port 6379 (hence no -r flag), with its dump in
+  # /var/lib/ntopng/dump.rdb on the ntopng_data volume: the live arrangement.
+  # --dont-change-user keeps ntopng running as root, as on the live Pi, so data
+  # an earlier ntopng wrote there stays writable.
   ntopng:
     build:
       context: ./ntopng
@@ -95,20 +117,23 @@ services:
       - "${DS_CAPTURE_IFACE:-eth0}"
       - "-w"
       - "127.0.0.1:3000"
-      - "-r"
-      - "127.0.0.1:6380"
       - "-d"
       - "/var/lib/ntopng"
+      - "--dont-change-user"
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ntopng_data:/var/lib/ntopng
-      - ntopng_redis:/var/lib/redis
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000' || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Alert routing: Prometheus -> Alertmanager -> ntfy. Loopback only.
   alertmanager:
@@ -128,11 +153,26 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - back-tier
 
-  # Push notifications. Alertmanager posts to topic deathstar-alerts; phones
-  # subscribe to http://<pi>:8085/deathstar-alerts.
+  # Push notifications. Alertmanager posts to topic deathstar-alerts (over
+  # back-tier, to http://ntfy:80); phones subscribe to
+  # http://<tailnet address>:8085/deathstar-alerts.
+  # ntfy has NO login, so it is published on one address only: the Pi's tailnet
+  # address, as on the live Pi. NTFY_BIND_ADDRESS in ~/internet-monitoring/.env
+  # sets it (setup writes it from `tailscale ip -4`); the default below is the
+  # live Pi's tailnet address. Docker cannot publish on an address the Pi does
+  # not have yet, so if Tailscale is down when Docker starts, ntfy stays down
+  # until you run: docker compose up -d ntfy
+  # ./ntfy/server.yml is mounted here, and setup installs that file only when
+  # this template defines ntfy: a Pi whose own docker-compose.yml defines ntfy
+  # (the live Pi mounts a whole directory) never gets a file it would not use.
   ntfy:
     image: binwiederhier/ntfy:latest
     restart: always
@@ -142,11 +182,16 @@ services:
       - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
       - ntfy_cache:/var/cache/ntfy
     ports:
-      - "8085:80"
+      - "${NTFY_BIND_ADDRESS:-100.115.237.31}:8085:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
       interval: 60s
       timeout: 10s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - back-tier

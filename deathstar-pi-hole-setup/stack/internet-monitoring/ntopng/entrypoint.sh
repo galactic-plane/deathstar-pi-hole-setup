@@ -1,33 +1,67 @@
 #!/bin/bash
 # ntopng container entrypoint.
 #
-# ntopng keeps its settings and users in Redis, so the container runs a private
-# Redis next to it: 127.0.0.1:6380 on the host network (a port that cannot
-# clash with a Redis on the Pi). Redis is started before ntopng and stopped
-# after it, so its data is saved on a normal container stop.
+# ntopng keeps its settings and users - including the admin password - in
+# Redis, so the container runs a private Redis next to it, the way the live Pi
+# does: on Redis' default port 6379 (which is why the compose command has no -r
+# flag), with its snapshot in /var/lib/ntopng/dump.rdb on the ntopng_data
+# volume. Keep both. A Redis on another port or in another directory starts
+# empty and resets the admin password and every setting.
 #
-# All arguments are passed to ntopng unchanged (see the compose command).
+# On top of "start Redis, start ntopng" this script
+#   * waits until Redis answers before ntopng starts,
+#   * hands the container's stop signal to ntopng and stops Redis after it, so
+#     Redis saves its data on a normal stop,
+#   * runs Redis as the unprivileged redis user. Redis binds to 127.0.0.1 only;
+#     the container shares the Pi's network, and nothing else needs it.
+# It does not turn on append-only mode: with an existing dump.rdb but no append
+# file, Redis would start empty. All arguments go to ntopng unchanged (see the
+# compose command, which keeps --dont-change-user as on the live Pi).
+#
+# How a Pi gets this file. lib/security_stack.sh copies it to
+# ~/internet-monitoring/ntopng/ only when it is missing and never overwrites
+# one that is there, and the image has the file baked in at build time. So a Pi
+# that already runs ntopng (the live Pi) keeps its own entrypoint, and this one
+# cannot reach it by itself. To adopt it on purpose - the data stays compatible,
+# same port and same dump.rdb:
+#   cd ~/internet-monitoring
+#   cp ntopng/entrypoint.sh ntopng/entrypoint.sh.bak
+#   cp <this repo>/stack/internet-monitoring/ntopng/entrypoint.sh ntopng/entrypoint.sh
+#   docker compose build ntopng && docker compose up -d ntopng
+# To go back, restore the .bak file and run the same two commands. Otherwise
+# leave the live arrangement alone: it works.
 
 set -euo pipefail
 
-readonly REDIS_PORT="${NTOPNG_REDIS_PORT:-6380}"
-readonly REDIS_DIR="/var/lib/redis"
 readonly NTOPNG_DIR="/var/lib/ntopng"
+# ntopng finds Redis on 6379 by itself; another port also needs a matching
+# "-r 127.0.0.1:<port>" in the compose command
+readonly REDIS_PORT="${NTOPNG_REDIS_PORT:-6379}"
 
 # The ntopng package normally creates this user; ntopng drops privileges to it
+# unless it is started with --dont-change-user
 if ! id ntopng >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin ntopng
 fi
 
-mkdir -p "${REDIS_DIR}" "${NTOPNG_DIR}" /var/log/ntopng
+mkdir -p "${NTOPNG_DIR}" /var/log/ntopng
 ntopng_uid="$(id -u ntopng)"
 ntopng_gid="$(id -g ntopng)"
-chown redis:redis "${REDIS_DIR}"
-chown "${ntopng_uid}:${ntopng_gid}" "${NTOPNG_DIR}" /var/log/ntopng
+chown "${ntopng_uid}:${ntopng_gid}" /var/log/ntopng
+
+# Redis writes its snapshot next to the data ntopng keeps in this folder. Only
+# the folder itself and an existing dump.rdb change owner: no recursive chown,
+# so data a root-run ntopng wrote earlier (the live volume) is left as it is.
+# The folder stays writable for ntopng's own user and for root.
+chown "${ntopng_uid}:redis" "${NTOPNG_DIR}"
+chmod 0775 "${NTOPNG_DIR}"
+if [[ -f "${NTOPNG_DIR}/dump.rdb" ]]; then
+    chown redis:redis "${NTOPNG_DIR}/dump.rdb"
+fi
 
 setpriv --reuid=redis --regid=redis --init-groups \
-    redis-server --bind 127.0.0.1 --port "${REDIS_PORT}" --dir "${REDIS_DIR}" \
-    --daemonize no --appendonly yes &
+    redis-server --bind 127.0.0.1 --port "${REDIS_PORT}" --dir "${NTOPNG_DIR}" \
+    --daemonize no &
 redis_pid=$!
 
 redis_ready=0
