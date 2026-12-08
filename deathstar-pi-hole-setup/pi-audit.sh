@@ -3,14 +3,23 @@
 # File: pi-audit.sh
 # Project: Death Star Pi-hole Setup
 # Description: Read-only audit of the Death Star Pi. Checks the Pi's vitals,
-#              all containers, Pi-hole and Unbound, Prometheus and Grafana, the
-#              security services (Suricata, ntopng, Alertmanager, ntfy), the
-#              Fing agent, the Death Star Bridge, Tailscale and OS updates.
+#              all containers (and how often Docker restarted them), Pi-hole
+#              (DNS, blocking, gravity age, FTL errors) and Unbound,
+#              Prometheus, Grafana and the node exporter, the security
+#              services (Suricata, ntopng, Alertmanager, ntfy), the Fing
+#              agent, the Death Star Bridge, Tailscale (exit node, devices
+#              offline) and OS updates.
 #
 #              It changes nothing: no restarts, no configuration, firewall or
 #              file changes, and it writes no files. status.sh runs it with
 #              --security for the security-stack checks. It also works on its
 #              own, for example from a daily cron job.
+#
+# Two copies:  This script is not the pi-audit.sh that cron runs on the Pi
+#              (~/pi-audit.sh). They are separate files with separate output
+#              formats and nothing keeps them in step. push_to_pi.sh deploys
+#              this one and never touches the cron copy; pointing the cron job
+#              here would change the format of its report.
 #
 # Usage:       ./pi-audit.sh [--security] [--no-color] [-h|--help]
 # Exit status: 0 all checks passed, 1 warnings, 2 failures, 64 bad usage
@@ -26,7 +35,7 @@
 # Target Environment:
 #   OS: Raspberry Pi OS / Debian 13 (trixie) aarch64
 #   Dependencies: bash, curl, docker
-#   Optional: dig, ss, openssl, python3, sudo (for the UFW rule check)
+#   Optional: dig, ss, ps, openssl, python3, tailscale, sudo (UFW rule check)
 #
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -49,6 +58,18 @@ SURICATA_EVE="/var/log/suricata/eve.json"
 SURICATA_RULES="/var/lib/suricata/rules/suricata.rules"
 PROMETHEUS_PORT="${DS_AUDIT_PROMETHEUS_PORT:-9090}"
 GRAFANA_PORT="${DS_AUDIT_GRAFANA_PORT:-3030}"
+NODE_EXPORTER_PORT="${DS_AUDIT_NODE_EXPORTER_PORT:-9100}"
+# Pi-hole (inside its container)
+PIHOLE_FTL_LOG="/var/log/pihole/FTL.log"
+PIHOLE_GRAVITY_DB="/etc/pihole/gravity.db"
+# FTL lines "Connection prematurely closed" logged today: a warning above the
+# first number, a failure above the second
+FTL_CLOSED_WARN=0
+FTL_CLOSED_FAIL=3000
+# Pi-hole rebuilds gravity weekly: warn when the database is older than this
+GRAVITY_MAX_DAYS=8
+# suricata-update should run daily from cron: warn when the rules are older
+SURICATA_RULES_MAX_DAYS=7
 NTOPNG_URL="http://127.0.0.1:3000"
 ALERTMANAGER_URL="http://127.0.0.1:9093"
 # Unbound publishes no host port and ntfy is published on the Pi's tailnet
@@ -80,6 +101,8 @@ DOCKER_OK=false
 C_NAME=""
 C_STATE=""
 C_STATUS=""
+# Set by find_bridge_pids
+BRIDGE_PIDS=()
 
 # Counts the alerts of the last 24 hours in eve.json lines read from stdin.
 # Prints: total high medium low (Suricata severity 1, 2, 3)
@@ -128,7 +151,8 @@ print(len(devices), online)
 '
 
 # Prometheus targets (stdin: the /api/v1/targets answer).
-# Prints: targets down job,job,...
+# Prints: targets down job,job,...  (down counts targets, not jobs: three
+# failed ping targets of one job are three, and the job is named once)
 PROM_TARGETS_PY='
 import json
 import sys
@@ -137,8 +161,32 @@ try:
     targets = json.load(sys.stdin)["data"]["activeTargets"]
 except (KeyError, TypeError, ValueError):
     sys.exit(1)
-down = sorted({t.get("labels", {}).get("job", "?") for t in targets if t.get("health") != "up"})
-print(len(targets), len(down), ",".join(down))
+down = [t for t in targets if t.get("health") != "up"]
+jobs = sorted({t.get("labels", {}).get("job", "?") for t in down})
+print(len(targets), len(down), ",".join(jobs))
+'
+
+# Tailnet state (stdin: tailscale status --json). Prints two lines: whether
+# this node is offered as an exit node (yes/no), then the other devices that
+# are offline as "name (OS), name (OS)". Names in DS_AUDIT_TAILNET_IGNORE
+# (comma separated) are skipped, for devices that are often switched off.
+TAILNET_PY='
+import json
+import os
+import sys
+
+try:
+    status = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+ignore = {n.strip().lower() for n in os.environ.get("DS_AUDIT_TAILNET_IGNORE", "").split(",") if n.strip()}
+offline = []
+for peer in (status.get("Peer") or {}).values():
+    name = peer.get("HostName") or peer.get("DNSName") or "?"
+    if peer.get("Online") is False and name.lower() not in ignore:
+        offline.append("%s (%s)" % (name, peer.get("OS") or "?"))
+print("yes" if (status.get("Self") or {}).get("ExitNodeOption") else "no")
+print(", ".join(sorted(offline)))
 '
 
 #===============================================================================
@@ -158,6 +206,10 @@ Options:
 
 It changes nothing on the Pi.
 Exit status: 0 all checks passed, 1 warnings, 2 failures.
+
+Environment:
+  DS_AUDIT_TAILNET_IGNORE  Comma-separated tailnet device names that may be
+                           offline without a warning
 EOF
 }
 
@@ -343,6 +395,40 @@ project_present() {
     return 1
 }
 
+# The PIDs of the processes that run the Bridge, into BRIDGE_PIDS: a Python
+# interpreter started on ${BRIDGE_DIR}/app.py, by absolute path or from the
+# Bridge's own directory (how its crontab entry starts it). A shell wrapper
+# around it does not count. Returns 1 when ps is missing.
+find_bridge_pids() {
+    local ps_out pid comm args word script dir bridge_app
+    local -a words
+    BRIDGE_PIDS=()
+    have ps || return 1
+    ps_out=$(ps -ww -eo pid=,comm=,args= 2>/dev/null) || return 1
+    bridge_app=$(readlink -m "${BRIDGE_DIR}/app.py" 2>/dev/null) || bridge_app="${BRIDGE_DIR}/app.py"
+    while read -r pid comm args; do
+        [[ "${comm}" == python* ]] || continue
+        read -ra words <<<"${args}"
+        script=""
+        for word in "${words[@]}"; do
+            if [[ "${word}" == *app.py ]]; then
+                script="${word}"
+                break
+            fi
+        done
+        [[ -n "${script}" ]] || continue
+        if [[ "${script}" != /* ]]; then
+            # A relative script path is relative to the process's directory
+            dir=$(readlink "/proc/${pid}/cwd" 2>/dev/null) || continue
+            script="${dir}/${script}"
+        fi
+        script=$(readlink -m "${script}" 2>/dev/null) || continue
+        if [[ "${script}" == "${bridge_app}" ]]; then
+            BRIDGE_PIDS+=("${pid}")
+        fi
+    done <<<"${ps_out}"
+}
+
 # Reports whether a monitoring service's container is running. Returns 0 when
 # it is (C_NAME is set), so that the detailed checks can go on.
 check_container() {
@@ -463,10 +549,39 @@ check_containers() {
     if ((problems == 0)); then
         pass "${running} containers running, none stopped, restarting or unhealthy"
     fi
+    check_restart_counts
+}
+
+# Docker's own restarts of a container (its restart policy at work) show up in
+# RestartCount; a container recreated or restarted by hand starts again at 0
+check_restart_counts() {
+    local name count out restarted=0
+    local -a names=()
+    while IFS='|' read -r name _; do
+        if [[ -n "${name}" ]]; then
+            names+=("${name}")
+        fi
+    done <<<"${CONTAINER_TABLE}"
+    ((${#names[@]} > 0)) || return 0
+    out=$(timeout 20 docker inspect --format '{{.Name}}|{{.RestartCount}}' "${names[@]}" 2>/dev/null) || true
+    while IFS='|' read -r name count; do
+        if [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt 0 ]]; then
+            warn "${name#/} has been restarted ${count} times by Docker since it was last started"
+            fix "docker logs --tail 50 ${name#/}"
+            restarted=$((restarted + 1))
+        fi
+    done <<<"${out}"
+    if ((restarted == 0)); then
+        if [[ -n "${out}" ]]; then
+            pass "No container has been restarted by Docker (every restart count is 0)"
+        else
+            note "Could not read the container restart counts"
+        fi
+    fi
 }
 
 check_pihole() {
-    local answer
+    local answer pihole_name=""
     section "Pi-hole"
     if [[ "${DOCKER_OK}" == "true" ]]; then
         if ! find_container_by_name pihole; then
@@ -479,6 +594,7 @@ check_pihole() {
             return 0
         fi
         pass "Pi-hole container: ${C_STATUS}"
+        pihole_name="${C_NAME}"
     fi
     if have dig; then
         answer=$(timeout 10 dig @127.0.0.1 +time=3 +tries=1 +short cloudflare.com A 2>/dev/null) || answer=""
@@ -489,11 +605,73 @@ check_pihole() {
             fix "cd ~/pi-hole && docker compose logs --tail 50"
         fi
     fi
+    if [[ -n "${pihole_name}" ]]; then
+        check_pihole_details "${pihole_name}"
+    fi
+}
+
+# Blocking, the gravity database and today's FTL errors of the running Pi-hole
+# container $1 (Pi-hole v6: pihole-FTL --config, /var/log/pihole/FTL.log)
+check_pihole_details() {
+    local name="$1" state rc mtime now days today closed
+    state=$(timeout 20 docker exec "${name}" pihole-FTL --config dns.blocking.active 2>/dev/null) || state=""
+    state="${state//[[:space:]]/}"
+    case "${state}" in
+        true) pass "Pi-hole blocking is enabled" ;;
+        false)
+            warn "Pi-hole blocking is switched off - nothing is being blocked"
+            fix "docker exec ${name} pihole enable"
+            ;;
+        *) note "Could not read whether Pi-hole blocking is enabled" ;;
+    esac
+
+    rc=0
+    timeout 20 docker exec "${name}" test -s "${PIHOLE_GRAVITY_DB}" >/dev/null 2>&1 || rc=$?
+    case "${rc}" in
+        0)
+            mtime=$(timeout 20 docker exec "${name}" stat -c %Y "${PIHOLE_GRAVITY_DB}" 2>/dev/null) || mtime=""
+            if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
+                now=$(date +%s)
+                days=$(((now - mtime) / 86400))
+                if ((days > GRAVITY_MAX_DAYS)); then
+                    warn "Pi-hole's gravity database is ${days} days old - Pi-hole rebuilds it weekly"
+                    fix "docker exec ${name} pihole -g"
+                else
+                    pass "Pi-hole's gravity database is ${days} days old"
+                fi
+            else
+                note "Could not read the age of Pi-hole's gravity database"
+            fi
+            ;;
+        1)
+            fail "Pi-hole has no gravity database (${PIHOLE_GRAVITY_DB}) - no blocklist is loaded"
+            fix "docker exec ${name} pihole -g"
+            ;;
+        *) note "Could not look for Pi-hole's gravity database" ;;
+    esac
+
+    # The container's own date, so that it matches the timestamps in its log
+    today=$(timeout 10 docker exec "${name}" date +%F 2>/dev/null) || today=""
+    closed=""
+    if [[ "${today}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+        closed=$(timeout 30 docker exec "${name}" grep -c "${today}.*Connection prematurely closed" "${PIHOLE_FTL_LOG}" 2>/dev/null) || true
+    fi
+    if [[ ! "${closed}" =~ ^[0-9]+$ ]]; then
+        note "Could not read today's lines of ${PIHOLE_FTL_LOG}"
+    elif ((closed > FTL_CLOSED_FAIL)); then
+        fail "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (more than ${FTL_CLOSED_FAIL})"
+        fix "Look at Unbound's TCP settings (tcp-idle-timeout is in milliseconds) - see unbound/ROLLBACK.txt"
+    elif ((closed > FTL_CLOSED_WARN)); then
+        warn "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (the target is ${FTL_CLOSED_WARN})"
+        fix "docker exec ${name} grep 'Connection prematurely closed' ${PIHOLE_FTL_LOG}"
+    else
+        pass "Pi-hole FTL logged no \"Connection prematurely closed\" lines today"
+    fi
 }
 
 check_monitoring() {
     local code body summary targets down names
-    section "Prometheus and Grafana"
+    section "Prometheus, Grafana and the node exporter"
     code=$(http_code "http://127.0.0.1:${PROMETHEUS_PORT}/-/ready")
     if [[ "${code}" == "200" ]]; then
         pass "Prometheus is ready (port ${PROMETHEUS_PORT})"
@@ -505,7 +683,7 @@ check_monitoring() {
                 if [[ "${down}" == "0" ]]; then
                     pass "All ${targets} Prometheus targets are up"
                 else
-                    warn "${down} of ${targets} Prometheus targets are down: ${names}"
+                    warn "${down} of ${targets} Prometheus targets are down (jobs: ${names//,/, })"
                     fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see which and why"
                 fi
             fi
@@ -521,6 +699,14 @@ check_monitoring() {
     else
         fail "Grafana is not healthy on port ${GRAFANA_PORT} (HTTP ${code})"
         fix "cd ~/internet-monitoring && docker compose logs --tail 50 grafana"
+    fi
+
+    code=$(http_code "http://127.0.0.1:${NODE_EXPORTER_PORT}/metrics")
+    if [[ "${code}" == "200" ]]; then
+        pass "The node exporter answers (port ${NODE_EXPORTER_PORT})"
+    else
+        fail "The node exporter does not answer on port ${NODE_EXPORTER_PORT} (HTTP ${code})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 nodeexp"
     fi
 }
 
@@ -626,13 +812,25 @@ check_pihole_upstream() {
 }
 
 check_suricata() {
-    local rules summary total high medium low
+    local rules summary total high medium low mtime now days
     section "Suricata"
     check_container suricata "Suricata" || return 0
 
     rules=$(timeout 20 docker exec "${C_NAME}" sh -c "test -s ${SURICATA_RULES} && grep -c '^alert ' ${SURICATA_RULES}" 2>/dev/null) || true
     if [[ "${rules}" =~ ^[0-9]+$ && "${rules}" -gt 0 ]]; then
         pass "Suricata has ${rules} rules loaded"
+        # The rules only change when suricata-update runs (a daily cron job on the live Pi)
+        mtime=$(timeout 20 docker exec "${C_NAME}" stat -c %Y "${SURICATA_RULES}" 2>/dev/null) || mtime=""
+        if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
+            now=$(date +%s)
+            days=$(((now - mtime) / 86400))
+            if ((days > SURICATA_RULES_MAX_DAYS)); then
+                warn "Suricata's rules are ${days} days old - nothing updates them unless suricata-update runs from cron"
+                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
+            else
+                pass "Suricata's rules were updated ${days} days ago"
+            fi
+        fi
     else
         warn "Suricata has no rules loaded - it runs without detections"
         fix "cd ~/internet-monitoring && docker compose run --rm --no-deps suricata suricata-update, then docker compose restart suricata"
@@ -858,7 +1056,7 @@ check_fing() {
 }
 
 check_bridge() {
-    local code cert_pem enddate end_epoch end_date now days mode ufw_out rc
+    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out rc pid_list
     section "Death Star Bridge"
     if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
         note "No Bridge found at ${BRIDGE_DIR} - skipped"
@@ -871,6 +1069,28 @@ check_bridge() {
         fix "The crontab starts it at boot and every 5 minutes - check: crontab -l, and ${BRIDGE_DIR}/restart.sh"
     else
         pass "The Bridge answers on HTTPS port ${BRIDGE_HTTPS_PORT} (HTTP ${code})"
+    fi
+
+    # Exactly one copy: the watchdog starts a new one when none runs, and a second one cannot bind the port
+    if find_bridge_pids; then
+        case "${#BRIDGE_PIDS[@]}" in
+            0)
+                if [[ "${code}" == "000" ]]; then
+                    note "No Bridge process is running (looked for python on ${BRIDGE_DIR}/app.py)"
+                else
+                    warn "The Bridge answers, but no Python process running ${BRIDGE_DIR}/app.py was found - it may be started another way"
+                fi
+                ;;
+            1) pass "Exactly one Bridge process is running (PID ${BRIDGE_PIDS[0]})" ;;
+            *)
+                pid_list=$(
+                    IFS=,
+                    printf '%s' "${BRIDGE_PIDS[*]}"
+                )
+                warn "${#BRIDGE_PIDS[@]} copies of the Bridge are running (PIDs ${BRIDGE_PIDS[*]}) - there must be exactly 1"
+                fix "ps -fp ${pid_list} and stop the extra copies (the crontab watchdog starts one if none is left)"
+                ;;
+        esac
     fi
 
     if have openssl && [[ "${code}" != "000" ]]; then
@@ -895,13 +1115,25 @@ check_bridge() {
         fi
     fi
 
-    # The Bridge is HTTPS-only: its plain-HTTP port must stay on localhost
+    # The Bridge is HTTPS-only for the network: plain HTTP is for the speaker
+    # routines on the Pi itself, so it must answer locally and listen on localhost only
+    http_status=$(http_code "http://127.0.0.1:${BRIDGE_HTTP_PORT}/")
+    if [[ "${http_status}" == "000" ]]; then
+        fail "The Bridge does not answer on local HTTP port ${BRIDGE_HTTP_PORT} - the speaker routines use it"
+        fix "The crontab restarts the Bridge within 5 minutes - check: crontab -l, and ${BRIDGE_DIR}/restart.sh"
+    else
+        pass "The Bridge answers on local HTTP port ${BRIDGE_HTTP_PORT} (HTTP ${http_status})"
+    fi
     rc=0
     loopback_only "${BRIDGE_HTTP_PORT}" || rc=$?
     case "${rc}" in
         0) pass "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} listens on localhost only" ;;
         1) fail "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} is reachable from other hosts - it must stay on localhost (HTTPS only on ${BRIDGE_HTTPS_PORT})" ;;
-        *) note "Nothing listens on the Bridge's plain HTTP port ${BRIDGE_HTTP_PORT}" ;;
+        *)
+            if [[ "${http_status}" != "000" ]]; then
+                note "Could not tell which address the Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} listens on (ss is missing or gave no answer)"
+            fi
+            ;;
     esac
 
     if [[ -e "${BRIDGE_DIR}/ca/ca.key" ]]; then
@@ -931,6 +1163,7 @@ check_bridge() {
 # Tailscale and OS updates
 #===============================================================================
 check_tailscale() {
+    local status_json summary exit_node offline
     section "Tailscale"
     if ! have tailscale; then
         note "Tailscale is not installed (optional)"
@@ -941,6 +1174,37 @@ check_tailscale() {
     else
         warn "Tailscale is installed but not connected"
         fix "tailscale status (log in again with: sudo tailscale up --accept-dns=false)"
+        return 0
+    fi
+
+    if ! have python3; then
+        note "python3 is not installed - the exit node and the other tailnet devices were not checked"
+        return 0
+    fi
+    status_json=$(timeout 20 tailscale status --json 2>/dev/null) || status_json=""
+    summary=$(python3 -c "${TAILNET_PY}" <<<"${status_json}" 2>/dev/null) || summary=""
+    if [[ -z "${summary}" ]]; then
+        note "Could not read the tailnet details (tailscale status --json)"
+        return 0
+    fi
+    # Line 1: exit node offered (yes/no); line 2: the offline devices, if any
+    exit_node="" offline=""
+    {
+        read -r exit_node
+        IFS= read -r offline
+    } <<<"${summary}"
+
+    if [[ "${exit_node}" == "yes" ]]; then
+        pass "Tailscale is offering this Pi as an exit node"
+    else
+        warn "Tailscale is not offering this Pi as an exit node (this Pi normally does, next to its subnet route)"
+        fix "sudo tailscale set --advertise-exit-node, then approve it in the Tailscale admin console (Machines, Edit route settings)"
+    fi
+    if [[ -n "${offline}" ]]; then
+        warn "Tailnet devices that are offline: ${offline}"
+        fix "tailscale status (a switched-off device is expected; DS_AUDIT_TAILNET_IGNORE=name,name skips named devices)"
+    else
+        pass "No other tailnet device is reported offline"
     fi
 }
 
