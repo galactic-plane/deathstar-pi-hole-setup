@@ -68,8 +68,9 @@ FTL_CLOSED_WARN=0
 FTL_CLOSED_FAIL=3000
 # Docker restarts of one container (its RestartCount): a warning above this number
 RESTART_WARN=5
-# Pi-hole rebuilds gravity weekly: warn when the database is older than this
-GRAVITY_MAX_DAYS=8
+# Pi-hole rebuilds gravity weekly: warn when the database is more than this many
+# days old, so a rebuild that is a day or two late does not warn
+GRAVITY_MAX_DAYS=10
 # suricata-update should run daily from cron: warn when the rules are older
 SURICATA_RULES_MAX_DAYS=7
 NTOPNG_URL="http://127.0.0.1:3000"
