@@ -345,17 +345,18 @@ ds_security_override_pause() {
     mv -f "${override}" "${override}.paused"
 }
 
-# Undo ds_security_override_pause, then re-create the override if the playbook
-# changed what the base file defines
+# Undo ds_security_override_pause, then re-check the override in case the
+# playbook changed what the base file defines. Does nothing when nothing was
+# paused: on a first install the override is created by ds_security_deploy,
+# after the ntopng image exists.
 ds_security_override_resume() {
     local override
     override="$(ds_security_override_file)"
-    if [[ -f "${override}.paused" ]]; then
-        if [[ -f "${override}" ]]; then
-            rm -f "${override}.paused"
-        else
-            mv -f "${override}.paused" "${override}"
-        fi
+    [[ -f "${override}.paused" ]] || return 0
+    if [[ -f "${override}" ]]; then
+        rm -f "${override}.paused"
+    else
+        mv -f "${override}.paused" "${override}"
     fi
     ds_security_ensure_override
 }
