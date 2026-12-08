@@ -4,7 +4,7 @@ global:
 # Every alert goes to one receiver: the ntfy topic deathstar-alerts.
 route:
   receiver: ntfy
-  group_by: ["alertname", "instance"]
+  group_by: ["alertname"]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
