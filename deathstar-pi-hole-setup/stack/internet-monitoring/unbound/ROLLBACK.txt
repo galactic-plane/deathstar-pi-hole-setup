@@ -5,7 +5,9 @@ Config (live):   ~/internet-monitoring/unbound/unbound.conf
 Config (repo):   deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf
 Container:       internet-monitoring-unbound-1   (image mvance/unbound-rpi:1.22.0)
 Listens on:      port 5335 (Docker network name "unbound"; host 127.0.0.1:5335)
-Used by:         Pi-hole, as its only upstream resolver
+Used by:         Pi-hole, as its only upstream resolver. A fresh install leaves
+                 Pi-hole's upstream unchanged until you switch it over (see the
+                 last section).
 
 Current tuning (fixed 2026-12-07)
 ---------------------------------
@@ -62,8 +64,9 @@ Verify afterwards
 
 If Unbound cannot be fixed quickly
 ----------------------------------
-Pi-hole stops resolving when its only upstream is down. To restore DNS for the
-whole network at once, point Pi-hole at public resolvers, then fix Unbound:
+If Pi-hole uses Unbound as its only upstream, it stops resolving when Unbound is
+down. To restore DNS for the whole network at once, point Pi-hole at public
+resolvers, then fix Unbound:
 
   docker exec pihole pihole-FTL --config dns.upstreams '["1.1.1.1","1.0.0.1"]'
 

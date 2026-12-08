@@ -32,7 +32,9 @@ networks:
     name: internet-monitoring-back-tier
 
 services:
-  # Recursive DNS resolver with DNSSEC. Pi-hole's only upstream (unbound#5335).
+  # Recursive DNS resolver with DNSSEC. Meant to be Pi-hole's only upstream
+  # (unbound#5335); a fresh install leaves Pi-hole's upstream alone until you
+  # switch it over (setup prints the command).
   # Published on loopback only; Pi-hole reaches it over back-tier.
   unbound:
     image: mvance/unbound-rpi:1.22.0
