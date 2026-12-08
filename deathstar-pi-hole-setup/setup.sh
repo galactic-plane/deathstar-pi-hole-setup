@@ -1885,7 +1885,7 @@ install_security_stack() {
         return 0
     fi
     
-    local monitoring_dir
+    local monitoring_dir problems
     monitoring_dir="$(ds_monitoring_dir)"
     if [[ ! -f "${monitoring_dir}/docker-compose.yml" ]]; then
         print_warning "${monitoring_dir}/docker-compose.yml not found - the security services need the monitoring stack"
@@ -1896,7 +1896,8 @@ install_security_stack() {
     if ds_security_deploy; then
         print_success "Security services are installed"
     else
-        print_warning "Some security services need attention: ${DS_SECURITY_PROBLEMS[*]}"
+        problems="$(ds_security_problems_text)"
+        print_warning "Some security services need attention: ${problems}"
         print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
     fi
     
@@ -2051,6 +2052,7 @@ harden_pi_security() {
     # Read the Pi's current rules for that port first and put them back below.
     local -a bridge_rules=()
     if [[ "${DRY_RUN}" != "1" ]]; then
+        # shellcheck disable=SC2154  # DS_BRIDGE_PORT is defined in lib/security_stack.sh
         mapfile -t bridge_rules < <(sudo ufw show added 2>/dev/null | grep -E "^ufw .*[ /]${DS_BRIDGE_PORT}([ /]|$)" | sed -E "s/ comment '.*'\$//" || true)
     fi
     # Ensure UFW service is available and reset to clean state
@@ -2251,6 +2253,7 @@ verify_installation() {
         # Security services (a missing one is a warning, not a failed install)
         local running_names security_svc
         running_names=$(${DOCKER_CMD} ps --format "{{.Names}}" 2>/dev/null || true)
+        # shellcheck disable=SC2154  # DS_SECURITY_SERVICES is defined in lib/security_stack.sh
         for security_svc in "${DS_SECURITY_SERVICES[@]}"; do
             if grep -qx "internet-monitoring-${security_svc}-1" <<< "${running_names}"; then
                 rich_check "${security_svc} Container" "PASS" "Container is running"

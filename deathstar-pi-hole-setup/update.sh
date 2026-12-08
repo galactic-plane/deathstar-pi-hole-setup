@@ -3,8 +3,10 @@
 # File: update.sh
 # Project: Death Star Pi-hole Setup
 # Description: Update script for Pi-hole, Grafana, Prometheus and all
-#              internet-monitoring components. Works even if setup was never
-#              run - will only update what's currently installed.
+#              internet-monitoring components, including the security
+#              services (Unbound, Suricata, ntopng, Alertmanager, ntfy) and
+#              the Fing agent. Works even if setup was never run - will only
+#              update what's currently installed.
 #
 # Target Environment:
 #   OS: Raspberry Pi OS aarch64
@@ -39,6 +41,16 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 # Grafana first-start password cleanup, playbook lock)
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh"
+
+# Load the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy).
+# Required: the monitoring stack is updated through it.
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh"
+else
+    echo "Error: lib/security_stack.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
 
 # Initialize logging for this script
 log_init "update"
@@ -165,6 +177,8 @@ PROMETHEUS_PORT="${DS_PROMETHEUS_PORT:-9090}"
 # Ansible is installed by setup.sh into this virtual environment
 ANSIBLE_VENV="${HOME}/.local/venv-ansible"
 REBOOT_REQUIRED=false
+# Things that need a manual follow-up; listed at the end of the update
+UPDATE_ATTENTION=()
 
 # Hardware detection (with better error handling)
 if [[ -f /proc/device-tree/model ]]; then
@@ -433,13 +447,89 @@ update_service() {
     fi
 }
 
+# Function to update the internet-monitoring stack: Grafana, Prometheus, the
+# exporters and the security services. update_service cannot do this: it pulls
+# every image (ntopng is built locally and has no registry image) and skips
+# the restart as soon as one pull fails.
+update_monitoring_stack() {
+    local dir="${CONFIG_DIR}/internet-monitoring"
+    local problems status=0
+    
+    if ! check_directory "${dir}" "Internet Monitoring"; then
+        print_warning "⚠️ Skipping Internet Monitoring (not installed or directory not found)"
+        return 1
+    fi
+    
+    print_status "🔄 Updating Internet Monitoring (including Unbound, Suricata, ntopng, Alertmanager and ntfy)..."
+    if ds_update_monitoring_stack; then
+        print_success "✅ Internet Monitoring is up to date"
+    else
+        status=1
+        problems=$(ds_security_problems_text)
+        UPDATE_ATTENTION+=("Internet Monitoring: ${problems:-could not be updated} (check: cd ${dir} && docker compose ps)")
+    fi
+    
+    if ds_unbound_recreated_hint; then
+        UPDATE_ATTENTION+=("Unbound was recreated - if DNS stops answering, run: docker restart pihole")
+    fi
+    return "${status}"
+}
+
+# Function to refresh Pi-hole's blocklists (gravity)
+update_pihole_gravity() {
+    if ! ds_update_pihole_gravity; then
+        UPDATE_ATTENTION+=("Pi-hole gravity update failed - retry with: docker exec pihole pihole -g")
+    fi
+}
+
+# Function to pull the Fing agent image. The agent runs outside the compose
+# projects, so a new image only takes effect once its container is recreated.
+update_fing_agent() {
+    if ds_update_fing_agent; then
+        # shellcheck disable=SC2154  # DS_FING_STALE is defined in lib/security_stack.sh
+        if [[ "${DS_FING_STALE}" == "true" ]]; then
+            UPDATE_ATTENTION+=("A newer Fing agent image was pulled - recreate the ${DS_FING_CONTAINER} container to use it")
+        fi
+    else
+        UPDATE_ATTENTION+=("Could not pull the Fing agent image (${DS_FING_IMAGE})")
+    fi
+}
+
+# Function to wait for Pi-hole to answer DNS, then refresh its blocklists
+check_pihole_dns_and_update_gravity() {
+    print_status "🔎 Waiting for Pi-hole DNS to answer..."
+    if ds_wait_for_pihole_dns; then
+        print_success "✅ Pi-hole is answering DNS queries"
+        update_pihole_gravity
+    else
+        print_error "❌ Pi-hole is not answering DNS - devices using it (including your tailnet) cannot resolve names"
+        print_status "💡 Check: cd ${CONFIG_DIR}/pi-hole && docker compose logs --tail 50"
+    fi
+}
+
+# Function to check that the security services are running after an update
+check_security_containers() {
+    local svc running
+    running=$(docker ps --format '{{.Names}}')
+    # shellcheck disable=SC2154  # DS_SECURITY_SERVICES is defined in lib/security_stack.sh
+    for svc in "${DS_SECURITY_SERVICES[@]}"; do
+        if grep -qx "internet-monitoring-${svc}-1" <<< "${running}"; then
+            print_success "✅ ${svc} is running"
+        else
+            print_warning "⚠️ ${svc} container not found"
+            UPDATE_ATTENTION+=("${svc} is not running (check: cd ${CONFIG_DIR}/internet-monitoring && docker compose ps)")
+        fi
+    done
+}
+
 # Function to clean up unused Docker resources
 cleanup_docker() {
     print_status "🧹 Cleaning up unused Docker resources..."
     
-    # Remove unused images only. (docker system prune would also delete any
-    # stopped containers and unused networks, including ones you stopped on
-    # purpose.)
+    # Remove unused images only. Images used by any container, running or not,
+    # are kept - including the locally built ntopng image, which cannot be
+    # pulled back. (docker system prune would also delete any stopped
+    # containers and unused networks, including ones you stopped on purpose.)
     if docker image prune --all -f; then
         print_success "✅ Cleaned up unused Docker images"
     else
@@ -538,6 +628,14 @@ verify_pi5_optimizations() {
     fi
 }
 
+# Function to put the security services' compose override back after the
+# playbook, or write it again if the playbook replaced docker-compose.yml with
+# a version that lacks the five services
+restore_security_override() {
+    ds_security_override_resume || print_warning "⚠️ Could not restore the security services' compose override"
+    ds_security_ensure_override || print_warning "⚠️ Could not check the security services' compose definition (run ./update.sh again or see: cd ${CONFIG_DIR}/internet-monitoring && docker compose config)"
+}
+
 # Function to update internet-pi repository and re-run playbook
 update_via_playbook() {
     print_status "🔄 Updating via Ansible playbook method..."
@@ -572,6 +670,11 @@ update_via_playbook() {
             ds_lock_internet_pi_pihole
         fi
         
+        # The playbook rewrites the monitoring docker-compose.yml and starts
+        # it with "build: never". Set the security services' override aside
+        # so it cannot fail on an image that has not been built.
+        ds_security_override_pause || print_warning "⚠️ Could not set the security services' compose override aside"
+        
         # Re-run the playbook (setup.sh writes the inventory file)
         local -a inventory_args=()
         [[ -f "inventory" ]] && inventory_args=(-i inventory)
@@ -581,9 +684,11 @@ update_via_playbook() {
             # The playbook re-renders Grafana and Shelly files (with default
             # passwords and 0644 permissions) - clean them up again
             ds_apply_stack_hardening --wait || print_warning "⚠️ Some hardening steps need attention (see above)"
+            restore_security_override
             return 0
         else
             print_error "❌ Playbook failed"
+            restore_security_override
             return 1
         fi
     else
@@ -674,6 +779,8 @@ check_non_docker_updates() {
 
 # Main update function
 main() {
+    local attention_item
+    
     # Start performance monitoring for entire script
     log_performance_start "update_total"
     
@@ -815,19 +922,14 @@ main() {
         # Update Pi-hole
         if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
             update_service "${CONFIG_DIR}/pi-hole" "Pi-hole"
-            print_status "🔎 Waiting for Pi-hole DNS to answer..."
-            if ds_wait_for_pihole_dns; then
-                print_success "✅ Pi-hole is answering DNS queries"
-            else
-                print_error "❌ Pi-hole is not answering DNS - devices using it (including your tailnet) cannot resolve names"
-                print_status "💡 Check: cd ${CONFIG_DIR}/pi-hole && docker compose logs --tail 50"
-            fi
+            check_pihole_dns_and_update_gravity
             echo
         fi
         
-        # Update Internet Monitoring (Grafana, Prometheus, etc.)
+        # Update Internet Monitoring (Grafana, Prometheus, the exporters and
+        # the security services)
         if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
-            update_service "${CONFIG_DIR}/internet-monitoring" "Internet Monitoring"
+            update_monitoring_stack
             echo
         fi
         
@@ -847,6 +949,10 @@ main() {
             echo
         fi
         
+        # Fing agent (started with docker run, outside the compose projects)
+        update_fing_agent
+        echo
+        
         # Clean up unused Docker resources
         cleanup_docker
         
@@ -863,6 +969,16 @@ main() {
         
         if update_via_playbook; then
             print_success "✅ Playbook update completed"
+            
+            # The playbook recreates the base stacks and knows nothing about
+            # the security services: bring them (and the rest) up to date
+            if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
+                check_pihole_dns_and_update_gravity
+            fi
+            if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
+                update_monitoring_stack
+            fi
+            update_fing_agent
         else
             print_error "❌ Playbook update failed"
             exit 1
@@ -911,11 +1027,21 @@ main() {
         else
             print_warning "⚠️ Prometheus container not found"
         fi
+        
+        # Check the security services
+        check_security_containers
     fi
     
     # Final status
     echo
-    print_success "🎉 Death Star Pi Update Complete!"
+    if [[ ${#UPDATE_ATTENTION[@]} -eq 0 ]]; then
+        print_success "🎉 Death Star Pi Update Complete!"
+    else
+        print_warning "⚠️ Death Star Pi update finished, but ${#UPDATE_ATTENTION[@]} item(s) need your attention:"
+        for attention_item in "${UPDATE_ATTENTION[@]}"; do
+            print_warning "   • ${attention_item}"
+        done
+    fi
     
     # Check if reboot is required
     if [[ "${REBOOT_REQUIRED}" == "true" ]]; then
@@ -951,6 +1077,8 @@ main() {
     if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
         echo -e "  📊 Grafana:        http://${NEW_HOSTNAME}:${GRAFANA_PORT}"
         echo -e "  📈 Prometheus:     http://${NEW_HOSTNAME}:${PROMETHEUS_PORT}"
+        echo -e "  🔔 ntfy:           http://${NEW_HOSTNAME}:8085"
+        echo -e "  🌐 ntopng:         http://127.0.0.1:3000 (only on the Pi - use ssh -L 3000:127.0.0.1:3000)"
     fi
     echo
     echo -e "${GREEN}Alternative access via IP:${NC}"
@@ -971,11 +1099,14 @@ main() {
     if [[ "${UPDATE_METHOD}" == "docker" ]]; then
         if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
             echo -e "  • Pi-hole (latest Docker images)"
+            echo -e "  • Pi-hole blocklists (gravity)"
         fi
         if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
             echo -e "  • Grafana (latest Docker images)"
             echo -e "  • Prometheus (latest Docker images)"
             echo -e "  • Internet monitoring exporters"
+            echo -e "  • Unbound, Suricata, Alertmanager and ntfy (latest Docker images)"
+            echo -e "  • ntopng (rebuilt locally - it is never pulled)"
         fi
         if [[ "${SHELLY_INSTALLED}" == "true" ]]; then
             echo -e "  • Shelly Plug monitoring"
@@ -986,17 +1117,23 @@ main() {
         if [[ "${AIRGRADIENT_INSTALLED}" == "true" ]]; then
             echo -e "  • AirGradient monitoring"
         fi
+        echo -e "  • Fing agent image (if the agent is installed)"
         echo -e "  • PADD (Pi-hole Admin Dashboard Display)"
     else
         echo -e "  • Complete system refresh via Ansible"
         echo -e "  • All components updated to latest versions"
         echo -e "  • Configuration files refreshed"
         echo -e "  • internet-pi repository updated"
+        if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
+            echo -e "  • Security services brought up to date (Unbound, Suricata, ntopng, Alertmanager, ntfy)"
+        fi
+        echo -e "  • Fing agent image (if the agent is installed)"
     fi
     echo
     echo -e "${YELLOW}💡 Post-Update Tips:${NC}"
     echo -e "  • Check Grafana dashboards for any layout changes"
     echo -e "  • Verify Pi-hole blocklists are still active"
+    echo -e "  • Check the security services any time with ${BLUE}./status.sh${NC}"
     echo -e "  • Monitor logs for any issues: ${BLUE}docker logs <container_name>${NC}"
     echo -e "  • System packages have been updated to latest versions"
     echo -e "  • Ansible has been updated to latest version"
