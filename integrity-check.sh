@@ -1156,7 +1156,7 @@ SECURITY_STACK_DIR="deathstar-pi-hole-setup/stack/internet-monitoring"
 # the timeout written down, and unbound-checkconf
 check_unbound_config() {
     local conf="${SECURITY_STACK_DIR}/unbound/unbound.conf"
-    local timeout_re='^[[:space:]]*tcp-idle-timeout:[[:space:]]*300000[[:space:]]*$'
+    local timeout_re='^[[:space:]]*tcp-idle-timeout:[[:space:]]*120000[[:space:]]*$'
     local tcp_re='^[[:space:]]*incoming-num-tcp:[[:space:]]*100[[:space:]]*$'
     local timeout_lines tcp_lines tmp_conf output
 
@@ -1167,10 +1167,10 @@ check_unbound_config() {
 
     timeout_lines=$(grep -E '^[[:space:]]*tcp-idle-timeout:' "${conf}" || true)
     if [[ "${timeout_lines}" =~ ${timeout_re} ]]; then
-        category_check "Unbound tcp-idle-timeout is 300000" "PASS" "300000 ms = 5 minutes"
+        category_check "Unbound tcp-idle-timeout is 120000" "PASS" "120000 ms = 2 minutes (the most Unbound 1.22 applies)"
     else
-        category_check "Unbound tcp-idle-timeout is 300000" "FAIL" \
-            "Expected one 'tcp-idle-timeout: 300000' line (milliseconds; 300 would be 300 ms). Found: ${timeout_lines//$'\n'/; }"
+        category_check "Unbound tcp-idle-timeout is 120000" "FAIL" \
+            "Expected one 'tcp-idle-timeout: 120000' line (milliseconds; 300 would be 300 ms). Found: ${timeout_lines//$'\n'/; }"
     fi
 
     if grep -Eiq '^[[:space:]]*#.*tcp-idle-timeout.*milliseconds' "${conf}"; then
@@ -1194,8 +1194,8 @@ check_unbound_config() {
         category_check "Unbound config passes unbound-checkconf" "WARN" "Could not create a temporary file - skipped"
         return
     fi
-    # The image's own paths (chroot, pid file, trust anchor) do not exist here
-    grep -Ev '^[[:space:]]*(username|chroot|directory|auto-trust-anchor-file|pidfile|logfile):' "${conf}" >"${tmp_conf}" || true
+    # The image's own paths (chroot, pid file, trust anchor, root hints) do not exist here
+    grep -Ev '^[[:space:]]*(username|chroot|directory|auto-trust-anchor-file|pidfile|logfile|root-hints):' "${conf}" >"${tmp_conf}" || true
     if output=$(unbound-checkconf "${tmp_conf}" 2>&1); then
         category_check "Unbound config passes unbound-checkconf" "PASS" "No errors"
     else
@@ -1350,7 +1350,7 @@ check_config_list() {
 # A made-up comparison with a file in every drift class, to prove that only
 # changes made on the Pi block a push and that the ignore list covers secrets
 check_drift_classification() {
-    local work ha hb hc expected actual rel leaked=""
+    local work ha hb hc zero expected actual listing rel leaked=""
 
     if ! work=$(mktemp -d "${TMPDIR:-/tmp}/integrity-drift.XXXXXX"); then
         category_check "Drift classification" "WARN" "Could not create a temporary directory - skipped"
@@ -1383,6 +1383,35 @@ check_drift_classification() {
     else
         category_check "Drift classification without a push record" "FAIL" "Got: ${actual//$'\n'/; }"
     fi
+
+    # A made-up answer from the Pi: ignored paths are dropped, and a link that points to no file
+    # becomes an entry nothing matches (a difference) instead of failing the whole check
+    zero=$(printf '%064d' 0)
+    mkdir -p "${work}/parsed"
+    printf '%s\n' '#DRIFT-CURRENT' "${ha}  ./same.txt" "${hb}  ./.env" '#DRIFT-HASH-RC 0' \
+        '#DRIFT-BROKEN ./dead.sh' '#DRIFT-BROKEN ./x.key' '#DRIFT-END' >"${work}/raw"
+    expected=$(printf '%s  %s\n' "${ha}" same.txt "${zero}" dead.sh)
+    actual=""
+    if drift_snapshot_parse "${work}/raw" "${work}/parsed" 2>/dev/null; then
+        actual=$(<"${work}/parsed/current")
+    fi
+    if [[ "${actual}" == "${expected}" ]]; then
+        category_check "Drift snapshot keeps a broken link and drops ignored paths" "PASS" "A link to no file shows up as a difference; .env and key files are not compared"
+    else
+        category_check "Drift snapshot keeps a broken link and drops ignored paths" "FAIL" "Got: ${actual//$'\n'/; }"
+    fi
+
+    # The repository side: a link to a file is deployed (and listed) like a file; a broken one is refused
+    mkdir -p "${work}/repo/${DRIFT_SOURCE_DIR}"
+    printf 'x\n' >"${work}/repo/${DRIFT_SOURCE_DIR}/a.sh"
+    ln -s a.sh "${work}/repo/${DRIFT_SOURCE_DIR}/alias.sh"
+    listing=$(drift_deploy_files "${work}/repo" 2>/dev/null || true)
+    ln -s missing.sh "${work}/repo/${DRIFT_SOURCE_DIR}/dead.sh"
+    if [[ "${listing}" == $'a.sh\nalias.sh' ]] && ! drift_deploy_files "${work}/repo" >/dev/null 2>&1; then
+        category_check "Drift deploy list handles symlinks" "PASS" "A link to a file is listed; a link to no file is refused with a message"
+    else
+        category_check "Drift deploy list handles symlinks" "FAIL" "Listed: ${listing//$'\n'/; }"
+    fi
     rm -rf "${work}"
 
     for rel in .env lib/.env stack/server.key ca.pem fing_api_key lib/__pycache__/x.pyc MANIFEST.sha256 backups/20260101T000000Z/setup.sh; do
@@ -1414,7 +1443,7 @@ check_deploy_set() {
             check_config_list "${list}" "${deployed}"
         done
     else
-        category_check "Deploy set can be listed" "FAIL" "deathstar-pi-hole-setup/ is missing or has a file name push_to_pi.sh cannot deploy"
+        category_check "Deploy set can be listed" "FAIL" "deathstar-pi-hole-setup/ is missing or has a file name or symlink push_to_pi.sh cannot deploy (see the line above)"
     fi
     check_drift_classification
     end_category "Deploy Set"

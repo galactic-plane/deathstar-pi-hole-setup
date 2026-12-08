@@ -43,7 +43,9 @@ DRIFT_MANIFEST_NAME="MANIFEST.sha256"
 
 # Names that are never deployed, compared or deleted on the Pi, at any depth.
 # This keeps editor and Python leftovers out of the comparison and keeps
-# secrets from being pushed by accident.
+# secrets from being pushed by accident. The same rules go to the Pi (see
+# drift_remote_snapshot), whose find skips these paths before it hashes
+# anything, so a file that matches (a root-owned .env, say) is never read.
 DRIFT_IGNORED_NAMES=(
     "__pycache__" "*.pyc" ".DS_Store" "._*" "Thumbs.db" "*.swp" "*.swo" "*~"
     "*.log" "*.log.*" "*.tmp" "*.temp" "*.bak" "*.orig"
@@ -122,8 +124,11 @@ drift_local_path() {
 }
 
 # Every file push_to_pi.sh deploys from the repository at <root>, as paths
-# relative to the Pi's script directory, sorted. Fails when the source
-# directory is missing or a file name is one a checksum list cannot hold.
+# relative to the Pi's script directory, sorted. Symlinks count as files, as
+# they do in the Pi's list: rsync -a deploys a link as a link, and the Pi
+# checksums what it points to. Fails when the source directory is missing, a
+# file name is one a checksum list cannot hold, or a link points to no file
+# (the Pi could never match it).
 drift_deploy_files() {
     local root="${1%/}" src rel
     local -a files=()
@@ -140,8 +145,12 @@ drift_deploy_files() {
             echo "drift: a file name under ${DRIFT_SOURCE_DIR}/ has a newline or backslash in it" >&2
             return 1
         fi
+        if [[ -L "${src}/${rel}" && ! -f "${src}/${rel}" ]]; then
+            echo "drift: ${DRIFT_SOURCE_DIR}/${rel} is a symlink that points to no file - fix or remove it before deploying" >&2
+            return 1
+        fi
         files+=("${rel}")
-    done < <(find "${src}" -type f -print0 || true)
+    done < <(find "${src}" \( -type f -o -type l \) -print0 || true)
     if [[ -f "${root}/LICENSE" ]]; then
         files+=("LICENSE")
     fi
@@ -189,23 +198,34 @@ drift_manifest_header() {
 # The directory name goes through the remote shell, so only plain path
 # characters are accepted. Extra arguments are ssh options.
 #
+# The ignore rules (DRIFT_IGNORED_NAMES, DRIFT_IGNORED_TOP) travel with the
+# script as quoted arrays, so that the Pi's find prunes those paths before
+# anything is hashed. An ignored file the SSH user cannot read (a root-owned
+# mode-600 .env) then cannot fail the snapshot and block a push, --force
+# included. Symlinks are listed too (rsync --delete would remove one, so it
+# must show up); one that points to no regular file cannot be hashed and is
+# named on a #DRIFT-BROKEN line instead.
+#
 # Output sections, parsed by drift_snapshot_parse:
 #   #DRIFT-HOME <dir>      the Pi user's home directory
 #   #DRIFT-NO-DIR          the directory does not exist (nothing else follows)
 #   #DRIFT-REAL <dir>      the directory with symlinks resolved
-#   #DRIFT-CURRENT         then "<sha256>  ./<path>" for every file and symlink
-#                          (rsync --delete would remove a symlink, so it must show up)
+#   #DRIFT-CURRENT         then "<sha256>  ./<path>" for every file and for
+#                          every symlink that points to a file
 #   #DRIFT-HASH-RC <n>     exit status of the checksum step
+#   #DRIFT-BROKEN <path>   one per symlink that points to no regular file
 #   #DRIFT-BASELINE        then the contents of MANIFEST.sha256, if there is one
 #   #DRIFT-END             last line; without it the output was cut off
 drift_remote_snapshot() {
-    local target="$1" remote_dir="$2" dir_re='^/[A-Za-z0-9._/@+=-]+$'
+    local target="$1" remote_dir="$2" dir_re='^/[A-Za-z0-9._/@+=-]+$' names top body script
     shift 2
     if [[ ! "${remote_dir}" =~ ${dir_re} ]]; then
         echo "drift: the remote directory name has characters this check does not support" >&2
         return 2
     fi
-    ssh "$@" "${target}" bash -s -- "${remote_dir}" "${DRIFT_MANIFEST_NAME}" <<'DRIFT_REMOTE'
+    printf -v names '%q ' "${DRIFT_IGNORED_NAMES[@]}"
+    printf -v top '%q ' "${DRIFT_IGNORED_TOP[@]}"
+    IFS= read -r -d '' body <<'DRIFT_REMOTE' || true
 dir="$1"
 manifest="$2"
 printf '#DRIFT-HOME %s\n' "${HOME}"
@@ -215,16 +235,28 @@ if [ ! -d "${dir}" ]; then
 fi
 cd "${dir}" || exit 3
 printf '#DRIFT-REAL %s\n' "$(pwd -P)"
+skip=(-false)
+for name in "${ignored_top[@]}"; do
+    skip+=(-o -path "./${name}")
+done
+for name in "${ignored_names[@]}"; do
+    skip+=(-o -name "${name}")
+done
 printf '#DRIFT-CURRENT\n'
-find . -path ./backups -prune -o \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+find . \( "${skip[@]}" \) -prune -o \( -type f -o \( -type l -exec test -f {} \; \) \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
 rc="${PIPESTATUS[2]}"
 printf '#DRIFT-HASH-RC %s\n' "${rc}"
+find . \( "${skip[@]}" \) -prune -o -type l ! -exec test -f {} \; -print0 | while IFS= read -r -d '' link; do
+    printf '#DRIFT-BROKEN %s\n' "${link}"
+done
 if [ -f "${manifest}" ]; then
     printf '#DRIFT-BASELINE\n'
     cat "${manifest}"
 fi
 printf '#DRIFT-END\n'
 DRIFT_REMOTE
+    script="ignored_names=(${names})"$'\n'"ignored_top=(${top})"$'\n'"${body}"
+    ssh "$@" "${target}" bash -s -- "${remote_dir}" "${DRIFT_MANIFEST_NAME}" <<<"${script}"
 }
 
 # Splits the output of drift_remote_snapshot into <outdir>/current,
@@ -242,6 +274,16 @@ drift_snapshot_parse() {
             "#DRIFT-HOME "*) printf 'home=%s\n' "${line#"#DRIFT-HOME "}" >>"${outdir}/meta" ;;
             "#DRIFT-REAL "*) printf 'real=%s\n' "${line#"#DRIFT-REAL "}" >>"${outdir}/meta" ;;
             "#DRIFT-HASH-RC "*) hash_rc="${line#"#DRIFT-HASH-RC "}" ;;
+            "#DRIFT-BROKEN "*)
+                # No content to hash: the zero checksum matches nothing, so the link
+                # counts as a different file (and blocks a push) instead of failing the check
+                path="${line#"#DRIFT-BROKEN "}"
+                path="${path#./}"
+                if ! drift_is_ignored "${path}"; then
+                    printf '%064d  %s\n' 0 "${path}" >>"${outdir}/current"
+                    echo "drift: ${path} on the Pi is a symlink that points to no file, so it cannot be compared" >&2
+                fi
+                ;;
             "#DRIFT-NO-DIR") nodir=1 ;;
             "#DRIFT-CURRENT") section="current" ;;
             "#DRIFT-BASELINE")
