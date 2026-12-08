@@ -2370,13 +2370,14 @@ console.print(panel)
     fi
     
     # Get Pi's IP address for service URLs
-    local pi_ip ntfy_url=""
+    local pi_ip ntfy_url="" ntfy_note="no login"
     pi_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     if [[ -z "${pi_ip}" ]]; then
         pi_ip="<YOUR_PI_IP>"
     fi
     if [[ "${ENABLE_MONITORING}" == "Y" ]]; then
         ntfy_url="$(ds_security_ntfy_url "${pi_ip}")"
+        ntfy_note="$(ds_security_ntfy_exposure)"
     fi
     
     echo -e "${CYAN}Services Installed:${NC}"
@@ -2401,7 +2402,7 @@ console.print(panel)
         echo -e "    └ Suricata: network intrusion detection (alerts only, nothing is blocked)"
         echo -e "    └ ntopng: traffic analysis, ${BLUE}http://127.0.0.1:3000${NC} on the Pi itself"
         echo -e "    └ Alertmanager: ${BLUE}http://127.0.0.1:9093${NC} on the Pi itself, sends alerts to ntfy"
-        echo -e "    └ ntfy: push notifications, topic deathstar-alerts, ${BLUE}${ntfy_url:-<not published yet>}${NC} (no login - published on one address only)"
+        echo -e "    └ ntfy: push notifications, topic deathstar-alerts, ${BLUE}${ntfy_url:-<not published yet>}${NC} (${ntfy_note})"
     fi
     
     [[ "${ENABLE_SHELLY}" == "Y" ]] && echo -e "  ${GREEN}✓${NC} Shelly plug monitoring"

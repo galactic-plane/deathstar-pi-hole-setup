@@ -866,6 +866,19 @@ ds_security_ntfy_url() {
     printf 'http://%s:%s' "${host}" "${binding##*:}"
 }
 
+# Who can reach ntfy, for the lines that print its URL. It has no login, so a
+# port published on every interface is called out instead of being described as
+# bound to one address (an empty binding means ntfy is not published yet).
+ds_security_ntfy_exposure() {
+    local binding
+    binding="$(ds_security_ntfy_binding)"
+    case "${binding%:*}" in
+        "") printf 'no login' ;;
+        0.0.0.0 | "[::]" | "::") printf 'no login - published on EVERY interface, bind it to the tailnet address' ;;
+        *) printf 'no login - published on this address only' ;;
+    esac
+}
+
 # True when a cron job (the user's crontab, /etc/cron.d, /etc/cron.daily) or a
 # logrotate rule matches the extended regular expression $1. The live Pi keeps
 # Suricata current this way (suricata-update at 04:00, eve.json rotation at
@@ -893,7 +906,7 @@ ds_security_next_steps() {
     _dsh_info "ntopng listens on 127.0.0.1:3000 only - from your computer run 'ssh -L 3000:127.0.0.1:3000 <user>@<pi>', open http://127.0.0.1:3000 and set the admin password at first login"
     ntfy_url="$(ds_security_ntfy_url "<pi>")"
     if [[ -n "${ntfy_url}" ]]; then
-        _dsh_info "ntfy: subscribe to topic deathstar-alerts at ${ntfy_url}/deathstar-alerts (published on that address only, no login - from the tailnet)"
+        _dsh_info "ntfy: subscribe to topic deathstar-alerts at ${ntfy_url}/deathstar-alerts ($(ds_security_ntfy_exposure))"
     else
         _dsh_info "ntfy is not published yet - once it runs, subscribe to topic deathstar-alerts on the Pi's tailnet address, port ${DS_NTFY_PORT}"
     fi

@@ -782,7 +782,7 @@ check_non_docker_updates() {
 
 # Main update function
 main() {
-    local attention_item ntfy_url
+    local attention_item ntfy_url ntfy_note
 
     # Start performance monitoring for entire script
     log_performance_start "update_total"
@@ -1085,7 +1085,8 @@ main() {
         echo -e "  📈 Prometheus:     http://${NEW_HOSTNAME}:${PROMETHEUS_PORT}"
         ntfy_url="$(ds_security_ntfy_url "${NEW_HOSTNAME}")"
         if [[ -n "${ntfy_url}" ]]; then
-            echo -e "  🔔 ntfy:           ${ntfy_url}  (no login - published on this address only)"
+            ntfy_note="$(ds_security_ntfy_exposure)"
+            echo -e "  🔔 ntfy:           ${ntfy_url}  (${ntfy_note})"
         fi
         echo -e "  🌐 ntopng:         http://127.0.0.1:3000 (only on the Pi - use ssh -L 3000:127.0.0.1:3000)"
     fi
