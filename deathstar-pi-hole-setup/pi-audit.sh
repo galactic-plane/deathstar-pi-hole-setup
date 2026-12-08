@@ -1,0 +1,954 @@
+#!/bin/bash
+#===============================================================================
+# File: pi-audit.sh
+# Project: Death Star Pi-hole Setup
+# Description: Read-only audit of the Death Star Pi. Checks the Pi's vitals,
+#              all containers, Pi-hole and Unbound, Prometheus and Grafana, the
+#              security services (Suricata, ntopng, Alertmanager, ntfy), the
+#              Fing agent, the Death Star Bridge, Tailscale and OS updates.
+#
+#              It changes nothing: no restarts, no configuration, firewall or
+#              file changes, and it writes no files. status.sh runs it with
+#              --security for the security-stack checks. It also works on its
+#              own, for example from a daily cron job.
+#
+# Usage:       ./pi-audit.sh [--security] [--no-color] [-h|--help]
+# Exit status: 0 all checks passed, 1 warnings, 2 failures, 64 bad usage
+#
+# Output:      One line per check: [PASS] [WARN] [FAIL] or [INFO]. A [FIX] line
+#              gives the command that resolves the line above it. Sections
+#              start with "== Name ==". status.sh reads this format - keep it.
+#
+# Secrets:     The Fing API key is read from its key file, handed to curl on
+#              stdin (never on a command line) and never printed. The Bridge's
+#              CA key is never read; only its file mode is looked at.
+#
+# Target Environment:
+#   OS: Raspberry Pi OS / Debian 13 (trixie) aarch64
+#   Dependencies: bash, curl, docker
+#   Optional: dig, ss, openssl, python3, sudo (for the UFW rule check)
+#
+# Author: galactic-plane
+# Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
+# License: See LICENSE file
+#===============================================================================
+
+# Plain, predictable output from the tools parsed below
+export LC_ALL=C
+# A failing first command of a pipeline must not be hidden by the last one
+set -o pipefail
+# The Fing API key is handled in this script: never let a trace print it
+set +x
+
+#===============================================================================
+# Settings. The DS_AUDIT_* variables override the defaults (used by the tests).
+#===============================================================================
+MONITORING_PROJECT="internet-monitoring"
+UNBOUND_CONF="/opt/unbound/etc/unbound/unbound.conf"
+SURICATA_EVE="/var/log/suricata/eve.json"
+SURICATA_RULES="/var/lib/suricata/rules/suricata.rules"
+PROMETHEUS_PORT="${DS_AUDIT_PROMETHEUS_PORT:-9090}"
+GRAFANA_PORT="${DS_AUDIT_GRAFANA_PORT:-3030}"
+NTOPNG_URL="http://127.0.0.1:3000"
+ALERTMANAGER_URL="http://127.0.0.1:9093"
+NTFY_URL="http://127.0.0.1:8085"
+FING_CONTAINER="FingAgent"
+FING_URL="${DS_AUDIT_FING_URL:-http://127.0.0.1:49090}"
+BRIDGE_DIR="${DS_AUDIT_BRIDGE_DIR:-${HOME}/network-dashboard}"
+FING_KEY_FILE="${DS_AUDIT_FING_KEY_FILE:-${BRIDGE_DIR}/fing_api_key}"
+BRIDGE_HTTPS_PORT=8443
+BRIDGE_HTTP_PORT=8080
+CERT_WARN_DAYS=30
+# Newest part of eve.json that is scanned for alerts (bytes)
+EVE_TAIL_BYTES=16777216
+
+SECURITY_ONLY=false
+COLOR_MODE="auto"
+USE_COLOR=false
+
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+# One line per container: name|compose project|compose service|state|status
+CONTAINER_TABLE=""
+DOCKER_OK=false
+# Set by find_container / find_container_by_name
+C_NAME=""
+C_STATE=""
+C_STATUS=""
+
+# Counts the alerts of the last 24 hours in eve.json lines read from stdin.
+# Prints: total high medium low (Suricata severity 1, 2, 3)
+SURICATA_ALERTS_PY='
+import datetime
+import json
+import sys
+
+cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=24)
+counts = {1: 0, 2: 0, 3: 0}
+total = 0
+for line in sys.stdin:
+    if "\"alert\"" not in line:
+        continue
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(event, dict) or event.get("event_type") != "alert":
+        continue
+    try:
+        when = datetime.datetime.strptime(event["timestamp"], "%Y-%m-%dT%H:%M:%S.%f%z")
+    except (KeyError, ValueError):
+        when = None
+    if when is not None and when < cutoff:
+        continue
+    total += 1
+    severity = event.get("alert", {}).get("severity")
+    if severity in counts:
+        counts[severity] += 1
+print(total, counts[1], counts[2], counts[3])
+'
+
+# Counts the devices Fing reports (stdin: the /1/devices answer).
+# Prints: devices online
+FING_DEVICES_PY='
+import json
+import sys
+
+try:
+    devices = json.load(sys.stdin)["devices"]
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+online = sum(1 for d in devices if str(d.get("state", "")).upper() == "UP")
+print(len(devices), online)
+'
+
+# Prometheus targets (stdin: the /api/v1/targets answer).
+# Prints: targets down job,job,...
+PROM_TARGETS_PY='
+import json
+import sys
+
+try:
+    targets = json.load(sys.stdin)["data"]["activeTargets"]
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+down = sorted({t.get("labels", {}).get("job", "?") for t in targets if t.get("health") != "up"})
+print(len(targets), len(down), ",".join(down))
+'
+
+#===============================================================================
+# Output
+#===============================================================================
+usage() {
+    cat <<'EOF'
+Death Star Pi audit - a read-only health and security check
+
+Usage: pi-audit.sh [OPTIONS]
+
+Options:
+  --security   Only the security services (Unbound, Suricata, ntopng,
+               Alertmanager, ntfy), the Fing agent and the Bridge
+  --no-color   Plain output (always plain when not run in a terminal)
+  -h, --help   Show this help
+
+It changes nothing on the Pi.
+Exit status: 0 all checks passed, 1 warnings, 2 failures.
+EOF
+}
+
+emit() {
+    local level="$1" message="$2" color=""
+    if [[ "${USE_COLOR}" == "true" ]]; then
+        case "${level}" in
+            PASS) color='\033[0;32m' ;;
+            WARN) color='\033[1;33m' ;;
+            FAIL) color='\033[0;31m' ;;
+            *) color='\033[0;34m' ;;
+        esac
+        printf '%b[%s]%b %s\n' "${color}" "${level}" '\033[0m' "${message}"
+    else
+        printf '[%s] %s\n' "${level}" "${message}"
+    fi
+}
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    emit PASS "$1"
+}
+
+warn() {
+    WARN_COUNT=$((WARN_COUNT + 1))
+    emit WARN "$1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    emit FAIL "$1"
+}
+
+note() {
+    emit INFO "$1"
+}
+
+fix() {
+    emit FIX "$1"
+}
+
+section() {
+    printf '\n== %s ==\n' "$1"
+}
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+#===============================================================================
+# Probes
+#===============================================================================
+
+# HTTP status of a GET, 000 when nothing answers. Extra arguments go to curl.
+http_code() {
+    local url="$1" code
+    shift
+    code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null) || true
+    printf '%s' "${code:-000}"
+}
+
+# Body of a GET, empty when nothing answers
+http_body() {
+    local url="$1"
+    shift
+    curl -s --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null || true
+}
+
+# Local addresses listening on a TCP port, one per line (nothing when ss is
+# missing or the port is closed)
+listen_addrs() {
+    local port="$1" local_addr ss_out
+    have ss || return 0
+    ss_out=$(ss -H -ltn "sport = :${port}" 2>/dev/null) || ss_out=""
+    while read -r _ _ _ local_addr _; do
+        if [[ -n "${local_addr}" ]]; then
+            printf '%s\n' "${local_addr}"
+        fi
+    done <<<"${ss_out}"
+}
+
+# 0 when every listener on the port is on loopback, 1 when one is not,
+# 2 when nothing listens (or it cannot be told)
+loopback_only() {
+    local addrs addr
+    addrs=$(listen_addrs "$1")
+    [[ -n "${addrs}" ]] || return 2
+    while IFS= read -r addr; do
+        case "${addr}" in
+            127.* | "[::1]:"*) ;;
+            *) return 1 ;;
+        esac
+    done <<<"${addrs}"
+    return 0
+}
+
+load_containers() {
+    have docker || return 1
+    CONTAINER_TABLE=$(timeout 20 docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.State}}|{{.Status}}' 2>/dev/null) || return 1
+    DOCKER_OK=true
+}
+
+# The monitoring project's container for a compose service. Sets C_NAME,
+# C_STATE and C_STATUS; returns 1 when there is none.
+find_container() {
+    local svc="$1" name project service state status
+    C_NAME="" C_STATE="" C_STATUS=""
+    while IFS='|' read -r name project service state status; do
+        if [[ "${project}" == "${MONITORING_PROJECT}" && "${service}" == "${svc}" ]] || [[ "${name}" == "${MONITORING_PROJECT}-${svc}-1" ]]; then
+            C_NAME="${name}" C_STATE="${state}" C_STATUS="${status}"
+            return 0
+        fi
+    done <<<"${CONTAINER_TABLE}"
+    return 1
+}
+
+# A container by its exact name (Pi-hole, the Fing agent)
+find_container_by_name() {
+    local wanted="$1" name state status
+    C_NAME="" C_STATE="" C_STATUS=""
+    while IFS='|' read -r name _ _ state status; do
+        if [[ "${name}" == "${wanted}" ]]; then
+            C_NAME="${name}" C_STATE="${state}" C_STATUS="${status}"
+            return 0
+        fi
+    done <<<"${CONTAINER_TABLE}"
+    return 1
+}
+
+# True when any container belongs to the monitoring project
+project_present() {
+    local name project
+    while IFS='|' read -r name project _; do
+        if [[ "${project}" == "${MONITORING_PROJECT}" || "${name}" == "${MONITORING_PROJECT}-"* ]]; then
+            return 0
+        fi
+    done <<<"${CONTAINER_TABLE}"
+    return 1
+}
+
+# Reports whether a monitoring service's container is running. Returns 0 when
+# it is (C_NAME is set), so that the detailed checks can go on.
+check_container() {
+    local svc="$1" label="$2"
+    if ! find_container "${svc}"; then
+        fail "${label}: container not found"
+        fix "cd ~/internet-monitoring && docker compose ps (install the missing service with ./update.sh or ./setup.sh)"
+        return 1
+    fi
+    if [[ "${C_STATE}" != "running" ]]; then
+        fail "${label}: container ${C_NAME} is ${C_STATE} (${C_STATUS})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 ${svc}"
+        return 1
+    fi
+    if [[ "${C_STATUS}" == *"(unhealthy)"* ]]; then
+        warn "${label}: container ${C_NAME} is running but unhealthy (${C_STATUS})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 ${svc}"
+        return 0
+    fi
+    pass "${label}: container ${C_NAME} - ${C_STATUS}"
+    return 0
+}
+
+#===============================================================================
+# Pi vitals, containers, Pi-hole, Prometheus and Grafana
+#===============================================================================
+check_vitals() {
+    local temp_raw temp_c throttled value pct total avail load cores df_out
+    section "Pi vitals"
+
+    if [[ -r /sys/class/thermal/thermal_zone0/temp ]]; then
+        read -r temp_raw </sys/class/thermal/thermal_zone0/temp
+        if [[ "${temp_raw}" =~ ^[0-9]+$ ]]; then
+            temp_c=$((temp_raw / 1000))
+            if ((temp_c >= 80)); then
+                fail "CPU temperature is ${temp_c} C"
+                fix "Check the case, the fan and the airflow"
+            elif ((temp_c >= 70)); then
+                warn "CPU temperature is ${temp_c} C"
+                fix "Check the case, the fan and the airflow"
+            else
+                pass "CPU temperature is ${temp_c} C"
+            fi
+        fi
+    fi
+
+    if have vcgencmd; then
+        throttled=$(vcgencmd get_throttled 2>/dev/null) || throttled=""
+        value="${throttled#throttled=}"
+        if [[ "${value}" == "0x0" ]]; then
+            pass "No under-voltage or throttling since boot"
+        elif [[ "${value}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            warn "Throttling or under-voltage flags are set (${value})"
+            fix "Check the power supply and the cooling (vcgencmd get_throttled)"
+        fi
+    fi
+
+    df_out=$(df -P / 2>/dev/null) || df_out=""
+    pct=$(awk 'NR==2 {gsub("%", "", $5); print $5}' <<<"${df_out}")
+    if [[ "${pct}" =~ ^[0-9]+$ ]]; then
+        if ((pct >= 95)); then
+            fail "Root filesystem is ${pct}% full"
+            fix "docker system df (see what uses the space) and sudo apt clean"
+        elif ((pct >= 85)); then
+            warn "Root filesystem is ${pct}% full"
+            fix "docker system df (see what uses the space) and sudo apt clean"
+        else
+            pass "Root filesystem is ${pct}% full"
+        fi
+    fi
+
+    total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+    avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+    if [[ "${total}" =~ ^[0-9]+$ && "${avail}" =~ ^[0-9]+$ && "${total}" -gt 0 ]]; then
+        pct=$((avail * 100 / total))
+        if ((pct < 10)); then
+            warn "Only ${pct}% of the memory is available"
+            fix "docker stats --no-stream (find the container that uses it)"
+        else
+            pass "${pct}% of the memory is available"
+        fi
+    fi
+
+    if [[ -r /proc/loadavg ]]; then
+        read -r _ load _ </proc/loadavg
+        cores=$(nproc 2>/dev/null) || cores=1
+        if awk -v l="${load}" -v c="${cores}" 'BEGIN {exit !(l > c * 2)}'; then
+            warn "The 5-minute load average is ${load} on ${cores} cores"
+            fix "top, or docker stats --no-stream (find what uses the CPU)"
+        else
+            pass "The 5-minute load average is ${load} on ${cores} cores"
+        fi
+    fi
+}
+
+check_containers() {
+    local name state status running=0 problems=0
+    section "Containers"
+    if [[ "${DOCKER_OK}" != "true" ]]; then
+        fail "Docker is not accessible - containers were not checked"
+        fix "Is Docker running, and is your user in the docker group? Try: docker ps"
+        return 0
+    fi
+    while IFS='|' read -r name _ _ state status; do
+        [[ -n "${name}" ]] || continue
+        if [[ "${state}" != "running" ]]; then
+            warn "${name} is ${state} (${status})"
+            fix "docker logs --tail 50 ${name}"
+            problems=$((problems + 1))
+        elif [[ "${status}" == *"(unhealthy)"* ]]; then
+            warn "${name} is running but unhealthy (${status})"
+            fix "docker logs --tail 50 ${name}"
+            problems=$((problems + 1))
+        else
+            running=$((running + 1))
+        fi
+    done <<<"${CONTAINER_TABLE}"
+    if ((problems == 0)); then
+        pass "${running} containers running, none stopped, restarting or unhealthy"
+    fi
+}
+
+check_pihole() {
+    local answer
+    section "Pi-hole"
+    if [[ "${DOCKER_OK}" == "true" ]]; then
+        if ! find_container_by_name pihole; then
+            note "No pihole container - Pi-hole is not installed here"
+            return 0
+        fi
+        if [[ "${C_STATE}" != "running" ]]; then
+            fail "Pi-hole container is ${C_STATE} (${C_STATUS})"
+            fix "cd ~/pi-hole && docker compose logs --tail 50"
+            return 0
+        fi
+        pass "Pi-hole container: ${C_STATUS}"
+    fi
+    if have dig; then
+        answer=$(timeout 10 dig @127.0.0.1 +time=3 +tries=1 +short cloudflare.com A 2>/dev/null) || answer=""
+        if [[ -n "${answer}" ]]; then
+            pass "Pi-hole answers DNS queries"
+        else
+            fail "Pi-hole does not answer DNS queries on 127.0.0.1:53"
+            fix "cd ~/pi-hole && docker compose logs --tail 50"
+        fi
+    fi
+}
+
+check_monitoring() {
+    local code body summary targets down names
+    section "Prometheus and Grafana"
+    code=$(http_code "http://127.0.0.1:${PROMETHEUS_PORT}/-/ready")
+    if [[ "${code}" == "200" ]]; then
+        pass "Prometheus is ready (port ${PROMETHEUS_PORT})"
+        if have python3; then
+            body=$(http_body "http://127.0.0.1:${PROMETHEUS_PORT}/api/v1/targets?state=active")
+            summary=$(python3 -c "${PROM_TARGETS_PY}" <<<"${body}" 2>/dev/null) || summary=""
+            if [[ -n "${summary}" ]]; then
+                read -r targets down names <<<"${summary}"
+                if [[ "${down}" == "0" ]]; then
+                    pass "All ${targets} Prometheus targets are up"
+                else
+                    warn "${down} of ${targets} Prometheus targets are down: ${names}"
+                    fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see which and why"
+                fi
+            fi
+        fi
+    else
+        fail "Prometheus is not ready on port ${PROMETHEUS_PORT} (HTTP ${code})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 prometheus"
+    fi
+
+    code=$(http_code "http://127.0.0.1:${GRAFANA_PORT}/api/health")
+    if [[ "${code}" == "200" ]]; then
+        pass "Grafana is healthy (port ${GRAFANA_PORT})"
+    else
+        fail "Grafana is not healthy on port ${GRAFANA_PORT} (HTTP ${code})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 grafana"
+    fi
+}
+
+#===============================================================================
+# Security services
+#===============================================================================
+check_unbound() {
+    local out rc last value tcp_conns answer ad_re logs log_lines
+    section "Unbound"
+    check_container unbound "Unbound" || return 0
+
+    out=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf "${UNBOUND_CONF}" 2>&1)
+    rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+        pass "Unbound configuration is valid (unbound-checkconf)"
+    else
+        last="${out##*$'\n'}"
+        fail "Unbound configuration is not valid: ${last}"
+        fix "Edit ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt), then run unbound-checkconf again"
+    fi
+
+    value=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o tcp-idle-timeout "${UNBOUND_CONF}" 2>/dev/null) || value=""
+    value="${value//[[:space:]]/}"
+    if [[ "${value}" =~ ^[0-9]+$ ]]; then
+        if ((value < 1000)); then
+            warn "Unbound tcp-idle-timeout is ${value} - the unit is milliseconds, so this is under one second (the tuned value is 300000, 5 minutes)"
+            fix "Set tcp-idle-timeout: 300000 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
+        else
+            pass "Unbound tcp-idle-timeout is ${value} ms ($((value / 1000)) s)"
+        fi
+    else
+        note "Could not read Unbound's tcp-idle-timeout"
+    fi
+
+    tcp_conns=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o incoming-num-tcp "${UNBOUND_CONF}" 2>/dev/null) || tcp_conns=""
+    tcp_conns="${tcp_conns//[[:space:]]/}"
+    if [[ "${tcp_conns}" =~ ^[0-9]+$ ]]; then
+        if ((tcp_conns < 100)); then
+            warn "Unbound incoming-num-tcp is ${tcp_conns} (the tuned value is 100)"
+            fix "Set incoming-num-tcp: 100 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
+        else
+            pass "Unbound incoming-num-tcp is ${tcp_conns}"
+        fi
+    fi
+
+    if have dig; then
+        answer=$(timeout 10 dig @127.0.0.1 -p 5335 +time=3 +tries=1 +dnssec cloudflare.com A 2>&1)
+    else
+        answer=$(timeout 15 docker exec "${C_NAME}" drill -p 5335 -D @127.0.0.1 cloudflare.com A 2>&1)
+    fi
+    # dig prints "flags: qr rd ra ad;" and drill "flags: qr rd ra ad ;"
+    ad_re='flags:[^;]*[[:space:]]ad([[:space:];]|$)'
+    if [[ "${answer}" == *NOERROR* && "${answer}" =~ [[:space:]]IN[[:space:]]+A[[:space:]] ]]; then
+        pass "Unbound resolves names (127.0.0.1:5335)"
+        if [[ "${answer}" =~ ${ad_re} ]]; then
+            pass "Unbound validates DNSSEC (answer carries the ad flag)"
+        else
+            warn "Unbound's answer was not DNSSEC-validated (no ad flag)"
+            fix "cd ~/internet-monitoring && docker compose logs --tail 50 unbound"
+        fi
+    else
+        fail "Unbound does not resolve names on 127.0.0.1:5335"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 unbound"
+    fi
+
+    logs=$(timeout 20 docker logs --since 1h "${C_NAME}" 2>&1) || logs=""
+    log_lines=$(grep -ciE 'warn|error|fail' <<<"${logs}") || log_lines=0
+    if [[ "${log_lines}" =~ ^[0-9]+$ && "${log_lines}" -gt 0 ]]; then
+        warn "Unbound logged ${log_lines} warning or error lines in the last hour"
+        fix "docker logs --since 1h ${C_NAME}"
+    else
+        pass "No Unbound warnings or errors in the last hour"
+    fi
+
+    check_pihole_upstream
+}
+
+# Pi-hole's DNS upstreams must include Unbound (port 5335)
+check_pihole_upstream() {
+    local upstreams
+    find_container_by_name pihole || return 0
+    [[ "${C_STATE}" == "running" ]] || return 0
+    upstreams=$(timeout 15 docker exec pihole pihole-FTL --config dns.upstreams 2>/dev/null) || upstreams=""
+    upstreams="${upstreams//$'\n'/ }"
+    if [[ -z "${upstreams}" ]]; then
+        note "Could not read Pi-hole's DNS upstreams"
+    elif [[ "${upstreams}" == *5335* ]]; then
+        pass "Pi-hole uses Unbound as its upstream (${upstreams})"
+    else
+        warn "Pi-hole does not use Unbound yet (its upstreams: ${upstreams})"
+        fix "Switch over: docker exec pihole pihole-FTL --config dns.upstreams '[\"unbound#5335\"]' (restart Pi-hole after Unbound is recreated)"
+    fi
+}
+
+check_suricata() {
+    local rules summary total high medium low
+    section "Suricata"
+    check_container suricata "Suricata" || return 0
+
+    rules=$(timeout 20 docker exec "${C_NAME}" sh -c "test -s ${SURICATA_RULES} && grep -c '^alert ' ${SURICATA_RULES}" 2>/dev/null) || true
+    if [[ "${rules}" =~ ^[0-9]+$ && "${rules}" -gt 0 ]]; then
+        pass "Suricata has ${rules} rules loaded"
+    else
+        warn "Suricata has no rules loaded - it runs without detections"
+        fix "cd ~/internet-monitoring && docker compose run --rm --no-deps suricata suricata-update, then docker compose restart suricata"
+    fi
+
+    if ! timeout 20 docker exec "${C_NAME}" test -r "${SURICATA_EVE}" >/dev/null 2>&1; then
+        warn "Suricata has not written ${SURICATA_EVE} yet"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 suricata"
+        return 0
+    fi
+    if ! have python3; then
+        note "python3 is not installed - Suricata alerts were not counted"
+        return 0
+    fi
+    summary=$(timeout 60 docker exec "${C_NAME}" tail -c "${EVE_TAIL_BYTES}" "${SURICATA_EVE}" 2>/dev/null | python3 -c "${SURICATA_ALERTS_PY}" 2>/dev/null) || summary=""
+    if [[ -z "${summary}" ]]; then
+        note "Could not count the Suricata alerts"
+        return 0
+    fi
+    read -r total high medium low <<<"${summary}"
+    if [[ "${high}" =~ ^[0-9]+$ && "${high}" -gt 0 ]]; then
+        warn "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+        fix "docker exec ${C_NAME} tail -n 200 ${SURICATA_EVE} (look for \"severity\":1)"
+    else
+        pass "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+    fi
+}
+
+check_ntopng() {
+    local code rc
+    section "ntopng"
+    check_container ntopng "ntopng" || return 0
+
+    code=$(http_code "${NTOPNG_URL}/")
+    if [[ "${code}" =~ ^[0-9]+$ && "${code}" != "000" && "${code}" -lt 500 ]]; then
+        pass "ntopng UI answers on 127.0.0.1:3000 (HTTP ${code})"
+    else
+        fail "ntopng UI does not answer on 127.0.0.1:3000 (HTTP ${code})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 ntopng"
+    fi
+
+    rc=0
+    loopback_only 3000 || rc=$?
+    if [[ "${rc}" -eq 1 ]]; then
+        warn "The ntopng UI listens on more than localhost - it is meant to be reachable from the Pi only"
+        fix "Keep -w 127.0.0.1:3000 in the ntopng command of ~/internet-monitoring/docker-compose.yml"
+    fi
+}
+
+check_alertmanager() {
+    local code body names rest name name_re
+    section "Alertmanager"
+    check_container alertmanager "Alertmanager" || return 0
+
+    code=$(http_code "${ALERTMANAGER_URL}/-/healthy")
+    if [[ "${code}" != "200" ]]; then
+        fail "Alertmanager does not answer on 127.0.0.1:9093 (HTTP ${code})"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 alertmanager"
+        return 0
+    fi
+    pass "Alertmanager is healthy (127.0.0.1:9093)"
+
+    body=$(http_body "${ALERTMANAGER_URL}/api/v2/alerts?active=true&silenced=false&inhibited=false")
+    if [[ "${body}" == "[]" ]]; then
+        pass "Alertmanager has no active alerts"
+    elif [[ "${body}" == "["* ]]; then
+        names="" rest="${body}"
+        name_re='"alertname"[[:space:]]*:[[:space:]]*"([^"]*)"'
+        while [[ "${rest}" =~ ${name_re} ]]; do
+            name="${BASH_REMATCH[1]//[^[:print:]]/?}"
+            rest="${rest#*"${BASH_REMATCH[0]}"}"
+            [[ ", ${names}, " == *", ${name}, "* ]] || names+="${names:+, }${name}"
+        done
+        warn "Alertmanager has active alerts: ${names:-unnamed}"
+        fix "curl -s '${ALERTMANAGER_URL}/api/v2/alerts?active=true' (alerts are also sent to the ntfy topic deathstar-alerts)"
+    else
+        warn "Could not read the active alerts from Alertmanager"
+    fi
+
+    body=$(http_body "http://127.0.0.1:${PROMETHEUS_PORT}/api/v1/alertmanagers")
+    if [[ "${body}" == *'"activeAlertmanagers":[{'* ]]; then
+        pass "Prometheus sends its alerts to Alertmanager"
+    elif [[ -n "${body}" ]]; then
+        warn "Prometheus has no Alertmanager configured - alerts are not routed to ntfy"
+        fix "Run ./update.sh (it wires Prometheus to Alertmanager)"
+    else
+        note "Prometheus did not answer - alert routing was not checked"
+    fi
+}
+
+check_ntfy() {
+    local body
+    section "ntfy"
+    check_container ntfy "ntfy" || return 0
+
+    body=$(http_body "${NTFY_URL}/v1/health")
+    if [[ "${body}" =~ \"healthy\"[[:space:]]*:[[:space:]]*true ]]; then
+        pass "ntfy answers on port 8085 and is healthy"
+    else
+        fail "ntfy does not answer on port 8085"
+        fix "cd ~/internet-monitoring && docker compose logs --tail 50 ntfy"
+    fi
+}
+
+check_security_services() {
+    if [[ "${DOCKER_OK}" != "true" ]]; then
+        section "Security services"
+        fail "Docker is not accessible - Unbound, Suricata, ntopng, Alertmanager and ntfy were not checked"
+        fix "Is Docker running, and is your user in the docker group? Try: docker ps"
+        return 0
+    fi
+    if ! project_present; then
+        section "Security services"
+        note "The internet-monitoring stack is not installed - Unbound, Suricata, ntopng, Alertmanager and ntfy skipped"
+        return 0
+    fi
+    check_unbound
+    check_suricata
+    check_ntopng
+    check_alertmanager
+    check_ntfy
+}
+
+#===============================================================================
+# Fing agent and Death Star Bridge
+#===============================================================================
+check_fing() {
+    local perms key response code body summary devices online
+    section "Fing agent"
+    if [[ "${DOCKER_OK}" == "true" ]]; then
+        if ! find_container_by_name "${FING_CONTAINER}"; then
+            note "No ${FING_CONTAINER} container - the Fing agent is not installed (optional)"
+            return 0
+        fi
+        if [[ "${C_STATE}" != "running" ]]; then
+            fail "Fing agent container is ${C_STATE} (${C_STATUS})"
+            fix "docker logs --tail 50 ${FING_CONTAINER}"
+            return 0
+        fi
+        pass "Fing agent container: ${C_STATUS}"
+    fi
+
+    code=$(http_code "${FING_URL}/1/devices")
+    if [[ "${code}" == "000" ]]; then
+        fail "The Fing local API does not answer at ${FING_URL}"
+        fix "docker logs --tail 50 ${FING_CONTAINER}"
+        return 0
+    fi
+    if [[ ! -r "${FING_KEY_FILE}" ]]; then
+        pass "The Fing local API answers (HTTP ${code}); there is no readable API key file, so devices are not counted"
+        return 0
+    fi
+
+    perms=$(stat -c '%a' "${FING_KEY_FILE}" 2>/dev/null) || perms=""
+    if [[ -n "${perms}" && "${perms}" != "600" && "${perms}" != "400" ]]; then
+        warn "The Fing API key file can be read by other users (mode ${perms})"
+        fix "chmod 600 ${FING_KEY_FILE}"
+    fi
+
+    key=$(head -c 256 "${FING_KEY_FILE}" 2>/dev/null) || key=""
+    key="${key//[[:space:]]/}"
+    if [[ ! "${key}" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+        note "The Fing API key file has an unexpected format - devices were not counted"
+        return 0
+    fi
+    # The key travels on stdin: it is in no command line and no process list
+    response=$(curl -s --connect-timeout 3 --max-time 10 -w '\n%{http_code}' --config - 2>/dev/null < <(printf 'url = "%s/1/devices?auth=%s"\n' "${FING_URL}" "${key}")) || response=""
+    key=""
+    code="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+
+    case "${code}" in
+        200)
+            if have python3; then
+                summary=$(python3 -c "${FING_DEVICES_PY}" <<<"${body}" 2>/dev/null) || summary=""
+                if [[ -n "${summary}" ]]; then
+                    read -r devices online <<<"${summary}"
+                    if [[ "${devices}" == "0" ]]; then
+                        warn "The Fing local API answers but reports no devices"
+                    else
+                        pass "The Fing local API answers: ${devices} devices, ${online} online"
+                    fi
+                else
+                    warn "The Fing local API answered in an unexpected format"
+                fi
+            else
+                pass "The Fing local API answers (device count needs python3)"
+            fi
+            ;;
+        401 | 403)
+            warn "The Fing local API rejected the API key (HTTP ${code})"
+            fix "The key in ${FING_KEY_FILE} must match the one in the Fing app (Agent settings, Local API)"
+            ;;
+        *)
+            warn "The Fing local API answered with HTTP ${code}"
+            ;;
+    esac
+}
+
+check_bridge() {
+    local code cert_pem enddate end_epoch end_date now days mode ufw_out rc
+    section "Death Star Bridge"
+    if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
+        note "No Bridge found at ${BRIDGE_DIR} - skipped"
+        return 0
+    fi
+
+    code=$(http_code "https://127.0.0.1:${BRIDGE_HTTPS_PORT}/" -k)
+    if [[ "${code}" == "000" ]]; then
+        fail "The Bridge does not answer on HTTPS port ${BRIDGE_HTTPS_PORT}"
+        fix "The crontab starts it at boot and every 5 minutes - check: crontab -l, and ${BRIDGE_DIR}/restart.sh"
+    else
+        pass "The Bridge answers on HTTPS port ${BRIDGE_HTTPS_PORT} (HTTP ${code})"
+    fi
+
+    if have openssl && [[ "${code}" != "000" ]]; then
+        cert_pem=$(timeout 10 openssl s_client -connect "127.0.0.1:${BRIDGE_HTTPS_PORT}" -servername localhost </dev/null 2>/dev/null) || cert_pem=""
+        enddate=$(openssl x509 -noout -enddate 2>/dev/null <<<"${cert_pem}") || enddate=""
+        enddate="${enddate#notAfter=}"
+        if [[ -n "${enddate}" ]] && end_epoch=$(date -d "${enddate}" +%s 2>/dev/null); then
+            now=$(date +%s)
+            end_date=$(date -d "@${end_epoch}" +%F)
+            days=$(((end_epoch - now) / 86400))
+            if ((end_epoch <= now)); then
+                fail "The Bridge certificate expired on ${end_date}"
+                fix "Issue a new server certificate from the Bridge's CA (on the Pi; the CA key never leaves it)"
+            elif ((days <= CERT_WARN_DAYS)); then
+                warn "The Bridge certificate expires in ${days} days (${end_date})"
+                fix "Issue a new server certificate from the Bridge's CA (on the Pi; the CA key never leaves it)"
+            else
+                pass "The Bridge certificate is valid until ${end_date} (${days} days)"
+            fi
+        else
+            note "Could not read the Bridge certificate's expiry date"
+        fi
+    fi
+
+    # The Bridge is HTTPS-only: its plain-HTTP port must stay on localhost
+    rc=0
+    loopback_only "${BRIDGE_HTTP_PORT}" || rc=$?
+    case "${rc}" in
+        0) pass "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} listens on localhost only" ;;
+        1) fail "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} is reachable from other hosts - it must stay on localhost (HTTPS only on ${BRIDGE_HTTPS_PORT})" ;;
+        *) note "Nothing listens on the Bridge's plain HTTP port ${BRIDGE_HTTP_PORT}" ;;
+    esac
+
+    if [[ -e "${BRIDGE_DIR}/ca/ca.key" ]]; then
+        mode=$(stat -c '%a' "${BRIDGE_DIR}/ca/ca.key" 2>/dev/null) || mode=""
+        if [[ "${mode}" == "600" || "${mode}" == "400" ]]; then
+            pass "The Bridge CA key is private (mode ${mode})"
+        else
+            warn "The Bridge CA key has mode ${mode:-unknown} - it should be 600"
+            fix "chmod 600 ${BRIDGE_DIR}/ca/ca.key"
+        fi
+    fi
+
+    if have ufw && have sudo; then
+        ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
+        if [[ "${ufw_out}" == *"Status: active"* ]]; then
+            if grep -qE "(^|[[:space:]])${BRIDGE_HTTPS_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"${ufw_out}"; then
+                pass "UFW allows the Bridge port ${BRIDGE_HTTPS_PORT}"
+            else
+                warn "UFW is active but has no allow rule for the Bridge port ${BRIDGE_HTTPS_PORT}"
+                fix "Re-add the rule you use, for example: sudo ufw allow from <your LAN> to any port ${BRIDGE_HTTPS_PORT} proto tcp"
+            fi
+        fi
+    fi
+}
+
+#===============================================================================
+# Tailscale and OS updates
+#===============================================================================
+check_tailscale() {
+    section "Tailscale"
+    if ! have tailscale; then
+        note "Tailscale is not installed (optional)"
+        return 0
+    fi
+    if tailscale status >/dev/null 2>&1; then
+        pass "Tailscale is connected"
+    else
+        warn "Tailscale is installed but not connected"
+        fix "tailscale status (log in again with: sudo tailscale up --accept-dns=false)"
+    fi
+}
+
+check_os_updates() {
+    local pending apt_out
+    section "OS updates"
+    if [[ -e /var/run/reboot-required ]]; then
+        warn "A reboot is required to finish an update"
+        fix "sudo reboot (when it suits you)"
+    else
+        pass "No reboot is pending"
+    fi
+    if have apt; then
+        apt_out=$(apt list --upgradable 2>/dev/null) || apt_out=""
+        pending=$(grep -c '/' <<<"${apt_out}") || pending=0
+        if [[ "${pending}" =~ ^[0-9]+$ && "${pending}" -gt 0 ]]; then
+            note "${pending} package updates are available (as of the last apt update)"
+        else
+            pass "No package updates are waiting (as of the last apt update)"
+        fi
+    fi
+}
+
+#===============================================================================
+# Main
+#===============================================================================
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --security) SECURITY_ONLY=true ;;
+            --no-color) COLOR_MODE="off" ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: $1" >&2
+                usage >&2
+                exit 64
+                ;;
+        esac
+        shift
+    done
+}
+
+print_verdict() {
+    local verdict="OK" status=0
+    if ((FAIL_COUNT > 0)); then
+        verdict="PROBLEMS"
+        status=2
+    elif ((WARN_COUNT > 0)); then
+        verdict="WARNINGS"
+        status=1
+    fi
+    printf '\nVerdict: %s - passed: %d, warnings: %d, failed: %d\n' "${verdict}" "${PASS_COUNT}" "${WARN_COUNT}" "${FAIL_COUNT}"
+    return "${status}"
+}
+
+main() {
+    local scope="all checks" now
+    parse_args "$@"
+    if [[ "${COLOR_MODE}" == "auto" && -t 1 && -z "${NO_COLOR:-}" ]]; then
+        USE_COLOR=true
+    fi
+    if [[ "${SECURITY_ONLY}" == "true" ]]; then
+        scope="security services, Fing agent and Bridge"
+    fi
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
+
+    load_containers || true
+
+    if [[ "${SECURITY_ONLY}" != "true" ]]; then
+        check_vitals
+        check_containers
+        check_pihole
+        check_monitoring
+    fi
+    check_security_services
+    check_fing
+    check_bridge
+    if [[ "${SECURITY_ONLY}" != "true" ]]; then
+        check_tailscale
+        check_os_updates
+    fi
+
+    print_verdict
+}
+
+# Run only when executed, so the functions can be sourced by tests
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+    exit $?
+fi
