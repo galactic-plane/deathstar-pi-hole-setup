@@ -262,7 +262,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | ntopng | The UI answers on `127.0.0.1:3000`; warns if it listens on more than localhost |
 | Alertmanager | Healthy on `127.0.0.1:9093`; active alerts; Prometheus sends its alerts to it |
 | ntfy | Healthy, checked on the address Docker publishes it on (read from the container with `docker port`, not assumed to be loopback); a warning if it is published on all interfaces (it has no login) or on no address at all |
-| Fing agent | Container state; the local API on port 49090 answers; the API key file is not readable by others; device and online counts when the key can be read |
+| Fing agent | Container state (a missing container is a failure when the API key file exists, because the agent was set up here and is gone, and only a note when there is no key file); the local API on port 49090 answers; the API key file is not readable by others; device and online counts when the key can be read |
 | Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs; certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and listens on localhost only; the CA key file has mode 600; UFW has an allow rule for port 8443 |
 
 **Rest of the Pi** (only in a full audit):
@@ -272,8 +272,8 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Pi vitals | CPU temperature, throttling and under-voltage, root filesystem use, available memory, 5-minute load |
 | Containers | None stopped, restarting or unhealthy; the Docker restart count of every container (a warning for any that Docker has restarted more than 5 times since it was last started: one restart is not worth a warning on every run) |
 | Pi-hole | Answers DNS on `127.0.0.1:53`; blocking is enabled; the gravity database exists and is no older than 10 days (Pi-hole rebuilds it weekly, so 10 leaves room for a rebuild that is a few days late); the FTL log's "Connection prematurely closed" lines for today (a warning above 0, a failure above 3000) |
-| Prometheus, Grafana and the node exporter | Prometheus is ready and all targets are up (the message counts failed targets and names their jobs, so three failed ping targets are reported as three); Grafana is healthy on port 3030; the node exporter answers on port 9100 |
-| Tailscale | Connected; this Pi is offered as an exit node; no tailnet device is offline unexpectedly (every offline one is named, except the expected-offline devices described in the notes below, which are reported as expected) |
+| Prometheus, Grafana and the node exporter | Prometheus is ready and all targets are up (a failure when any is down; the message counts failed targets and names their jobs, so three failed ping targets are reported as three); Grafana is healthy on port 3030; the node exporter answers on port 9100 |
+| Tailscale | Connected; this Pi is offered as an exit node (a failure when it is not); no tailnet device is offline unexpectedly (every offline one is named, except the expected-offline devices described in the notes below, which are reported as expected) |
 | OS updates | A reboot is pending; package updates are waiting |
 
 If Docker is not accessible the security checks fail with that reason. If the `~/internet-monitoring` project does not exist, the security services are skipped with a note.
@@ -288,6 +288,7 @@ The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`),
 - **There are two copies of the audit.** This script (put on the Pi by `push_to_pi.sh`, run by `status.sh`) and the `~/pi-audit.sh` that a cron job on the live Pi runs are separate files with their own output formats. Nothing keeps them in step: `push_to_pi.sh` never touches `~/pi-audit.sh`, `status.sh` never calls it, and the repo does not hold it. A change to one does not reach the other.
 - The limits of the repo copy are variables at the top of the script: `FTL_CLOSED_WARN=0` and `FTL_CLOSED_FAIL=3000` (the FTL lines per day), `RESTART_WARN=5` (Docker restarts of one container), `GRAVITY_MAX_DAYS=10` and `SURICATA_RULES_MAX_DAYS=7`. If your cron copy uses other limits, set these to match.
 - **Devices that are switched off on purpose.** `TAILNET_EXPECTED_OFFLINE` at the top of the script is a comma-separated list of tailnet device names (the names `tailscale status` shows, in any case). A listed device that is offline is reported as expected, with a `[PASS]` line that names it, instead of a warning on every run. The shipped value is the live Pi's, `stormtrooper`, which Daniel switches off by choice. Any other offline device still warns. Edit that line to change the list. `DS_AUDIT_TAILNET_IGNORE=name,name ./pi-audit.sh` replaces it for one run, and an empty value (`DS_AUDIT_TAILNET_IGNORE=`) lists every offline device. Only the full audit checks Tailscale, and `status.sh` runs `pi-audit.sh --security`, so the list does not change what `status.sh` shows.
+- **Severities.** Three checks are failures here, as they are critical (CRIT) in the cron copy on the live Pi: Prometheus targets that are down, an exit node that is not offered, and a missing `FingAgent` container on a Pi that has the Fing API key file. A Pi with neither the container nor the key file only gets a note for Fing, on purpose: the agent is optional, and a Pi that never had it has nothing to lose.
 - The `DS_AUDIT_*` variables at the top of the script (ports, the Fing URL, the Bridge directory and key file) override its defaults. They exist for testing.
 
 ---
@@ -599,7 +600,7 @@ On a minimal system, `sudo apt install cron logrotate` first. The rule's syntax 
 
 The Fing agent and the Death Star Bridge exist on the live Pi but are **checked, not managed** by this repo.
 
-- **Fing agent**: a container named `FingAgent` (image `fing/fing-agent:latest`) started by hand outside Compose. Its local API (read-only) is on port 49090. `update.sh` pulls the newest image and tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. Its API key is never stored in this repo, never printed and never put on a command line.
+- **Fing agent**: a container named `FingAgent` (image `fing/fing-agent:latest`) started by hand outside Compose. Its local API (read-only) is on port 49090. `update.sh` pulls the newest image and tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. If the container is missing, `pi-audit.sh` fails when its API key file exists (the agent was set up here and is gone) and only notes it when there is no key file (a Pi that never had the optional agent). Its API key is never stored in this repo, never printed and never put on a command line.
 - **Bridge**: the web app in `~/network-dashboard`, HTTPS only on port 8443 (plain HTTP on port 8080 stays on localhost) with no login and a private CA that never leaves the Pi. It is started from your crontab. `pi-audit.sh` checks it, `setup.sh` keeps its firewall rule when it resets UFW, and `remove.sh` leaves it alone. Nothing here changes how it is exposed.
 
 ### Safe to Re-run

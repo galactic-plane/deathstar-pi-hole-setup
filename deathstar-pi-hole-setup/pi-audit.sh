@@ -701,7 +701,7 @@ check_monitoring() {
                 if [[ "${down}" == "0" ]]; then
                     pass "All ${targets} Prometheus targets are up"
                 else
-                    warn "${down} of ${targets} Prometheus targets are down (jobs: ${names//,/, })"
+                    fail "${down} of ${targets} Prometheus targets are down (jobs: ${names//,/, })"
                     fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see which and why"
                 fi
             fi
@@ -1005,7 +1005,14 @@ check_fing() {
     section "Fing agent"
     if [[ "${DOCKER_OK}" == "true" ]]; then
         if ! find_container_by_name "${FING_CONTAINER}"; then
-            note "No ${FING_CONTAINER} container - the Fing agent is not installed (optional)"
+            # The key file is what is left of an agent that was set up here: without
+            # its container that is a loss. With neither, this Pi never had Fing
+            if [[ -e "${FING_KEY_FILE}" ]]; then
+                fail "No ${FING_CONTAINER} container, but the Fing API key file exists (${FING_KEY_FILE}) - the agent was set up here and is gone"
+                fix "Start the agent again with its original options (this repo does not hold them); if it was removed on purpose, remove ${FING_KEY_FILE} too"
+            else
+                note "No ${FING_CONTAINER} container and no Fing API key file - the Fing agent is not installed (optional)"
+            fi
             return 0
         fi
         if [[ "${C_STATE}" != "running" ]]; then
@@ -1217,7 +1224,7 @@ check_tailscale() {
     if [[ "${exit_node}" == "yes" ]]; then
         pass "Tailscale is offering this Pi as an exit node"
     else
-        warn "Tailscale is not offering this Pi as an exit node (this Pi normally does, next to its subnet route)"
+        fail "Tailscale is not offering this Pi as an exit node (this Pi normally does, next to its subnet route)"
         fix "sudo tailscale set --advertise-exit-node, then approve it in the Tailscale admin console (Machines, Edit route settings)"
     fi
     if [[ -n "${offline}" ]]; then
