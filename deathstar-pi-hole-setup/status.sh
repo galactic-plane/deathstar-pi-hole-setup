@@ -1194,7 +1194,7 @@ check_security_services() {
     print_separator
     echo -e "${BLUE}🛡️  SECURITY SERVICES, FING AGENT & BRIDGE${NC}"
     print_separator
-    
+
     local audit audit_out audit_rc line text parsed=0
     if ! audit=$(find_pi_audit); then
         print_warning "pi-audit.sh was not found - Unbound, Suricata, ntopng, Alertmanager, ntfy, Fing and the Bridge were not checked"
@@ -1202,10 +1202,10 @@ check_security_services() {
         echo
         return 0
     fi
-    
+
     audit_out=$(timeout 180 bash "${audit}" --security --no-color 2>&1)
     audit_rc=$?
-    
+
     while IFS= read -r line; do
         case "${line}" in
             "== "*" =="*)
@@ -1237,7 +1237,7 @@ check_security_services() {
                 ;;
         esac
     done <<<"${audit_out}"
-    
+
     if [[ "${audit_rc}" -eq 124 ]]; then
         print_warning "pi-audit.sh did not finish within 3 minutes"
         print_fix "Run it on its own to see where it waits: ${audit} --security"
@@ -1326,7 +1326,7 @@ show_access_info() {
     if check_port 8443; then
         echo -e "  🛰️  Bridge:           https://${PI_IP}:8443  (HTTPS only, private CA)"
     fi
-    
+
     echo
 }
 

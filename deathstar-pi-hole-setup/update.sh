@@ -454,12 +454,12 @@ update_service() {
 update_monitoring_stack() {
     local dir="${CONFIG_DIR}/internet-monitoring"
     local problems status=0
-    
+
     if ! check_directory "${dir}" "Internet Monitoring"; then
         print_warning "⚠️ Skipping Internet Monitoring (not installed or directory not found)"
         return 1
     fi
-    
+
     print_status "🔄 Updating Internet Monitoring (including Unbound, Suricata, ntopng, Alertmanager and ntfy)..."
     if ds_update_monitoring_stack; then
         print_success "✅ Internet Monitoring is up to date"
@@ -468,7 +468,7 @@ update_monitoring_stack() {
         problems=$(ds_security_problems_text)
         UPDATE_ATTENTION+=("Internet Monitoring: ${problems:-could not be updated} (check: cd ${dir} && docker compose ps)")
     fi
-    
+
     if ds_unbound_recreated_hint; then
         UPDATE_ATTENTION+=("Unbound was recreated - if DNS stops answering, run: docker restart pihole")
     fi
@@ -674,7 +674,7 @@ update_via_playbook() {
         # it with "build: never". Set the security services' override aside
         # so it cannot fail on an image that has not been built.
         ds_security_override_pause || print_warning "⚠️ Could not set the security services' compose override aside"
-        
+
         # Re-run the playbook (setup.sh writes the inventory file)
         local -a inventory_args=()
         [[ -f "inventory" ]] && inventory_args=(-i inventory)
@@ -780,7 +780,7 @@ check_non_docker_updates() {
 # Main update function
 main() {
     local attention_item
-    
+
     # Start performance monitoring for entire script
     log_performance_start "update_total"
     
@@ -952,7 +952,7 @@ main() {
         # Fing agent (started with docker run, outside the compose projects)
         update_fing_agent
         echo
-        
+
         # Clean up unused Docker resources
         cleanup_docker
         
@@ -969,7 +969,7 @@ main() {
         
         if update_via_playbook; then
             print_success "✅ Playbook update completed"
-            
+
             # The playbook recreates the base stacks and knows nothing about
             # the security services: bring them (and the rest) up to date
             if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
@@ -1027,7 +1027,7 @@ main() {
         else
             print_warning "⚠️ Prometheus container not found"
         fi
-        
+
         # Check the security services
         check_security_containers
     fi

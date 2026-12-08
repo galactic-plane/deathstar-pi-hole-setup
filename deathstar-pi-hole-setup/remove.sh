@@ -795,7 +795,7 @@ show_enabled_removals() {
         service_removal_enabled "${config_file}" shelly_monitoring && echo "    • Shelly Plug Monitoring"
         service_removal_enabled "${config_file}" starlink_monitoring && echo "    • Starlink Monitoring"
         service_removal_enabled "${config_file}" airgradient_monitoring && echo "    • AirGradient Monitoring"
-        
+
         if service_removal_enabled "${config_file}" internet_monitoring &&
         ! service_removal_enabled "${config_file}" pi_hole && pihole_uses_unbound; then
             echo
@@ -1112,7 +1112,7 @@ show_removal_summary() {
     if is_removal_enabled "${config_file}" ".services" || has_service_removals "${config_file}"; then
         echo -e "  ✅ Services processed according to configuration"
         ((removed_items++))
-        
+
         case "${MONITORING_REMOVAL_RESULT}" in
             removed)
                 echo -e "     ✅ Internet monitoring removed, including ${SECURITY_SERVICES_TEXT}"
@@ -1280,9 +1280,9 @@ remove_monitoring_stack() {
     local dir="${CONFIG_DIR}/${MONITORING_PROJECT}"
     local override="${dir}/docker-compose.override.yml"
     local leftovers
-    
+
     print_status "🛡️ The monitoring stack includes ${SECURITY_SERVICES_TEXT} - they are removed with it"
-    
+
     # setup.sh and update.sh set the override aside while they run. One left
     # behind by an interrupted run still describes the security services, and
     # compose only stops the services it can see.
@@ -1291,9 +1291,9 @@ remove_monitoring_stack() {
             print_status "↩️  Restored the compose override that an interrupted setup/update had set aside"
         fi
     fi
-    
+
     remove_service "${dir}" "Internet Monitoring (with ${SECURITY_SERVICES_TEXT})"
-    
+
     # "down" errors are not shown above, so check that nothing of the project is left
     if ! command -v docker >/dev/null 2>&1; then
         MONITORING_REMOVAL_RESULT="removed"
@@ -1312,7 +1312,7 @@ remove_monitoring_stack() {
         MONITORING_REMOVAL_RESULT="unchecked"
         print_warning "⚠️ Docker is not reachable - could not confirm that ${SECURITY_SERVICES_TEXT} are stopped"
     fi
-    
+
     print_status "ℹ️  Left in place: ${LEFT_IN_PLACE_TEXT}"
 }
 

@@ -1620,7 +1620,7 @@ run_ansible_playbook() {
     # docker-compose.yml. Keep the security services' override out of its way
     # and put it back afterwards, whether the playbook worked or not.
     ds_security_override_pause || print_warning "Could not set the security services' compose override aside"
-    
+
     # Use virtual environment ansible-playbook if it exists
     local venv_dir="${HOME}/.local/venv-ansible"
     if [[ -f "${venv_dir}/bin/ansible-playbook" ]]; then
@@ -1861,30 +1861,30 @@ install_security_stack() {
     if is_state_complete "SECURITY_STACK"; then
         first_run=false
     fi
-    
+
     if [[ -f "${CONFIG_FILE}" ]]; then
         # shellcheck disable=SC1090
         source "${CONFIG_FILE}"
     fi
-    
+
     if [[ "${first_run}" == "true" ]]; then
         print_step "Installing the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy)"
     else
         print_status "Checking the security services..."
     fi
-    
+
     if [[ "${ENABLE_MONITORING^^}" != "Y" ]]; then
         print_status "Internet monitoring is disabled, skipping the security services (they run in that stack)"
         [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
-    
+
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would add Unbound, Suricata, ntopng, Alertmanager and ntfy to the monitoring stack, build ntopng locally and start them"
         [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
-    
+
     local monitoring_dir problems
     monitoring_dir="$(ds_monitoring_dir)"
     if [[ ! -f "${monitoring_dir}/docker-compose.yml" ]]; then
@@ -1892,7 +1892,7 @@ install_security_stack() {
         print_status "Re-run ./setup.sh once the monitoring stack is installed"
         return 0
     fi
-    
+
     if ds_security_deploy; then
         print_success "Security services are installed"
     else
@@ -1900,7 +1900,7 @@ install_security_stack() {
         print_warning "Some security services need attention: ${problems}"
         print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
     fi
-    
+
     # Only the first run records the state: a later run must not move the
     # state back from a phase that is further along
     if [[ "${first_run}" == "true" ]]; then
@@ -2249,7 +2249,7 @@ verify_installation() {
             rich_check "Prometheus Container" "WARN" "Container not found"
             container_issues=true
         fi
-        
+
         # Security services (a missing one is a warning, not a failed install)
         local running_names security_svc
         running_names=$(${DOCKER_CMD} ps --format "{{.Names}}" 2>/dev/null || true)
@@ -2409,7 +2409,7 @@ console.print(panel)
         echo -e "\n${CYAN}Security services - what is left for you to do:${NC}"
         ds_security_next_steps || true
     fi
-    
+
     echo -e "\n${CYAN}Useful Commands:${NC}"
     echo -e "  ${YELLOW}docker ps${NC}                    - View running containers"
     echo -e "  ${YELLOW}docker compose logs${NC}          - View container logs"
@@ -2541,7 +2541,7 @@ main() {
     # missing, so every run also converges a Pi installed before these
     # services existed (see install_security_stack)
     install_security_stack
-    
+
     if ! is_state_complete "PADD_INSTALL"; then
         install_padd
     fi
