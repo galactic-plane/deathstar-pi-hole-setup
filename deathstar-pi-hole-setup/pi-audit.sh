@@ -66,6 +66,8 @@ PIHOLE_GRAVITY_DB="/etc/pihole/gravity.db"
 # first number, a failure above the second
 FTL_CLOSED_WARN=0
 FTL_CLOSED_FAIL=3000
+# Docker restarts of one container (its RestartCount): a warning above this number
+RESTART_WARN=5
 # Pi-hole rebuilds gravity weekly: warn when the database is older than this
 GRAVITY_MAX_DAYS=8
 # suricata-update should run daily from cron: warn when the rules are older
@@ -567,7 +569,8 @@ check_containers() {
 }
 
 # Docker's own restarts of a container (its restart policy at work) show up in
-# RestartCount; a container recreated or restarted by hand starts again at 0
+# RestartCount; a container recreated or restarted by hand starts again at 0.
+# A few restarts are normal over a Pi's uptime: only more than RESTART_WARN warn.
 check_restart_counts() {
     local name count out restarted=0
     local -a names=()
@@ -579,7 +582,7 @@ check_restart_counts() {
     ((${#names[@]} > 0)) || return 0
     out=$(timeout 20 docker inspect --format '{{.Name}}|{{.RestartCount}}' "${names[@]}" 2>/dev/null) || true
     while IFS='|' read -r name count; do
-        if [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt 0 ]]; then
+        if [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt "${RESTART_WARN}" ]]; then
             warn "${name#/} has been restarted ${count} times by Docker since it was last started"
             fix "docker logs --tail 50 ${name#/}"
             restarted=$((restarted + 1))
@@ -587,7 +590,7 @@ check_restart_counts() {
     done <<<"${out}"
     if ((restarted == 0)); then
         if [[ -n "${out}" ]]; then
-            pass "No container has been restarted by Docker (every restart count is 0)"
+            pass "No container has been restarted by Docker more than ${RESTART_WARN} times"
         else
             note "Could not read the container restart counts"
         fi
