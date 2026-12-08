@@ -474,7 +474,8 @@ ds_ntopng_fetch_debs() {
         _dsh_info "Downloading ${file} from ${DS_NTOP_APT_BASE}..."
         if ! _dss_download_deb "${file}" "${folder}" "${dst_dir}/${file}"; then
             _dsh_err "Could not download ${file} from ${DS_NTOP_APT_BASE}/${folder}/"
-            _dsh_fix "ntop's nightly builds rotate out of its repository. Put the three .deb files (ntopng, ndpi, ntopng-data) in ${dst_dir}/ - for example copied from a working Pi - and run this again"
+            _dsh_fix "ntop's nightly builds rotate out of its repository. Put the three .deb files"
+            _dsh_fix "(ntopng, ndpi, ntopng-data) in ${dst_dir}/ - for example copied from a working Pi - and run this again"
             _dsh_fix "Or set DS_NTOPNG_DEB_VERSION, DS_NDPI_DEB_VERSION and DS_NTOPNG_DATA_DEB_VERSION to versions listed in ${DS_NTOP_APT_BASE}/arm64/Packages"
             return 1
         fi
@@ -638,7 +639,9 @@ ds_prometheus_wire_alerting() {
 # creates it, hence the semicolons. The last line reports unbound-checkconf's
 # exit status, so a container that could not start is told apart from a config
 # that failed the check.
-DS_UNBOUND_CHECK_SCRIPT='mkdir -p /opt/unbound/etc/unbound/var; unbound-anchor -a /opt/unbound/etc/unbound/var/root.key; unbound-checkconf /opt/unbound/etc/unbound/unbound.conf; echo "checkconf-exit=$?"'
+DS_UNBOUND_CHECK_SCRIPT='mkdir -p /opt/unbound/etc/unbound/var;'
+DS_UNBOUND_CHECK_SCRIPT+=' unbound-anchor -a /opt/unbound/etc/unbound/var/root.key;'
+DS_UNBOUND_CHECK_SCRIPT+=' unbound-checkconf /opt/unbound/etc/unbound/unbound.conf; echo "checkconf-exit=$?"'
 
 # Best effort on a machine without the container: everything the container
 # supplies (user, chroot, paths) is removed, the rest of the file is checked.
@@ -990,6 +993,7 @@ ds_update_fing_agent() {
     # shellcheck disable=SC2034  # read by update.sh
     DS_FING_STALE=true
     _dsh_warn "A newer Fing agent image was pulled, but ${DS_FING_CONTAINER} still runs the old one"
-    _dsh_fix "It was not started with Docker Compose, so recreate it yourself with the same options. Its settings may include secrets such as the API key - do not paste or share 'docker inspect ${DS_FING_CONTAINER}' output"
+    _dsh_fix "It was not started with Docker Compose, so recreate it yourself with the same options."
+    _dsh_fix "Its settings may include secrets such as the API key - do not paste or share 'docker inspect ${DS_FING_CONTAINER}' output"
     return 0
 }

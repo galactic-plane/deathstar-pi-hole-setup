@@ -633,7 +633,7 @@ verify_pi5_optimizations() {
 # a version that lacks the five services
 restore_security_override() {
     ds_security_override_resume || print_warning "⚠️ Could not restore the security services' compose override"
-    ds_security_ensure_override || print_warning "⚠️ Could not check the security services' compose definition (run ./update.sh again or see: cd ${CONFIG_DIR}/internet-monitoring && docker compose config)"
+    ds_security_ensure_override || print_warning "⚠️ Could not check the security services' compose definition (see: cd ${CONFIG_DIR}/internet-monitoring && docker compose config)"
 }
 
 # Function to update internet-pi repository and re-run playbook

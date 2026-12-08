@@ -319,7 +319,7 @@ generate_removal_config() {
           "enabled": false,
           "description": "Internet monitoring stack: Grafana, Prometheus and the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy)",
           "path": "CONFIG_DIR/internet-monitoring",
-          "impact": "Removes all services of the stack, including the five security services. Pi-hole's upstream resolver (Unbound) goes with them - point Pi-hole elsewhere first if it uses Unbound. The Bridge, the Fing agent and pi-audit.sh are left in place",
+          "impact": "Removes every service of the stack, including the five security services. If Pi-hole uses Unbound, point it elsewhere first. The Bridge, Fing agent and pi-audit.sh stay",
           "children": {
             "containers": {
               "enabled": false,
