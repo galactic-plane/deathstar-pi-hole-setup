@@ -3,12 +3,15 @@
 # File: push_to_pi.sh
 # Project: Death Star Pi-hole Setup
 # Description: Development deployment script for syncing local development
-#              files to Raspberry Pi using rsync over SSH
+#              files to Raspberry Pi using rsync over SSH. Before it replaces
+#              anything it compares the Pi with this repository, and it
+#              verifies the Pi's copy by SHA-256 checksum afterwards (see
+#              drift_check.sh).
 #
 # Development Environment:
 #   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
 #   Shell: bash
-#   Dependencies: rsync, ssh, config_loader.sh
+#   Dependencies: rsync, ssh, config_loader.sh, drift_check.sh
 #
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -20,6 +23,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/config_loader.sh" || {
     echo "Error: Could not load configuration system" >&2
+    exit 1
+}
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/drift_check.sh" || {
+    echo "Error: Could not load drift_check.sh" >&2
     exit 1
 }
 
@@ -87,6 +95,16 @@ PI_USER=""
 PI_TARGET=""
 REMOTE_DIR=""
 SSH_AUTH_METHOD=""
+
+# Set from the command line
+RUN_MODE=""
+FORCE_PUSH="false"
+
+# Drift check: its work directory, the SSH options it uses, and the rsync
+# options that save the Pi files a push replaces over changes made on the Pi
+DRIFT_DIR=""
+DRIFT_SSH_OPTS=("-o" "ConnectTimeout=${SSH_TIMEOUT:-5}")
+RSYNC_BACKUP_OPTS=()
 
 # Function to print colored output
 print_status() {
@@ -518,14 +536,14 @@ setup_ssh_keys_mandatory() {
 show_sync_preview() {
     print_status "📋 Files to be synchronized:"
     echo
-    # Get files from configuration and display them
+    # The files rsync deploys, as paths inside the Pi's script directory
+    local listing file
+    listing=$(drift_deploy_files "${LOCAL_DIR}" || true)
     while IFS= read -r file; do
-        if [[ -n "${file}" ]] && [[ -f "${LOCAL_DIR}/${file}" ]]; then
-            local filename
-            filename=$(basename "${file}" || true)
-            echo -e "  ${CYAN}📄${NC} ${filename}"
+        if [[ -n "${file}" ]]; then
+            echo -e "  ${CYAN}📄${NC} ${file}"
         fi
-    done < <(get_files_to_sync || true)
+    done <<<"${listing}"
     echo
 }
 
@@ -543,26 +561,111 @@ create_remote_directories() {
     fi
 }
 
+# Function to make the work directory of the drift check. It is removed when
+# the script ends.
+make_drift_dir() {
+    if [[ -n "${DRIFT_DIR}" ]]; then
+        return 0
+    fi
+    DRIFT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deathstar-drift.XXXXXX") || return 1
+    trap 'if [[ -n "${DRIFT_DIR}" ]]; then rm -rf "${DRIFT_DIR}"; fi' EXIT
+}
+
+# Function to compare the Pi with this repository. The result goes to <name>
+# under the work directory (see drift_collect). Prints why and fails when the
+# Pi cannot be read.
+compare_with_pi() {
+    local name="$1" outdir
+    if ! make_drift_dir; then
+        print_error "❌ Could not create a temporary directory"
+        return 2
+    fi
+    outdir="${DRIFT_DIR}/${name}"
+    rm -rf "${outdir}"
+    if ! drift_collect "${LOCAL_DIR}" "${PI_USER}@${PI_TARGET}" "${REMOTE_DIR}" "${outdir}" "${DRIFT_SSH_OPTS[@]}"; then
+        print_error "❌ Could not compare the Pi with this repository: ${DRIFT_ERROR:-unknown error}"
+        return 2
+    fi
+}
+
+# Function to print what compare_with_pi found, one line per kind of difference
+show_drift_report() {
+    local classified="$1" kind text
+    while IFS='|' read -r kind text; do
+        case "${kind}" in
+            block) print_warning "⚠️ ${text}" ;;
+            same) print_success "✅ ${text}" ;;
+            *) print_status "ℹ️ ${text}" ;;
+        esac
+    done < <(drift_report_lines "${classified}" || true)
+}
+
+# Function to stop a push that would overwrite changes made on the Pi: files
+# that differ from the repository and from the last verified push, or that
+# exist only on the Pi. --force or a yes from the user lets the push go on; then
+# rsync keeps the Pi's copies under backups/ on the Pi.
+guard_against_overwrite() {
+    local dir blocking problem stamp backup_dir answer=""
+    print_status "🔎 Comparing the Pi's scripts with this repository..."
+    compare_with_pi before || exit 1
+    dir="${DRIFT_DIR}/before"
+
+    # The push mirrors the repository into the Pi directory and deletes what the
+    # repository does not have, so the directory must be the Death Star scripts
+    if ! problem=$(drift_dir_problem "${dir}"); then
+        print_error "❌ Refusing to deploy to ${REMOTE_DIR}: ${problem}"
+        print_error "   A push replaces everything in that directory. Check the remote directory setting."
+        exit 1
+    fi
+
+    show_drift_report "${dir}/classified"
+    blocking=$(drift_blocking_count "${dir}/classified")
+    if ((blocking == 0)); then
+        return 0
+    fi
+
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    backup_dir="${REMOTE_DIR}backups/${stamp}"
+    print_status "   To look at a Pi-side file: ssh ${PI_USER}@${PI_TARGET} cat ${REMOTE_DIR}<file>"
+    if [[ "${FORCE_PUSH}" == "true" ]]; then
+        print_warning "⚠️ --force: replacing those files. The Pi's copies are saved in ${backup_dir}/"
+    elif [[ "${RUN_MODE}" == "quick" ]]; then
+        print_error "❌ Stopped: this push would overwrite changes made on the Pi"
+        print_error "   Review them with ./push_to_pi.sh --check-drift, or push anyway with --force"
+        exit 1
+    else
+        print_status "⚠️ Deploying replaces them. The Pi's copies are saved in ${backup_dir}/ first. Continue? (y/N)"
+        read -r answer || answer=""
+        if [[ ! "${answer}" =~ ^[Yy]$ ]]; then
+            print_warning "⚠️ Deployment cancelled - nothing was changed on the Pi"
+            exit 0
+        fi
+    fi
+    RSYNC_BACKUP_OPTS=("--backup" "--backup-dir=${backup_dir}")
+}
+
 # Function to perform the sync
 sync_files() {
     print_status "🚀 Deploying Death Star Pi scripts to ${PI_USER}'s system..."
     
     # Create remote directories first
     create_remote_directories
-    
-    # Clean project directory for fresh deployment (but keep Repo directory)
-    print_status "🧹 Cleaning project directory for fresh deployment..."
-    # shellcheck disable=SC2029
-    ssh "${PI_USER}@${PI_TARGET}" "rm -rf ${REMOTE_DIR}* && mkdir -p ${REMOTE_DIR}" 2>/dev/null
-    
-    # Build rsync command with files from configuration
-    print_status "📦 Preparing file list from configuration..."
-    
-    # Sync the entire deathstar-pi-hole-setup directory structure to preserve subdirectories
-    local rsync_opts="${RSYNC_OPTIONS:--avz --progress}"
-    # shellcheck disable=SC2086
-    if rsync ${rsync_opts} "${LOCAL_DIR}/deathstar-pi-hole-setup/" "${PI_USER}@${PI_TARGET}:${REMOTE_DIR}" && \
-       rsync ${rsync_opts} "${LOCAL_DIR}/LICENSE" "${PI_USER}@${PI_TARGET}:${REMOTE_DIR}"; then
+
+    # Stop here when the Pi has changes this push would overwrite
+    guard_against_overwrite
+
+    print_status "📦 Syncing files by checksum (files dropped from the repository are removed on the Pi)..."
+
+    # The Pi directory mirrors the repository. --delete removes what the
+    # repository no longer has, but never the names drift_check.sh ignores,
+    # backups/, MANIFEST.sha256 or LICENSE (which comes from the repository root).
+    local -a base_opts=() excludes=()
+    read -r -a base_opts <<<"${RSYNC_OPTIONS:--avz --progress}"
+    mapfile -t excludes < <(drift_rsync_excludes || true)
+    if rsync "${base_opts[@]}" --checksum --delete "${excludes[@]}" --exclude=/LICENSE "${RSYNC_BACKUP_OPTS[@]}" \
+        "${LOCAL_DIR}/deathstar-pi-hole-setup/" "${PI_USER}@${PI_TARGET}:${REMOTE_DIR}" && \
+        rsync "${base_opts[@]}" --checksum "${RSYNC_BACKUP_OPTS[@]}" \
+        "${LOCAL_DIR}/LICENSE" "${PI_USER}@${PI_TARGET}:${REMOTE_DIR}"; then
         print_success "✅ Files synchronized successfully!"
     else
         print_error "❌ Sync failed!"
@@ -580,6 +683,82 @@ set_permissions() {
         print_success "✅ Script permissions set to ${perms}"
     else
         print_warning "⚠️ Could not set permissions (scripts may not be executable)"
+    fi
+}
+
+# Function to verify the push by SHA-256, then record it on the Pi. Every file
+# must match the repository, or no record is written.
+verify_deployment() {
+    local dir classified synced manifest="${DRIFT_MANIFEST_NAME:-MANIFEST.sha256}"
+    print_status "🔎 Verifying the Pi's files against this repository (SHA-256)..."
+    compare_with_pi after || exit 1
+    dir="${DRIFT_DIR}/after"
+    classified="${dir}/classified"
+    if ! drift_in_sync "${classified}"; then
+        print_error "❌ The Pi's files do not match this repository after the push:"
+        show_drift_report "${classified}"
+        print_error "   No push record was written. Run ./push_to_pi.sh again."
+        exit 1
+    fi
+    synced=$(drift_count same "${classified}")
+    print_success "✅ Verified: all ${synced} files on the Pi match this repository"
+    if drift_write_manifest "${LOCAL_DIR}" "${dir}" "${PI_USER}@${PI_TARGET}" "${REMOTE_DIR}" "${DRIFT_SSH_OPTS[@]}"; then
+        print_success "✅ Push recorded in ${REMOTE_DIR}${manifest}"
+    else
+        print_warning "⚠️ Could not write ${manifest}. The next push will ask before replacing files that differ."
+    fi
+}
+
+# Function for --check-drift: tells whether the Pi's scripts match this
+# repository. Exit status: 0 they match, 1 they differ or nothing is deployed,
+# 2 the Pi could not be checked.
+check_drift_only() {
+    local dir classified blocking
+    get_pi_config
+    print_status "🔎 Comparing the Pi's scripts with this repository (SHA-256)..."
+    compare_with_pi check || exit 2
+    dir="${DRIFT_DIR}/check"
+    classified="${dir}/classified"
+    if drift_meta "${dir}" nodir >/dev/null; then
+        print_warning "⚠️ Nothing is deployed to ${REMOTE_DIR} yet"
+        print_status "   Run ./push_to_pi.sh to deploy"
+        exit 1
+    fi
+    show_drift_report "${classified}"
+    if drift_in_sync "${classified}"; then
+        print_success "✅ The Pi's scripts match this repository"
+        exit 0
+    fi
+    blocking=$(drift_blocking_count "${classified}")
+    if ((blocking > 0)); then
+        print_warning "⚠️ The Pi has changes that a push would overwrite"
+        print_status "   To look at a Pi-side file: ssh ${PI_USER}@${PI_TARGET} cat ${REMOTE_DIR}<file>"
+        print_status "   ./push_to_pi.sh asks first; --force replaces them and keeps the Pi's copies in backups/"
+    else
+        print_status "   ./push_to_pi.sh brings the Pi up to date"
+    fi
+    exit 1
+}
+
+# Function to add the drift result to --status. It never stops the script.
+show_drift_summary() {
+    local dir classified
+    echo
+    print_status "🔎 Pi scripts compared with this repository:"
+    if ! compare_with_pi status; then
+        return 0
+    fi
+    dir="${DRIFT_DIR}/status"
+    classified="${dir}/classified"
+    if drift_meta "${dir}" nodir >/dev/null; then
+        print_warning "⚠️ Nothing is deployed to ${REMOTE_DIR} yet"
+        return 0
+    fi
+    show_drift_report "${classified}"
+    if drift_in_sync "${classified}"; then
+        print_success "✅ The Pi's scripts match this repository"
+    else
+        print_status "   Next steps: ./push_to_pi.sh --check-drift"
     fi
 }
 
@@ -651,6 +830,7 @@ main() {
     
     sync_files
     set_permissions
+    verify_deployment
     show_remote_status
     offer_ssh
     
@@ -659,62 +839,108 @@ main() {
     print_success "   The rebellion's plans have been delivered to ${PI_USER}! 🤖⭐"
 }
 
+# Function to show the help text
+show_help() {
+    echo "Death Star Pi Deployment Script"
+    echo
+    echo "Usage: $0 [option]"
+    echo
+    echo "Features:"
+    echo "  • Auto-detects local directory"
+    echo "  • Prompts for Pi IP address (with default)"
+    echo "  • Creates Repo directory structure automatically"
+    echo "  • Auto-detects existing SSH keys (no prompts if working)"
+    echo "  • Offers to set up SSH keys automatically"
+    echo "  • Syncs files and sets permissions"
+    echo "  • Compares the Pi with this repository before and after a push (drift check)"
+    echo "  • Warns about multiple SSH login prompts"
+    echo
+    echo "Options:"
+    echo "  (none)          Interactive deployment with preview"
+    echo "  --quick         Quick deployment without prompts (stops if the Pi has changes)"
+    echo "  --force         Replace files changed on the Pi without asking (copies kept in backups/)"
+    echo "  --check-drift   Compare the Pi's scripts with this repository, change nothing"
+    echo "                  (exit 0 they match, 1 they differ, 2 the Pi could not be checked)"
+    echo "  --ssh           SSH directly to Death Star Pi"
+    echo "  --status        Show remote file status and the drift result"
+    echo "  --help          Show this help"
+    echo
+    echo "Drift check:"
+    echo "  • Before replacing anything the Pi's files are compared with this repository by SHA-256"
+    echo "  • A file changed on the Pi since the last push is never replaced silently:"
+    echo "    you are asked, --quick stops, and --force keeps the Pi's copy in backups/ on the Pi"
+    echo "  • Files dropped from the repository are removed from the Pi; backups/ and MANIFEST.sha256 are kept"
+    echo "  • After the push the Pi's files are verified and recorded in MANIFEST.sha256"
+    echo "  • The first push to a Pi without MANIFEST.sha256 asks about every file that differs"
+    echo "  • On the Pi: cd <remote dir> && sha256sum -c --quiet MANIFEST.sha256"
+    echo
+    echo "Setup:"
+    echo "  1. Run script from deathstar-pi-hole-setup directory"
+    echo "  2. Enter Pi IP address (or press Enter for default)"
+    echo "  3. Enter your Pi username when prompted"
+    echo "  4. Choose to set up SSH keys (recommended for easier access)"
+    echo "  5. Script will create /home/[user]/Repo/deathstar-pi-hole-setup/"
+    echo "  6. Files are synced and ready for ./setup.sh"
+    echo
+    echo "SSH Key Setup:"
+    echo "  • Automatically detects if SSH keys are already working"
+    echo "  • Skips prompts if passwordless authentication is active"
+    echo "  • Automatically generates SSH key if none exists"
+    echo "  • Copies key to Pi for passwordless authentication"
+    echo "  • Eliminates multiple password prompts during deployment"
+}
+
+# Function to read the command line. The first mode option wins; --force can
+# be added to any of them. An unknown option stops the script (exit 64) before
+# it touches the Pi.
+parse_args() {
+    local arg
+    for arg in "$@"; do
+        case "${arg}" in
+            --quick | -q) RUN_MODE="${RUN_MODE:-quick}" ;;
+            --ssh | -s) RUN_MODE="${RUN_MODE:-ssh}" ;;
+            --status) RUN_MODE="${RUN_MODE:-status}" ;;
+            --check-drift) RUN_MODE="${RUN_MODE:-check-drift}" ;;
+            --force) FORCE_PUSH="true" ;;
+            --help | -h)
+                show_help
+                exit 0
+                ;;
+            -*)
+                print_error "❌ Unknown option: ${arg} (see $0 --help)"
+                exit 64
+                ;;
+            *) ;;
+        esac
+    done
+}
+
 # Handle command line arguments
-case "${1:-}" in
-    --quick|-q)
+parse_args "$@"
+case "${RUN_MODE}" in
+    quick)
         validate_local_directory
         get_pi_config
         show_banner
         check_connectivity
         sync_files
         set_permissions
+        verify_deployment
         print_success "🚀 Quick deployment complete!"
     ;;
-    --ssh|-s)
+    ssh)
         get_pi_config
         check_connectivity
         ssh "${PI_USER}@${PI_TARGET}" -t "cd ${REMOTE_DIR} && bash"
     ;;
-    --status)
+    status)
         get_pi_config
         check_connectivity
+        show_drift_summary
         show_remote_status
     ;;
-    --help|-h)
-        echo "Death Star Pi Deployment Script"
-        echo
-        echo "Usage: $0 [option]"
-        echo
-        echo "Features:"
-        echo "  • Auto-detects local directory"
-        echo "  • Prompts for Pi IP address (with default)"
-        echo "  • Creates Repo directory structure automatically"
-        echo "  • Auto-detects existing SSH keys (no prompts if working)"
-        echo "  • Offers to set up SSH keys automatically"
-        echo "  • Syncs files and sets permissions"
-        echo "  • Warns about multiple SSH login prompts"
-        echo
-        echo "Options:"
-        echo "  (none)     Interactive deployment with preview"
-        echo "  --quick    Quick deployment without prompts"
-        echo "  --ssh      SSH directly to Death Star Pi"
-        echo "  --status   Show remote file status"
-        echo "  --help     Show this help"
-        echo
-        echo "Setup:"
-        echo "  1. Run script from deathstar-pi-hole-setup directory"
-        echo "  2. Enter Pi IP address (or press Enter for default)"
-        echo "  3. Enter your Pi username when prompted"
-        echo "  4. Choose to set up SSH keys (recommended for easier access)"
-        echo "  5. Script will create /home/[user]/Repo/deathstar-pi-hole-setup/"
-        echo "  6. Files are synced and ready for ./setup.sh"
-        echo
-        echo "SSH Key Setup:"
-        echo "  • Automatically detects if SSH keys are already working"
-        echo "  • Skips prompts if passwordless authentication is active"
-        echo "  • Automatically generates SSH key if none exists"
-        echo "  • Copies key to Pi for passwordless authentication"
-        echo "  • Eliminates multiple password prompts during deployment"
+    check-drift)
+        check_drift_only
     ;;
     *)
         main

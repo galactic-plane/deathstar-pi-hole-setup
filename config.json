@@ -51,18 +51,29 @@
         "deathstar-pi-hole-setup/lib/config.json",
         "deathstar-pi-hole-setup/lib/config_loader.sh",
         "deathstar-pi-hole-setup/lib/log_handler.sh",
-        "deathstar-pi-hole-setup/lib/stack_hardening.sh",
-        "deathstar-pi-hole-setup/remove.sh",
+        "deathstar-pi-hole-setup/lib/pi.png",
+        "deathstar-pi-hole-setup/lib/rich_helper.py",
         "deathstar-pi-hole-setup/lib/rich_installer.sh",
+        "deathstar-pi-hole-setup/lib/security_stack.sh",
+        "deathstar-pi-hole-setup/lib/stack_hardening.sh",
+        "deathstar-pi-hole-setup/pi-audit.sh",
+        "deathstar-pi-hole-setup/remove.sh",
         "deathstar-pi-hole-setup/setup.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/alertmanager/alertmanager.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/docker-compose.security.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntfy/server.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/Dockerfile",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/ROLLBACK.txt",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf",
         "deathstar-pi-hole-setup/status.sh",
-        "deathstar-pi-hole-setup/update.sh",
-        "deathstar-pi-hole-setup/lib/rich_helper.py"
+        "deathstar-pi-hole-setup/update.sh"
       ],
       "exclude_patterns": [
         "integrity-check*",
         "push_to_pi*",
         "connect_to_pi*",
+        "drift_check*",
         ".git*",
         "config.json"
       ]
@@ -73,17 +84,28 @@
         "deathstar-pi-hole-setup/lib/config.json",
         "deathstar-pi-hole-setup/lib/config_loader.sh",
         "deathstar-pi-hole-setup/lib/log_handler.sh",
-        "deathstar-pi-hole-setup/lib/stack_hardening.sh",
-        "deathstar-pi-hole-setup/remove.sh",
+        "deathstar-pi-hole-setup/lib/pi.png",
+        "deathstar-pi-hole-setup/lib/rich_helper.py",
         "deathstar-pi-hole-setup/lib/rich_installer.sh",
+        "deathstar-pi-hole-setup/lib/security_stack.sh",
+        "deathstar-pi-hole-setup/lib/stack_hardening.sh",
+        "deathstar-pi-hole-setup/pi-audit.sh",
+        "deathstar-pi-hole-setup/remove.sh",
         "deathstar-pi-hole-setup/setup.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/alertmanager/alertmanager.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/docker-compose.security.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntfy/server.yml",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/Dockerfile",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/ROLLBACK.txt",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf",
         "deathstar-pi-hole-setup/status.sh",
-        "deathstar-pi-hole-setup/update.sh",
-        "deathstar-pi-hole-setup/lib/rich_helper.py"
+        "deathstar-pi-hole-setup/update.sh"
       ],
       "host_scripts": [
         "connect_to_pi.sh",
         "push_to_pi.sh", 
+        "drift_check.sh",
         "integrity-check.sh",
         "deathstar-pi-hole-setup/lib/rich_helper.py"
       ],
@@ -91,7 +113,11 @@
         "deathstar-pi-hole-setup/setup.sh",
         "deathstar-pi-hole-setup/status.sh",
         "deathstar-pi-hole-setup/update.sh",
-        "deathstar-pi-hole-setup/remove.sh"
+        "deathstar-pi-hole-setup/remove.sh",
+        "deathstar-pi-hole-setup/pi-audit.sh",
+        "deathstar-pi-hole-setup/lib/security_stack.sh",
+        "deathstar-pi-hole-setup/lib/stack_hardening.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh"
       ]
     }
   },
@@ -113,6 +139,7 @@
     "critical_files": [
       "LICENSE",
       "push_to_pi.sh",
+      "drift_check.sh",
       "connect_to_pi.sh", 
       "integrity-check.sh",
       "deathstar-pi-hole-setup/lib/rich_helper.py"
