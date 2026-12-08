@@ -132,6 +132,8 @@ It compares SHA-256 checksums of the deploy set with what is on the Pi, and uses
 - **After a push** every file is verified by SHA-256, and only then is `MANIFEST.sha256` written. On the Pi, `cd ~/Repo/deathstar-pi-hole-setup && sha256sum -c --quiet MANIFEST.sha256` checks it again.
 - **The first push to a Pi that has no `MANIFEST.sha256`** has no baseline, so every file that differs is `differs`: confirm once, or use `--force`.
 - **Never pushed, compared or deleted:** caches, editor leftovers, `*.log`, `.env` files, `*.key`, `*.pem`, `fing_api_key`, `backups/` and `MANIFEST.sha256`.
+- **Ignored paths are never read on the Pi.** The ignore list is sent with the check, and the Pi prunes those paths before it hashes anything. An ignored file that the SSH user cannot read, such as a root-owned `.env` with mode 600, therefore cannot make the check fail or block a push, `--force` included. A file that is *not* ignored and cannot be read still fails the check, so a partial answer is never taken for a clean one.
+- **Symlinks are listed on both sides**, because rsync deploys a link as a link and `--delete` removes one. In this repository a symlink in the deploy set that points to no regular file stops the check with an error that names it: fix or remove it before deploying. On the Pi, a symlink that points to no regular file (broken, or pointing at a directory) cannot be hashed. The check names it in a warning on standard error, counts it as a file that differs, and completes; a confirmed push (or `--force`) replaces it.
 - **Refuses an unsafe remote directory:** the Pi user's home directory, one of its parents, or an existing directory that has files but no `setup.sh`. A push deletes the files in that directory that the repo has dropped, so it must be the Death Star scripts folder.
 - `--check-drift` exits `0` when the Pi matches, `1` when it differs or nothing is deployed, and `2` when the Pi could not be checked (for example, SSH failed).
 
@@ -249,7 +251,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - Reports counts by severity and examples for each script
 
 3. **Security stack configuration** (category *Security Stack*)
-   - The shipped Unbound config has `tcp-idle-timeout: 300000` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
+   - The shipped Unbound config has `tcp-idle-timeout: 120000` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
    - It passes `unbound-checkconf` (skipped with a warning when Unbound is not installed on the host)
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it

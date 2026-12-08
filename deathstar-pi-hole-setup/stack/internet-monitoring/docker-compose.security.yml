@@ -172,7 +172,7 @@ services:
   # until you run: docker compose up -d ntfy
   # ./ntfy/server.yml is mounted here, and setup installs that file only when
   # this template defines ntfy: a Pi whose own docker-compose.yml defines ntfy
-  # (the live Pi mounts a whole directory) never gets a file it would not use.
+  # never gets a file that service may not mount (it would sit there unused).
   ntfy:
     image: binwiederhier/ntfy:latest
     restart: always
