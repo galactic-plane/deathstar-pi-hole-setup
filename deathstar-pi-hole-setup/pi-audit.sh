@@ -83,6 +83,13 @@ FING_KEY_FILE="${DS_AUDIT_FING_KEY_FILE:-${BRIDGE_DIR}/fing_api_key}"
 BRIDGE_HTTPS_PORT=8443
 BRIDGE_HTTP_PORT=8080
 CERT_WARN_DAYS=30
+# Tailnet devices that are switched off on purpose, comma separated, named as in the
+# offline warning (the live Pi's: stormtrooper). One that is offline is reported as
+# expected, not as a warning.
+TAILNET_EXPECTED_OFFLINE="stormtrooper"
+# DS_AUDIT_TAILNET_IGNORE replaces that list for one run; set to nothing, every
+# offline device warns
+TAILNET_IGNORE="${DS_AUDIT_TAILNET_IGNORE-${TAILNET_EXPECTED_OFFLINE}}"
 # Newest part of eve.json that is scanned for alerts (bytes)
 EVE_TAIL_BYTES=16777216
 
@@ -166,27 +173,33 @@ jobs = sorted({t.get("labels", {}).get("job", "?") for t in down})
 print(len(targets), len(down), ",".join(jobs))
 '
 
-# Tailnet state (stdin: tailscale status --json). Prints two lines: whether
-# this node is offered as an exit node (yes/no), then the other devices that
-# are offline as "name (OS), name (OS)". Names in DS_AUDIT_TAILNET_IGNORE
-# (comma separated) are skipped, for devices that are often switched off.
+# Tailnet state (stdin: tailscale status --json; argument 1: the device names
+# that are expected to be offline, comma separated). Prints three lines: whether
+# this node is offered as an exit node (yes/no), the other devices that are
+# offline as "name (OS), name (OS)", and the offline ones that were expected to
+# be (names only; they are left out of the second line).
 TAILNET_PY='
 import json
-import os
 import sys
 
 try:
     status = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
-ignore = {n.strip().lower() for n in os.environ.get("DS_AUDIT_TAILNET_IGNORE", "").split(",") if n.strip()}
+expected_names = {n.strip().lower() for n in sys.argv[1].split(",") if n.strip()}
 offline = []
+expected = []
 for peer in (status.get("Peer") or {}).values():
     name = peer.get("HostName") or peer.get("DNSName") or "?"
-    if peer.get("Online") is False and name.lower() not in ignore:
+    if peer.get("Online") is not False:
+        continue
+    if name.lower() in expected_names:
+        expected.append(name)
+    else:
         offline.append("%s (%s)" % (name, peer.get("OS") or "?"))
 print("yes" if (status.get("Self") or {}).get("ExitNodeOption") else "no")
 print(", ".join(sorted(offline)))
+print(", ".join(sorted(expected)))
 '
 
 #===============================================================================
@@ -208,8 +221,9 @@ It changes nothing on the Pi.
 Exit status: 0 all checks passed, 1 warnings, 2 failures.
 
 Environment:
-  DS_AUDIT_TAILNET_IGNORE  Comma-separated tailnet device names that may be
-                           offline without a warning
+  DS_AUDIT_TAILNET_IGNORE  Comma-separated tailnet device names that are expected
+                           to be offline. Replaces the list at the top of the
+                           script; set empty, every offline device warns
 EOF
 }
 
@@ -1163,7 +1177,7 @@ check_bridge() {
 # Tailscale and OS updates
 #===============================================================================
 check_tailscale() {
-    local status_json summary exit_node offline
+    local status_json summary exit_node offline expected
     section "Tailscale"
     if ! have tailscale; then
         note "Tailscale is not installed (optional)"
@@ -1182,16 +1196,18 @@ check_tailscale() {
         return 0
     fi
     status_json=$(timeout 20 tailscale status --json 2>/dev/null) || status_json=""
-    summary=$(python3 -c "${TAILNET_PY}" <<<"${status_json}" 2>/dev/null) || summary=""
+    summary=$(python3 -c "${TAILNET_PY}" "${TAILNET_IGNORE}" <<<"${status_json}" 2>/dev/null) || summary=""
     if [[ -z "${summary}" ]]; then
         note "Could not read the tailnet details (tailscale status --json)"
         return 0
     fi
-    # Line 1: exit node offered (yes/no); line 2: the offline devices, if any
-    exit_node="" offline=""
+    # Line 1: exit node offered (yes/no); line 2: the devices that are offline
+    # unexpectedly; line 3: the ones that are offline as expected
+    exit_node="" offline="" expected=""
     {
         read -r exit_node
         IFS= read -r offline
+        IFS= read -r expected
     } <<<"${summary}"
 
     if [[ "${exit_node}" == "yes" ]]; then
@@ -1202,7 +1218,9 @@ check_tailscale() {
     fi
     if [[ -n "${offline}" ]]; then
         warn "Tailnet devices that are offline: ${offline}"
-        fix "tailscale status (a switched-off device is expected; DS_AUDIT_TAILNET_IGNORE=name,name skips named devices)"
+        fix "tailscale status (a device that is off on purpose: add its name to TAILNET_EXPECTED_OFFLINE at the top of pi-audit.sh)"
+    elif [[ -n "${expected}" ]]; then
+        pass "No tailnet device is offline unexpectedly (off as expected: ${expected})"
     else
         pass "No other tailnet device is reported offline"
     fi

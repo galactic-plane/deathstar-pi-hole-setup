@@ -273,7 +273,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Containers | None stopped, restarting or unhealthy; the Docker restart count of every container (a warning for any that Docker has restarted since it was last started) |
 | Pi-hole | Answers DNS on `127.0.0.1:53`; blocking is enabled; the gravity database exists and is no older than 8 days; the FTL log's "Connection prematurely closed" lines for today (a warning above 0, a failure above 3000) |
 | Prometheus, Grafana and the node exporter | Prometheus is ready and all targets are up (the message counts failed targets and names their jobs, so three failed ping targets are reported as three); Grafana is healthy on port 3030; the node exporter answers on port 9100 |
-| Tailscale | Connected; this Pi is offered as an exit node; no other tailnet device is offline (every offline one is named; `DS_AUDIT_TAILNET_IGNORE=name,name` skips devices that are often switched off) |
+| Tailscale | Connected; this Pi is offered as an exit node; no tailnet device is offline unexpectedly (every offline one is named, except the expected-offline devices described in the notes below, which are reported as expected) |
 | OS updates | A reboot is pending; package updates are waiting |
 
 If Docker is not accessible the security checks fail with that reason. If the `~/internet-monitoring` project does not exist, the security services are skipped with a note.
@@ -287,6 +287,7 @@ The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`),
 - A fresh install shows a warning for "Pi-hole does not use Unbound yet" until you switch Pi-hole over. That is deliberate: see [Switching Pi-hole to Unbound](#switching-pi-hole-to-unbound).
 - **There are two copies of the audit.** This script (put on the Pi by `push_to_pi.sh`, run by `status.sh`) and the `~/pi-audit.sh` that a cron job on the live Pi runs are separate files with their own output formats. Nothing keeps them in step: `push_to_pi.sh` never touches `~/pi-audit.sh`, `status.sh` never calls it, and the repo does not hold it. A change to one does not reach the other.
 - The limits of the repo copy are variables at the top of the script: `FTL_CLOSED_WARN=0` and `FTL_CLOSED_FAIL=3000` (the FTL lines per day), `GRAVITY_MAX_DAYS=8` and `SURICATA_RULES_MAX_DAYS=7`. If your cron copy uses other limits, set these to match.
+- **Devices that are switched off on purpose.** `TAILNET_EXPECTED_OFFLINE` at the top of the script is a comma-separated list of tailnet device names (the names `tailscale status` shows, in any case). A listed device that is offline is reported as expected, with a `[PASS]` line that names it, instead of a warning on every run. The shipped value is the live Pi's, `stormtrooper`, which Daniel switches off by choice. Any other offline device still warns. Edit that line to change the list. `DS_AUDIT_TAILNET_IGNORE=name,name ./pi-audit.sh` replaces it for one run, and an empty value (`DS_AUDIT_TAILNET_IGNORE=`) lists every offline device. Only the full audit checks Tailscale, and `status.sh` runs `pi-audit.sh --security`, so the list does not change what `status.sh` shows.
 - The `DS_AUDIT_*` variables at the top of the script (ports, the Fing URL, the Bridge directory and key file) override its defaults. They exist for testing.
 
 ---
