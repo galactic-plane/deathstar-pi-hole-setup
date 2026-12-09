@@ -1,0 +1,12 @@
+# ntfy server configuration (binwiederhier/ntfy), mounted read-only at
+# /etc/ntfy/server.yml by docker-compose.security.yml. Alertmanager publishes to
+# the topic deathstar-alerts. This file is only installed (and only used) where
+# that template defines ntfy; a Pi whose own compose file defines ntfy keeps its own.
+
+# Container port; the template publishes it on the Pi's tailnet address as
+# NTFY_BIND_ADDRESS:8085 (ntfy has no login, so never on all interfaces)
+listen-http: ":80"
+
+# Keep recent messages so a phone that was offline still receives the alerts
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "12h"

@@ -12,11 +12,22 @@
 # • Catches ALL issues including style suggestions (SC2250, SC2312, etc.)
 # • Provides detailed breakdown by issue type (errors, warnings, info, style)
 # • Shows exact issue counts and examples for each script
+#
+# 🧩 STACK, DEPLOY SET AND DRIFT CHECKS 🧩
+# Also validates what the Pi setup installs and what push_to_pi.sh deploys:
+# • The shipped Unbound config (tcp-idle-timeout in milliseconds, unbound-checkconf)
+#   and the security compose file (docker compose config); ntopng is built
+#   locally and never pulled
+# • No private key or key file anywhere in the repository
+# • config.json's file lists against the real deploy set, and a self-test of the
+#   drift logic in drift_check.sh
+# • Optional read-only network checks: --urls (the pinned ntopng package URLs)
+#   and --drift (the scripts on the Pi against this repository). See --help.
 # 
 # Development Environment:
 #   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
 #   Shell: bash
-#   Dependencies: bash, config_loader.sh, shellcheck, various linting tools
+#   Dependencies: bash, config_loader.sh, drift_check.sh, shellcheck, various linting tools
 # 
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -41,6 +52,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/config_loader.sh" || {
     echo "Error: Could not load configuration system" >&2
+    exit 1
+}
+
+# The drift logic shared with push_to_pi.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/drift_check.sh" || {
+    echo "Error: Could not load drift_check.sh" >&2
     exit 1
 }
 
@@ -186,6 +204,10 @@ declare -a WARNING_ITEMS=()
 
 # Script status tracking
 declare -A SCRIPT_STATUS=()
+
+# Network checks are off by default so a normal run stays offline (see --help)
+CHECK_NTOP_URLS="false"
+CHECK_PI_DRIFT="false"
 
 # Load scripts from configuration - with fallback
 declare -a SCRIPTS=()
@@ -1074,13 +1096,492 @@ console.print(table)
     echo
 }
 
+#===============================================================================
+# Stack, deploy-set, package URL and drift checks
+#===============================================================================
+
+# Categories added to the original eight. generate_report counts them with
+# those. Each entry is "<name>|<true|warn|false>", the outcome words that
+# track_category_completion takes.
+declare -a EXTRA_CATEGORIES=()
+
+track_extra_category() {
+    local category_name="$1"
+    local has_failures="$2"
+
+    EXTRA_CATEGORIES+=("${category_name}|${has_failures}")
+    track_category_completion "${category_name}" "${has_failures}"
+}
+
+# Results of the category being run: begin_category resets them, category_check
+# fills them and end_category turns them into the category's outcome
+CATEGORY_FAILURES=0
+CATEGORY_WARNINGS=0
+
+begin_category() {
+    CATEGORY_FAILURES=0
+    CATEGORY_WARNINGS=0
+}
+
+# print_check that also counts the result for the category being run
+category_check() {
+    local check_name="$1"
+    local status="$2"
+    local details="${3:-}"
+
+    print_check "${check_name}" "${status}" "${details}"
+    case "${status}" in
+        "FAIL") CATEGORY_FAILURES=$((CATEGORY_FAILURES + 1)) ;;
+        "WARN") CATEGORY_WARNINGS=$((CATEGORY_WARNINGS + 1)) ;;
+        *) ;;
+    esac
+}
+
+end_category() {
+    local category_name="$1"
+
+    if [[ ${CATEGORY_FAILURES} -gt 0 ]]; then
+        track_extra_category "${category_name}" "true"
+    elif [[ ${CATEGORY_WARNINGS} -gt 0 ]]; then
+        track_extra_category "${category_name}" "warn"
+    else
+        track_extra_category "${category_name}" "false"
+    fi
+    echo
+}
+
+SECURITY_STACK_DIR="deathstar-pi-hole-setup/stack/internet-monitoring"
+
+# The shipped Unbound config: the two TCP values the Pi runs with, the unit of
+# the timeout written down, and unbound-checkconf
+check_unbound_config() {
+    local conf="${SECURITY_STACK_DIR}/unbound/unbound.conf"
+    local timeout_re='^[[:space:]]*tcp-idle-timeout:[[:space:]]*120000[[:space:]]*$'
+    local tcp_re='^[[:space:]]*incoming-num-tcp:[[:space:]]*100[[:space:]]*$'
+    local timeout_lines tcp_lines tmp_conf output
+
+    if [[ ! -f "${conf}" ]]; then
+        category_check "Unbound config exists" "FAIL" "${conf} not found"
+        return
+    fi
+
+    timeout_lines=$(grep -E '^[[:space:]]*tcp-idle-timeout:' "${conf}" || true)
+    if [[ "${timeout_lines}" =~ ${timeout_re} ]]; then
+        category_check "Unbound tcp-idle-timeout is 120000" "PASS" "120000 ms = 2 minutes (the most Unbound 1.22 applies)"
+    else
+        category_check "Unbound tcp-idle-timeout is 120000" "FAIL" \
+            "Expected one 'tcp-idle-timeout: 120000' line (milliseconds; 300 would be 300 ms). Found: ${timeout_lines//$'\n'/; }"
+    fi
+
+    if grep -Eiq '^[[:space:]]*#.*tcp-idle-timeout.*milliseconds' "${conf}"; then
+        category_check "Unbound tcp-idle-timeout unit is commented" "PASS" "The config says the value is in milliseconds"
+    else
+        category_check "Unbound tcp-idle-timeout unit is commented" "FAIL" "Add a comment saying the value is in milliseconds"
+    fi
+
+    tcp_lines=$(grep -E '^[[:space:]]*incoming-num-tcp:' "${conf}" || true)
+    if [[ "${tcp_lines}" =~ ${tcp_re} ]]; then
+        category_check "Unbound incoming-num-tcp is 100" "PASS" "100 buffers per thread"
+    else
+        category_check "Unbound incoming-num-tcp is 100" "FAIL" "Expected one 'incoming-num-tcp: 100' line. Found: ${tcp_lines//$'\n'/; }"
+    fi
+
+    if ! command -v unbound-checkconf >/dev/null 2>&1; then
+        category_check "Unbound config passes unbound-checkconf" "WARN" "unbound-checkconf is not installed - skipped (package: unbound)"
+        return
+    fi
+    if ! tmp_conf=$(mktemp "${TMPDIR:-/tmp}/unbound-check.XXXXXX"); then
+        category_check "Unbound config passes unbound-checkconf" "WARN" "Could not create a temporary file - skipped"
+        return
+    fi
+    # The image's own paths (chroot, pid file, trust anchor, root hints) do not exist here
+    grep -Ev '^[[:space:]]*(username|chroot|directory|auto-trust-anchor-file|pidfile|logfile|root-hints):' "${conf}" >"${tmp_conf}" || true
+    if output=$(unbound-checkconf "${tmp_conf}" 2>&1); then
+        category_check "Unbound config passes unbound-checkconf" "PASS" "No errors"
+    else
+        output="${output//${tmp_conf}/unbound.conf}"
+        category_check "Unbound config passes unbound-checkconf" "FAIL" "${output//$'\n'/ }"
+    fi
+    rm -f "${tmp_conf}"
+}
+
+# The security compose file renders and defines the five security services
+check_security_compose() {
+    local compose="${SECURITY_STACK_DIR}/docker-compose.security.yml"
+    local expected="alertmanager ntfy ntopng suricata unbound"
+    local name="Security compose file renders (docker compose config)"
+    local output services
+
+    if [[ ! -f "${compose}" ]]; then
+        category_check "Security compose file exists" "FAIL" "${compose} not found"
+        return
+    fi
+    if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+        category_check "${name}" "WARN" "docker compose is not installed - skipped"
+        return
+    fi
+    if ! output=$(docker compose -f "${compose}" config --services 2>&1); then
+        category_check "${name}" "FAIL" "${output//$'\n'/ }"
+        return
+    fi
+    services=$(sort <<<"${output}" || true)
+    services="${services//$'\n'/ }"
+    if [[ "${services}" == "${expected}" ]]; then
+        category_check "${name}" "PASS" "Defines: ${services}"
+    else
+        category_check "${name}" "FAIL" "Expected the services '${expected}', found '${services}'"
+    fi
+}
+
+# ntopng has no registry image: it is built from its Dockerfile and never pulled
+check_ntopng_local_build() {
+    local compose="${SECURITY_STACK_DIR}/docker-compose.security.yml"
+    local block pulls
+    local -a pi_scripts=()
+
+    # The ntopng service: from its key to the next service key
+    block=$(awk '/^  ntopng:/ {in_service = 1; next} in_service && /^  [^ #]/ {exit} in_service' "${compose}" 2>/dev/null || true)
+    if grep -Eq '^[[:space:]]+build:' <<<"${block}" && grep -Eq '^[[:space:]]+pull_policy:[[:space:]]*never' <<<"${block}"; then
+        category_check "ntopng is built locally" "PASS" "The compose file has build: and pull_policy: never for ntopng"
+    else
+        category_check "ntopng is built locally" "FAIL" "The ntopng service needs a build: section and pull_policy: never"
+    fi
+
+    mapfile -t pi_scripts < <(get_scripts_for_check "pi_only" || true)
+    if [[ ${#pi_scripts[@]} -eq 0 ]]; then
+        return
+    fi
+    pulls=$(grep -nE '^[^#]*[[:space:]]pull[[:space:]].*ntopng' "${pi_scripts[@]}" 2>/dev/null || true)
+    if [[ -z "${pulls}" ]]; then
+        category_check "ntopng is never pulled" "PASS" "No pull of ntopng in the Pi scripts"
+    else
+        category_check "ntopng is never pulled" "FAIL" "A script pulls ntopng: ${pulls//$'\n'/; }"
+    fi
+}
+
+# Every file git would add (tracked, or new and not ignored), NUL separated
+list_repository_files() {
+    if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git ls-files -z --cached --others --exclude-standard
+    else
+        find . -type f -not -path './.git/*' -print0
+    fi
+}
+
+# No Fing API key, Bridge CA key or other private key may be committed
+check_no_secret_files() {
+    local key_re='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+    local file flagged="" scanned=0
+
+    while IFS= read -r -d '' file; do
+        if [[ ! -f "${file}" ]]; then
+            continue
+        fi
+        scanned=$((scanned + 1))
+        case "${file##*/}" in
+            "fing_api_key" | *.key | *.pem)
+                flagged+=" ${file}"
+                continue
+                ;;
+            *) ;;
+        esac
+        if grep -qIE -e "${key_re}" -- "${file}"; then
+            flagged+=" ${file}"
+        fi
+    done < <(list_repository_files || true)
+
+    if [[ -z "${flagged}" ]]; then
+        category_check "No private keys or key files in the repository" "PASS" "Scanned ${scanned} files"
+    else
+        category_check "No private keys or key files in the repository" "FAIL" "Remove:${flagged}"
+    fi
+}
+
+check_security_stack() {
+    print_section "SECURITY STACK CONFIGURATION"
+    begin_category
+    check_unbound_config
+    check_security_compose
+    check_ntopng_local_build
+    check_no_secret_files
+    end_category "Security Stack"
+}
+
+# Compares one config.json file list with the deploy set: entries that are not
+# deployed are errors, deployed files the list does not name are warnings
+check_config_list() {
+    local list="$1"
+    local deployed="$2"
+    local name="config.json deployment.${list} matches the deploy set"
+    local entries entry rel missing="" unlisted=""
+
+    if ! entries=$(load_config_array ".deployment.${list}"); then
+        category_check "${name}" "WARN" "config.json or jq is not available - not compared"
+        return
+    fi
+    while IFS= read -r entry; do
+        if [[ -z "${entry}" ]]; then
+            continue
+        fi
+        rel="${entry#"${DRIFT_SOURCE_DIR:-deathstar-pi-hole-setup}/"}"
+        if ! grep -qxF -- "${rel}" <<<"${deployed}"; then
+            missing+=" ${entry}"
+        fi
+    done <<<"${entries}"
+    while IFS= read -r rel; do
+        entry="${DRIFT_SOURCE_DIR:-deathstar-pi-hole-setup}/${rel}"
+        if [[ "${rel}" == "LICENSE" ]]; then
+            entry="LICENSE"
+        fi
+        if ! grep -qxF -- "${entry}" <<<"${entries}"; then
+            unlisted+=" ${entry}"
+        fi
+    done <<<"${deployed}"
+
+    if [[ -n "${missing}" ]]; then
+        category_check "${name}" "FAIL" "Listed but not deployed (missing or ignored):${missing}"
+    elif [[ -n "${unlisted}" ]]; then
+        category_check "${name}" "WARN" "Deployed but not listed:${unlisted}"
+    else
+        category_check "${name}" "PASS" "Every deployed file is listed and every listed file is deployed"
+    fi
+}
+
+# A made-up comparison with a file in every drift class, to prove that only
+# changes made on the Pi block a push and that the ignore list covers secrets
+check_drift_classification() {
+    local work ha hb hc zero expected actual listing rel leaked=""
+
+    if ! work=$(mktemp -d "${TMPDIR:-/tmp}/integrity-drift.XXXXXX"); then
+        category_check "Drift classification" "WARN" "Could not create a temporary directory - skipped"
+        return
+    fi
+    ha=$(drift_sha256 <<<"a")
+    ha="${ha%% *}"
+    hb=$(drift_sha256 <<<"b")
+    hb="${hb%% *}"
+    hc=$(drift_sha256 <<<"c")
+    hc="${hc%% *}"
+    printf '%s  %s\n' "${ha}" same.txt "${hb}" behind.txt "${hb}" changed.txt "${ha}" missing.txt >"${work}/desired"
+    printf '%s  %s\n' "${ha}" same.txt "${ha}" behind.txt "${hc}" changed.txt "${ha}" retired.txt "${hc}" extra.txt >"${work}/current"
+    printf '%s  %s\n' "${ha}" same.txt "${ha}" behind.txt "${ha}" changed.txt "${ha}" retired.txt >"${work}/baseline"
+
+    drift_classify "${work}/desired" "${work}/current" "${work}/baseline" >"${work}/with-record" || true
+    expected=$(printf '%s\t%s\n' behind behind.txt missing missing.txt pi-changed changed.txt pi-only extra.txt retired retired.txt same same.txt)
+    actual=$(<"${work}/with-record")
+    if [[ "${actual}" == "${expected}" && "$(drift_blocking_count "${work}/with-record" || true)" -eq 2 ]]; then
+        category_check "Drift classification with a push record" "PASS" "Only a Pi-side change and a Pi-only file block a push"
+    else
+        category_check "Drift classification with a push record" "FAIL" "Got: ${actual//$'\n'/; }"
+    fi
+
+    drift_classify "${work}/desired" "${work}/current" >"${work}/no-record" || true
+    expected=$(printf '%s\t%s\n' differs behind.txt differs changed.txt missing missing.txt pi-only extra.txt pi-only retired.txt same same.txt)
+    actual=$(<"${work}/no-record")
+    if [[ "${actual}" == "${expected}" && "$(drift_blocking_count "${work}/no-record" || true)" -eq 4 ]]; then
+        category_check "Drift classification without a push record" "PASS" "Differing files block until somebody has looked at them"
+    else
+        category_check "Drift classification without a push record" "FAIL" "Got: ${actual//$'\n'/; }"
+    fi
+
+    # A made-up answer from the Pi: ignored paths are dropped, and a link that points to no file
+    # becomes an entry nothing matches (a difference) instead of failing the whole check
+    zero=$(printf '%064d' 0)
+    mkdir -p "${work}/parsed"
+    printf '%s\n' '#DRIFT-CURRENT' "${ha}  ./same.txt" "${hb}  ./.env" '#DRIFT-HASH-RC 0' \
+        '#DRIFT-BROKEN ./dead.sh' '#DRIFT-BROKEN ./x.key' '#DRIFT-END' >"${work}/raw"
+    expected=$(printf '%s  %s\n' "${ha}" same.txt "${zero}" dead.sh)
+    actual=""
+    if drift_snapshot_parse "${work}/raw" "${work}/parsed" 2>/dev/null; then
+        actual=$(<"${work}/parsed/current")
+    fi
+    if [[ "${actual}" == "${expected}" ]]; then
+        category_check "Drift snapshot keeps a broken link and drops ignored paths" "PASS" "A link to no file shows up as a difference; .env and key files are not compared"
+    else
+        category_check "Drift snapshot keeps a broken link and drops ignored paths" "FAIL" "Got: ${actual//$'\n'/; }"
+    fi
+
+    # The repository side: a link to a file is deployed (and listed) like a file; a broken one is refused
+    mkdir -p "${work}/repo/${DRIFT_SOURCE_DIR}"
+    printf 'x\n' >"${work}/repo/${DRIFT_SOURCE_DIR}/a.sh"
+    ln -s a.sh "${work}/repo/${DRIFT_SOURCE_DIR}/alias.sh"
+    listing=$(drift_deploy_files "${work}/repo" 2>/dev/null || true)
+    ln -s missing.sh "${work}/repo/${DRIFT_SOURCE_DIR}/dead.sh"
+    if [[ "${listing}" == $'a.sh\nalias.sh' ]] && ! drift_deploy_files "${work}/repo" >/dev/null 2>&1; then
+        category_check "Drift deploy list handles symlinks" "PASS" "A link to a file is listed; a link to no file is refused with a message"
+    else
+        category_check "Drift deploy list handles symlinks" "FAIL" "Listed: ${listing//$'\n'/; }"
+    fi
+    rm -rf "${work}"
+
+    for rel in .env lib/.env stack/server.key ca.pem fing_api_key lib/__pycache__/x.pyc MANIFEST.sha256 backups/20260101T000000Z/setup.sh; do
+        if ! drift_is_ignored "${rel}"; then
+            leaked+=" ${rel}"
+        fi
+    done
+    for rel in setup.sh lib/config.json stack/internet-monitoring/unbound/unbound.conf; do
+        if drift_is_ignored "${rel}"; then
+            leaked+=" (wrongly ignored: ${rel})"
+        fi
+    done
+    if [[ -z "${leaked}" ]]; then
+        category_check "Drift ignore list keeps secrets and caches out" "PASS" "Key files, .env, caches and the push record are never pushed or compared"
+    else
+        category_check "Drift ignore list keeps secrets and caches out" "FAIL" "Check DRIFT_IGNORED_NAMES:${leaked}"
+    fi
+}
+
+check_deploy_set() {
+    print_section "DEPLOY SET AND DRIFT LOGIC"
+    begin_category
+
+    local deployed count list
+    if deployed=$(drift_deploy_files "."); then
+        count=$(grep -c . <<<"${deployed}" || true)
+        category_check "Deploy set can be listed" "PASS" "${count} files: LICENSE and everything under deathstar-pi-hole-setup/"
+        for list in "rsync.files_to_sync" "validation.required_files"; do
+            check_config_list "${list}" "${deployed}"
+        done
+    else
+        category_check "Deploy set can be listed" "FAIL" "deathstar-pi-hole-setup/ is missing or has a file name or symlink push_to_pi.sh cannot deploy (see the line above)"
+    fi
+    check_drift_classification
+    end_category "Deploy Set"
+}
+
+# --urls: the pinned ntopng packages must still be published, unless the repo
+# ships them. Nothing is downloaded; only the headers are requested.
+check_ntop_urls() {
+    print_section "NTOPNG PACKAGE URLS (online)"
+    begin_category
+
+    local listing pkg file arch urls url code found
+    local -a candidates=()
+
+    if ! command -v curl >/dev/null 2>&1; then
+        category_check "ntopng package URLs" "WARN" "curl is not installed - not checked"
+        end_category "ntopng Package URLs"
+        return
+    fi
+    # One line per package: <package> <file> <arch> <url> [<fallback url>]
+    if ! listing=$(
+        # shellcheck disable=SC1091
+        source "deathstar-pi-hole-setup/lib/security_stack.sh" || exit 1
+        while IFS='|' read -r package file folder; do
+            arch="arm64"
+            if [[ "${folder}" == "all" ]]; then
+                arch="all"
+            fi
+            urls=$(ds_ntopng_deb_urls "${file}" "${folder}" || true)
+            printf '%s %s %s %s\n' "${package}" "${file}" "${arch}" "${urls//$'\n'/ }"
+        done < <(ds_ntopng_deb_list || true)
+    ); then
+        category_check "ntopng package URLs" "FAIL" "Could not read the pinned package list from lib/security_stack.sh"
+        end_category "ntopng Package URLs"
+        return
+    fi
+
+    while read -r pkg file arch urls; do
+        if [[ -z "${file}" ]]; then
+            continue
+        fi
+        if compgen -G "${SECURITY_STACK_DIR}/ntopng/${pkg}_*_${arch}.deb" >/dev/null; then
+            category_check "ntopng package ${pkg} is shipped" "PASS" "A ${pkg} .deb is committed under ${SECURITY_STACK_DIR}/ntopng/"
+            continue
+        fi
+        read -r -a candidates <<<"${urls}"
+        found=""
+        code=""
+        for url in "${candidates[@]}"; do
+            code=$(curl -sI -L --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null || true)
+            if [[ "${code}" == "200" ]]; then
+                found="${url}"
+                break
+            fi
+            if [[ -z "${code}" || "${code}" == "000" ]]; then
+                break
+            fi
+        done
+        if [[ -n "${found}" ]]; then
+            category_check "ntopng package ${file} is published" "PASS" "${found}"
+        elif [[ -z "${code}" || "${code}" == "000" ]]; then
+            category_check "ntopng package URLs" "WARN" "Could not reach ${candidates[0]} - the rest is not checked"
+            break
+        else
+            category_check "ntopng package ${file} is published" "FAIL" \
+                "HTTP ${code} at ${candidates[0]}. Update the DS_*_DEB_VERSION values in lib/security_stack.sh or commit the .deb files to ${SECURITY_STACK_DIR}/ntopng/"
+        fi
+    done <<<"${listing}"
+    end_category "ntopng Package URLs"
+}
+
+# --drift: the scripts on the Pi against this repository. Read-only: one SSH
+# command that hashes the files. ./push_to_pi.sh --check-drift does the same
+# with exit codes for scripts.
+check_pi_drift() {
+    print_section "PI DRIFT (online, read-only)"
+    begin_category
+
+    local host="${PI_IP:-}"
+    local user="${DEATHSTAR_PI_USER:-}"
+    local name="Pi scripts compared with this repository"
+    local remote_dir work classified class count names label status problem
+
+    if [[ -z "${host}" || -z "${user}" ]]; then
+        category_check "Pi address configured" "WARN" "Set DEATHSTAR_PI_HOST and DEATHSTAR_PI_USER in .env (copy .env.example) - nothing compared"
+        end_category "Pi Drift"
+        return
+    fi
+    load_directory_config "${user}" || true
+    remote_dir="${REMOTE_BASE_PATH:-/home/${user}/Repo/deathstar-pi-hole-setup/}"
+    if ! work=$(mktemp -d "${TMPDIR:-/tmp}/integrity-drift.XXXXXX"); then
+        category_check "${name}" "WARN" "Could not create a temporary directory - skipped"
+        end_category "Pi Drift"
+        return
+    fi
+
+    if ! drift_collect "." "${user}@${host}" "${remote_dir}" "${work}/pi" -o BatchMode=yes -o "ConnectTimeout=${SSH_TIMEOUT:-5}"; then
+        category_check "${name}" "WARN" "${DRIFT_ERROR:-unknown error} (key-based SSH login to ${user}@${host} is needed)"
+        rm -rf "${work}"
+        end_category "Pi Drift"
+        return
+    fi
+    classified="${work}/pi/classified"
+
+    if drift_meta "${work}/pi" nodir >/dev/null; then
+        category_check "${name}" "WARN" "Nothing is deployed to ${remote_dir} yet - run ./push_to_pi.sh"
+    elif ! problem=$(drift_dir_problem "${work}/pi"); then
+        category_check "${name}" "FAIL" "push_to_pi.sh would refuse to deploy to ${remote_dir}: ${problem}"
+    elif drift_in_sync "${classified}"; then
+        count=$(drift_count same "${classified}")
+        category_check "${name}" "PASS" "All ${count} files match. On the Pi: cd ${remote_dir} && sha256sum -c --quiet MANIFEST.sha256"
+    else
+        for class in pi-changed pi-only differs behind missing retired; do
+            count=$(drift_count "${class}" "${classified}")
+            if [[ ${count} -eq 0 ]]; then
+                continue
+            fi
+            names=$(drift_paths "${class}" "${classified}" | head -n 5 | tr '\n' ' ' || true)
+            label=$(drift_class_label "${class}")
+            status="WARN"
+            if [[ "${class}" == "pi-changed" || "${class}" == "pi-only" ]]; then
+                status="FAIL"
+            fi
+            category_check "Pi drift: ${class}" "${status}" "${count} file(s) ${label}: ${names}"
+        done
+    fi
+    rm -rf "${work}"
+    end_category "Pi Drift"
+}
+
 generate_report() {
     print_section "INTEGRITY CHECK REPORT"
     
     # Calculate total validation categories
     # We have 6 main validation categories: Enhanced Syntax, Trap Statement, Delimiter Matching, 
-    # Function Boundary, Statement Integrity, ShellCheck, plus 2 comprehensive checks
-    local total_categories=8
+    # Function Boundary, Statement Integrity, ShellCheck, plus 2 comprehensive checks,
+    # plus one category for every stack, deploy-set, URL or drift check that ran
+    local total_categories=$((8 + ${#EXTRA_CATEGORIES[@]}))
     
     # Count categories with issues
     local failed_categories=0
@@ -1156,6 +1657,15 @@ generate_report() {
         fi
     done
     
+    local extra
+    for extra in "${EXTRA_CATEGORIES[@]}"; do
+        case "${extra##*|}" in
+            "true") failed_categories=$((failed_categories + 1)) ;;
+            "warn") warning_categories=$((warning_categories + 1)) ;;
+            *) passed_categories=$((passed_categories + 1)) ;;
+        esac
+    done
+
     local success_rate=$((passed_categories * 100 / total_categories))
     local overall_status
     if [[ ${failed_categories} -eq 0 ]]; then
@@ -1170,8 +1680,8 @@ generate_report() {
     rich_summary "${total_categories}" "${passed_categories}" "${warning_categories}" "${failed_categories}" "${success_rate}" "${overall_status}"
     
     # Add clarifying note about the difference between categories and individual issues
-    echo -e "${CYAN}💡 Note: Summary shows validation categories (8 total). Individual code quality issues${NC}"
-    echo -e "${CYAN}   (like the 225 ShellCheck findings) are counted within their respective categories.${NC}"
+    echo -e "${CYAN}💡 Note: Summary shows validation categories (${total_categories} total). Individual code quality issues${NC}"
+    echo -e "${CYAN}   (like the ShellCheck findings) are counted within their respective categories.${NC}"
     echo
     
     if [[ ${#FAILED_ITEMS[@]} -gt 0 ]]; then
@@ -1195,8 +1705,49 @@ generate_report() {
     echo -e "${GREEN}✨ Enhanced integrity check completed!${NC}"
 }
 
+show_usage() {
+    cat <<'EOF'
+Usage: ./integrity-check.sh [--urls] [--drift] [--online] [-h | --help]
+
+Validates the scripts, the shipped security stack and the deploy set. It runs
+offline by default and never changes anything.
+
+  --urls      also check that the pinned ntopng packages can still be downloaded
+  --drift     also compare the scripts on the Pi with this repository (read-only
+              SSH; DEATHSTAR_PI_HOST and DEATHSTAR_PI_USER come from .env)
+  --online    both of the above
+  -h, --help  show this help
+
+For a drift check with exit codes, use ./push_to_pi.sh --check-drift.
+EOF
+}
+
+parse_args() {
+    local arg
+    for arg in "$@"; do
+        case "${arg}" in
+            "--urls") CHECK_NTOP_URLS="true" ;;
+            "--drift") CHECK_PI_DRIFT="true" ;;
+            "--online")
+                CHECK_NTOP_URLS="true"
+                CHECK_PI_DRIFT="true"
+                ;;
+            "-h" | "--help")
+                show_usage
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: ${arg}" >&2
+                show_usage >&2
+                exit 64
+                ;;
+        esac
+    done
+}
+
 # Main execution
 main() {
+    parse_args "$@"
     print_header
     echo
     
@@ -1215,6 +1766,16 @@ main() {
     check_shellcheck
     check_all_shell_scripts        # NEW - Comprehensive shellcheck validation
     check_vscode_shellcheck        # NEW - VS Code extension compatible validation
+    check_security_stack           # NEW - shipped Unbound and compose config, no secrets
+    check_deploy_set               # NEW - config.json lists vs the deploy set, drift logic
+
+    # Optional network checks (see --help)
+    if [[ "${CHECK_NTOP_URLS}" == "true" ]]; then
+        check_ntop_urls
+    fi
+    if [[ "${CHECK_PI_DRIFT}" == "true" ]]; then
+        check_pi_drift
+    fi
     
     # [Include calls to all other existing check functions...]
     # check_permissions

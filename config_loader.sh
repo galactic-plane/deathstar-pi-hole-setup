@@ -361,6 +361,7 @@ get_validation_files() {
             "host_scripts")
                 echo "connect_to_pi.sh"
                 echo "push_to_pi.sh"
+                echo "drift_check.sh"
                 echo "integrity-check.sh"
                 echo "rich_helper.py"
                 ;;
@@ -369,6 +370,10 @@ get_validation_files() {
                 echo "deathstar-pi-hole-setup/status.sh"
                 echo "deathstar-pi-hole-setup/update.sh"
                 echo "deathstar-pi-hole-setup/remove.sh"
+                echo "deathstar-pi-hole-setup/pi-audit.sh"
+                echo "deathstar-pi-hole-setup/lib/security_stack.sh"
+                echo "deathstar-pi-hole-setup/lib/stack_hardening.sh"
+                echo "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh"
                 ;;
             "required_files")
                 echo "LICENSE"

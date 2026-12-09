@@ -108,6 +108,16 @@ else
     exit 1
 fi
 
+# Load the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy).
+# Required: without it a fresh install would leave them out.
+if [[ -f "${SCRIPT_DIR}/lib/security_stack.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/lib/security_stack.sh"
+else
+    echo "Error: ${SCRIPT_DIR}/lib/security_stack.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+
 # Set default values if config_loader.sh didn't set them
 : "${DS_STATE_FILE:=${HOME}/.deathstar_setup_state}"
 : "${DS_CONFIG_FILE:=${HOME}/.deathstar_config}"
@@ -230,6 +240,7 @@ STATES=(
     "ANSIBLE_PLAYBOOK"
     "CONTAINER_DEPLOYMENT"
     "STACK_HARDENING"
+    "SECURITY_STACK"
     "PADD_INSTALL"
     "VERIFICATION"
     "HARDENING"
@@ -401,6 +412,7 @@ confirm_user_choices() {
     # Internet speed monitoring
     if [[ "${ENABLE_MONITORING^^}" == "Y" ]]; then
         echo -e "${GREEN}✓${NC} Internet speed monitoring: ${GREEN}ENABLED${NC}"
+        echo -e "  └─ Security services: Unbound, Suricata, ntopng, Alertmanager, ntfy"
     else
         echo -e "${RED}✗${NC} Internet speed monitoring: ${RED}DISABLED${NC}"
     fi
@@ -1427,6 +1439,7 @@ collect_user_preferences() {
     fi
     
     # Monitoring services
+    echo "Monitoring also installs the security services: Unbound, Suricata, ntopng, Alertmanager and ntfy"
     read -r -p "Enable internet speed monitoring? (Y/n): " ENABLE_MONITORING
     ENABLE_MONITORING=${ENABLE_MONITORING:-Y}
     
@@ -1583,6 +1596,12 @@ EOF
     print_success "Ansible configuration generated"
 }
 
+# Put the security services' compose override back after the playbook. Never
+# fatal: install_security_stack checks the override again.
+resume_security_override() {
+    ds_security_override_resume || print_warning "Could not restore the security services' compose override - it is checked again when the security services are installed"
+}
+
 run_ansible_playbook() {
     if is_state_complete "ANSIBLE_PLAYBOOK"; then
         print_status "Ansible playbook already executed, skipping..."
@@ -1597,14 +1616,21 @@ run_ansible_playbook() {
     
     print_status "Executing main.yml playbook..."
     
+    # The playbook starts the stack with "build: never" and rewrites
+    # docker-compose.yml. Keep the security services' override out of its way
+    # and put it back afterwards, whether the playbook worked or not.
+    ds_security_override_pause || print_warning "Could not set the security services' compose override aside"
+
     # Use virtual environment ansible-playbook if it exists
     local venv_dir="${HOME}/.local/venv-ansible"
     if [[ -f "${venv_dir}/bin/ansible-playbook" ]]; then
         print_status "Using virtual environment ansible-playbook..."
         if "${venv_dir}/bin/ansible-playbook" -i inventory main.yml; then
+            resume_security_override
             set_state "ANSIBLE_PLAYBOOK"
             print_success "Ansible playbook execution completed"
         else
+            resume_security_override
             print_warning "Ansible playbook execution encountered errors"
             print_status "This is normal during initial setup - some services may need a reboot to initialize properly"
             show_prominent_reboot_message
@@ -1615,9 +1641,11 @@ run_ansible_playbook() {
         # Fallback to system ansible-playbook
         export PATH="${HOME}/.local/bin:${PATH}"
         if ansible-playbook -i inventory main.yml; then
+            resume_security_override
             set_state "ANSIBLE_PLAYBOOK"
             print_success "Ansible playbook execution completed"
         else
+            resume_security_override
             print_warning "Ansible playbook execution encountered errors"
             print_status "This is normal during initial setup - some services may need a reboot to initialize properly"
             show_prominent_reboot_message
@@ -1797,13 +1825,87 @@ secure_service_stacks() {
         fi
     fi
     
+    # Hardening restarts stacks with a plain "docker compose up -d". Keep the
+    # security services' override out of that, so a missing ntopng image
+    # cannot make the restart fail.
+    ds_security_override_pause || print_warning "Could not set the security services' compose override aside"
     if ! ds_apply_stack_hardening --wait; then
+        resume_security_override
         print_error "Service hardening failed - fix the error above and re-run ./setup.sh"
         exit 1
     fi
+    resume_security_override
     
     set_state "STACK_HARDENING"
     print_success "Service passwords and settings secured"
+}
+
+#===============================================================================
+# Function: install_security_stack
+# Description: Install the security services that run next to Prometheus and
+#              Grafana in the internet-monitoring stack: Unbound, Suricata,
+#              ntopng, Alertmanager and ntfy (see lib/security_stack.sh).
+#              They are added next to the playbook's compose file, never
+#              inside it, so a re-run of the playbook or a reset state file
+#              does not remove them.
+#
+#              Safe to repeat, and run on every ./setup.sh, not only the first
+#              time: it only adds what is missing, so a Pi installed before
+#              these services existed gets them on its next run, and a
+#              service that could not start is retried.
+# Parameters: None
+# Returns: 0 (problems are reported as warnings; setup carries on)
+#===============================================================================
+install_security_stack() {
+    local first_run=true
+    if is_state_complete "SECURITY_STACK"; then
+        first_run=false
+    fi
+
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        # shellcheck disable=SC1090
+        source "${CONFIG_FILE}"
+    fi
+
+    if [[ "${first_run}" == "true" ]]; then
+        print_step "Installing the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy)"
+    else
+        print_status "Checking the security services..."
+    fi
+
+    if [[ "${ENABLE_MONITORING^^}" != "Y" ]]; then
+        print_status "Internet monitoring is disabled, skipping the security services (they run in that stack)"
+        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
+        return 0
+    fi
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would add Unbound, Suricata, ntopng, Alertmanager and ntfy to the monitoring stack, build ntopng locally and start them"
+        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
+        return 0
+    fi
+
+    local monitoring_dir problems
+    monitoring_dir="$(ds_monitoring_dir)"
+    if [[ ! -f "${monitoring_dir}/docker-compose.yml" ]]; then
+        print_warning "${monitoring_dir}/docker-compose.yml not found - the security services need the monitoring stack"
+        print_status "Re-run ./setup.sh once the monitoring stack is installed"
+        return 0
+    fi
+
+    if ds_security_deploy; then
+        print_success "Security services are installed"
+    else
+        problems="$(ds_security_problems_text)"
+        print_warning "Some security services need attention: ${problems}"
+        print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
+    fi
+
+    # Only the first run records the state: a later run must not move the
+    # state back from a phase that is further along
+    if [[ "${first_run}" == "true" ]]; then
+        set_state "SECURITY_STACK"
+    fi
 }
 
 #===============================================================================
@@ -1945,6 +2047,14 @@ harden_pi_security() {
     fi
     
     print_status "[*] Initializing UFW firewall..."
+    # "ufw --force reset" deletes every rule, including the one that lets the
+    # LAN reach the Bridge (a separate HTTPS app this script does not manage).
+    # Read the Pi's current rules for that port first and put them back below.
+    local -a bridge_rules=()
+    if [[ "${DRY_RUN}" != "1" ]]; then
+        # shellcheck disable=SC2154  # DS_BRIDGE_PORT is defined in lib/security_stack.sh
+        mapfile -t bridge_rules < <(sudo ufw show added 2>/dev/null | grep -E "^ufw .*[ /]${DS_BRIDGE_PORT}([ /]|$)" | sed -E "s/ comment '.*'\$//" || true)
+    fi
     # Ensure UFW service is available and reset to clean state
     ${SUDO} systemctl enable ufw
     ${SUDO} ufw --force reset
@@ -1965,6 +2075,15 @@ harden_pi_security() {
             print_status "Added firewall rule for Grafana monitoring"
         fi
     fi
+    # Put back the Bridge's rules, exactly as they were (e.g. "ufw allow
+    # 8443/tcp"), so the Bridge stays reachable the way it was
+    local bridge_rule
+    local -a bridge_rule_args=()
+    for bridge_rule in "${bridge_rules[@]+"${bridge_rules[@]}"}"; do
+        read -r -a bridge_rule_args <<< "${bridge_rule#ufw }"
+        ${SUDO} ufw "${bridge_rule_args[@]}"
+        print_status "Kept the Bridge's firewall rule: ${bridge_rule}"
+    done
     # Keep Tailscale working if it is already installed (the reset above
     # removes any earlier rules)
     if command_exists tailscale; then
@@ -2130,6 +2249,19 @@ verify_installation() {
             rich_check "Prometheus Container" "WARN" "Container not found"
             container_issues=true
         fi
+
+        # Security services (a missing one is a warning, not a failed install)
+        local running_names security_svc
+        running_names=$(${DOCKER_CMD} ps --format "{{.Names}}" 2>/dev/null || true)
+        # shellcheck disable=SC2154  # DS_SECURITY_SERVICES is defined in lib/security_stack.sh
+        for security_svc in "${DS_SECURITY_SERVICES[@]}"; do
+            if grep -qx "internet-monitoring-${security_svc}-1" <<< "${running_names}"; then
+                rich_check "${security_svc} Container" "PASS" "Container is running"
+            else
+                rich_check "${security_svc} Container" "WARN" "Container not running - see ./status.sh"
+                container_issues=true
+            fi
+        done
     fi
     
     # Check system resources
@@ -2238,10 +2370,14 @@ console.print(panel)
     fi
     
     # Get Pi's IP address for service URLs
-    local pi_ip
+    local pi_ip ntfy_url="" ntfy_note="no login"
     pi_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     if [[ -z "${pi_ip}" ]]; then
         pi_ip="<YOUR_PI_IP>"
+    fi
+    if [[ "${ENABLE_MONITORING}" == "Y" ]]; then
+        ntfy_url="$(ds_security_ntfy_url "${pi_ip}")"
+        ntfy_note="$(ds_security_ntfy_exposure)"
     fi
     
     echo -e "${CYAN}Services Installed:${NC}"
@@ -2261,12 +2397,23 @@ console.print(panel)
         echo -e "    └ Forgot it? ${YELLOW}docker exec -it ${GRAFANA_CONTAINER} grafana cli admin reset-admin-password 'NewPassword'${NC}"
         echo -e "    └ Prometheus: ${BLUE}http://${DS_NEW_HOSTNAME}:${DS_PROMETHEUS_PORT}${NC}"
         echo -e "    └ Alternative: ${BLUE}http://${pi_ip}:${DS_PROMETHEUS_PORT}${NC}"
+        echo -e "  ${GREEN}✓${NC} Security services (in the monitoring stack)"
+        echo -e "    └ Unbound: recursive DNS resolver on port 5335, inside Docker only (Pi-hole can reach it, nothing else)"
+        echo -e "    └ Suricata: network intrusion detection (alerts only, nothing is blocked)"
+        echo -e "    └ ntopng: traffic analysis, ${BLUE}http://127.0.0.1:3000${NC} on the Pi itself"
+        echo -e "    └ Alertmanager: ${BLUE}http://127.0.0.1:9093${NC} on the Pi itself, sends alerts to ntfy"
+        echo -e "    └ ntfy: push notifications, topic deathstar-alerts, ${BLUE}${ntfy_url:-<not published yet>}${NC} (${ntfy_note})"
     fi
     
     [[ "${ENABLE_SHELLY}" == "Y" ]] && echo -e "  ${GREEN}✓${NC} Shelly plug monitoring"
     [[ "${ENABLE_AIRGRADIENT}" == "Y" ]] && echo -e "  ${GREEN}✓${NC} AirGradient air quality monitoring"
     [[ "${ENABLE_STARLINK}" == "Y" ]] && echo -e "  ${GREEN}✓${NC} Starlink satellite monitoring"
     
+    if [[ "${ENABLE_MONITORING}" == "Y" ]]; then
+        echo -e "\n${CYAN}Security services - what is left for you to do:${NC}"
+        ds_security_next_steps || true
+    fi
+
     echo -e "\n${CYAN}Useful Commands:${NC}"
     echo -e "  ${YELLOW}docker ps${NC}                    - View running containers"
     echo -e "  ${YELLOW}docker compose logs${NC}          - View container logs"
@@ -2394,6 +2541,11 @@ main() {
         secure_service_stacks
     fi
     
+    # Not guarded by the state like the other phases: it only adds what is
+    # missing, so every run also converges a Pi installed before these
+    # services existed (see install_security_stack)
+    install_security_stack
+
     if ! is_state_complete "PADD_INSTALL"; then
         install_padd
     fi

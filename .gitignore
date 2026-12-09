@@ -41,6 +41,8 @@ Thumbs.db
 # SSH keys and certificates
 *.pem
 *.key
+# The Fing agent's API key (lives on the Pi, never in the repository)
+fing_api_key
 *.crt
 *.csr
 id_rsa*

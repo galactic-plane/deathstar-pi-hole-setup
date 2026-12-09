@@ -10,7 +10,7 @@
 #   OS: Raspberry Pi OS aarch64
 #   Host: Raspberry Pi 5 Model B Rev 1.1
 #   Shell: bash
-#   Dependencies: log_handler.sh, config_loader.sh
+#   Dependencies: log_handler.sh, config_loader.sh, pi-audit.sh (security checks)
 #
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -226,6 +226,14 @@ check_port() {
     else
         return 1
     fi
+}
+
+# Function to print the local address the first TCP listener on a port is bound
+# to (nothing if there is none). A Docker-published port shows the address it
+# was published on, e.g. ntfy on the Pi's tailnet IP.
+listen_address() {
+    local port="$1"
+    ss -H -ltn "sport = :${port}" 2>/dev/null | awk 'NR == 1 { sub(/:[0-9]+$/, "", $4); print $4 }'
 }
 
 # Function to test HTTP endpoint
@@ -877,7 +885,7 @@ check_deathstar_scripts() {
         print_success "Death Star scripts directory exists"
         
         # Check individual scripts
-        for script in "setup.sh" "update.sh" "remove.sh" "status.sh"; do
+        for script in "setup.sh" "update.sh" "remove.sh" "status.sh" "pi-audit.sh"; do
             if [[ -f "${DEATHSTAR_SCRIPTS_DIR}/${script}" ]]; then
                 if [[ -x "${DEATHSTAR_SCRIPTS_DIR}/${script}" ]]; then
                     print_success "${script} is present and executable"
@@ -1164,6 +1172,90 @@ check_security_and_tailscale() {
     echo
 }
 
+# Where the repo's read-only audit lives: next to this script, or in the
+# deployed scripts directory. (The ~/pi-audit.sh that cron may run is a
+# separate copy with its own output format, so it is not used here.)
+find_pi_audit() {
+    local here candidate
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    for candidate in "${here}/pi-audit.sh" "${DEATHSTAR_SCRIPTS_DIR}/pi-audit.sh"; do
+        if [[ -f "${candidate}" ]]; then
+            printf '%s' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Rich reads [word] as markup, so an opening bracket is escaped when Rich prints
+audit_text() {
+    if use_rich_if_available; then
+        printf '%s' "${1//\[/\\[}"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+# Function to check the security services, the Fing agent and the Bridge.
+# The checks live in pi-audit.sh (read-only); its result lines are shown here.
+check_security_services() {
+    print_separator
+    echo -e "${BLUE}🛡️  SECURITY SERVICES, FING AGENT & BRIDGE${NC}"
+    print_separator
+
+    local audit audit_out audit_rc line text parsed=0
+    if ! audit=$(find_pi_audit); then
+        print_warning "pi-audit.sh was not found - Unbound, Suricata, ntopng, Alertmanager, ntfy, Fing and the Bridge were not checked"
+        print_fix "Run ./push_to_pi.sh from your computer to deploy it"
+        echo
+        return 0
+    fi
+
+    audit_out=$(timeout 180 bash "${audit}" --security --no-color 2>&1)
+    audit_rc=$?
+
+    while IFS= read -r line; do
+        case "${line}" in
+            "== "*" =="*)
+                text="${line#"== "}"
+                rich_section "$(audit_text "${text% ==}")"
+                ;;
+            "[PASS] "*)
+                print_success "$(audit_text "${line#"[PASS] "}")"
+                parsed=$((parsed + 1))
+                ;;
+            "[WARN] "*)
+                print_warning "$(audit_text "${line#"[WARN] "}")"
+                parsed=$((parsed + 1))
+                ;;
+            "[FAIL] "*)
+                print_error "$(audit_text "${line#"[FAIL] "}")"
+                parsed=$((parsed + 1))
+                ;;
+            "[INFO] "*)
+                print_status "$(audit_text "${line#"[INFO] "}")"
+                parsed=$((parsed + 1))
+                ;;
+            "[FIX] "*)
+                print_fix "$(audit_text "${line#"[FIX] "}")"
+                ;;
+            "Death Star Pi audit"* | "Verdict:"* | "") ;;
+            *)
+                print_status "$(audit_text "${line}")"
+                ;;
+        esac
+    done <<<"${audit_out}"
+
+    if [[ "${audit_rc}" -eq 124 ]]; then
+        print_warning "pi-audit.sh did not finish within 3 minutes"
+        print_fix "Run it on its own to see where it waits: ${audit} --security"
+    elif [[ "${parsed}" -eq 0 ]]; then
+        print_warning "pi-audit.sh reported nothing (exit status ${audit_rc})"
+        print_fix "Run it on its own: ${audit} --security"
+    fi
+    echo
+}
+
 # Function to check logs for errors
 check_logs() {
     print_separator
@@ -1200,6 +1292,7 @@ check_logs() {
 
 # Function to show access URLs
 show_access_info() {
+    local ntfy_addr
     print_separator
     echo -e "${BLUE}🔗 ACCESS INFORMATION${NC}"
     print_separator
@@ -1232,6 +1325,25 @@ show_access_info() {
         echo -e "  📈 Prometheus:       ${RED}Not available${NC}"
     fi
     
+    # Security services and the Bridge: shown only when something listens
+    if check_port 8085; then
+        ntfy_addr=$(listen_address 8085)
+        case "${ntfy_addr}" in
+            "" | "*" | "0.0.0.0" | "[::]")
+                echo -e "  🔔 ntfy alerts:      http://${PI_IP}:8085  (topic deathstar-alerts) ${YELLOW}- listens on every interface and has no login${NC}"
+                ;;
+            *)
+                echo -e "  🔔 ntfy alerts:      http://${ntfy_addr}:8085  (topic deathstar-alerts, reachable on that address only)"
+                ;;
+        esac
+    fi
+    if check_port 3000; then
+        echo -e "  🌐 ntopng:           http://127.0.0.1:3000  (on this Pi only: ssh -L 3000:127.0.0.1:3000 <user>@${NEW_HOSTNAME})"
+    fi
+    if check_port 8443; then
+        echo -e "  🛰️  Bridge:           https://${PI_IP}:8443  (HTTPS only, private CA)"
+    fi
+
     echo
 }
 
@@ -1327,6 +1439,7 @@ main() {
     # Legacy functions still available but streamlined
     check_network_services
     check_security_and_tailscale
+    check_security_services
     check_logs
     show_access_info
     show_recommendations

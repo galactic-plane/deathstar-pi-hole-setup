@@ -6,6 +6,12 @@
 #              components and cleans up the system. Works even if setup was
 #              never run - will attempt to remove everything.
 #
+#              The internet-monitoring stack also holds the five security
+#              services (Unbound, Suricata, ntopng, Alertmanager and ntfy), so
+#              removing the stack removes them too - the plan and the summary
+#              say so. The Death Star Bridge, the Fing agent and pi-audit.sh
+#              are not part of the stack and are always left in place.
+#
 #              REMOVE_ALL Flag: Set REMOVE_ALL=true at the top of this script
 #              to automatically enable ALL removal options and skip ALL
 #              confirmations. Use with EXTREME CAUTION - this will remove
@@ -171,13 +177,18 @@ rich_disclaimer() {
             echo "  This will completely remove all Death Star Pi components:      "
             echo "  • Pi-hole (DNS filtering)                                      "
             echo "  • Grafana & Prometheus (monitoring)                            "
-            echo "  • All monitoring services                                      "
+            echo "  • Unbound, Suricata, ntopng, Alertmanager and ntfy             "
+            echo "    (the security services in the monitoring stack)              "
+            echo "  • All other monitoring services                                "
             echo "  • Docker containers, images, and volumes                       "
             echo "  • internet-pi repository and configurations                    "
             echo "  • Ansible collections and configurations                       "
             echo "  • System hostname and /etc/hosts changes                       "
             echo "  • Pi 5 boot optimizations (if applicable)                      "
             echo "  • PADD alias and customizations (if applicable)                "
+            echo ""
+            echo "  Left in place: the Death Star Bridge, the Fing agent and       "
+            echo "  pi-audit.sh                                                    "
             echo ""
             echo "  ⚠️  THIS ACTION CANNOT BE UNDONE! ⚠️                            "
             echo "══════════════════════════════════════════════════════════════════"
@@ -210,6 +221,14 @@ CONFIG_DIR="${DS_CONFIG_DIR:-${HOME}}"
 INTERNET_PI_DIR="${DS_INTERNET_PI_DIR:-${HOME}/Repo/internet-pi}"
 NEW_HOSTNAME="${DS_NEW_HOSTNAME:-deathstar-core}"
 ORIGINAL_HOSTNAME="${DS_ORIGINAL_HOSTNAME:-raspberrypi}"  # Default Pi hostname
+
+# What removing the monitoring stack takes along, and what it never touches
+SECURITY_SERVICES_TEXT="Unbound, Suricata, ntopng, Alertmanager and ntfy"
+LEFT_IN_PLACE_TEXT="the Death Star Bridge, the Fing agent (FingAgent container) and pi-audit.sh"
+FING_CONTAINER="FingAgent"
+MONITORING_PROJECT="internet-monitoring"
+# Set by remove_monitoring_stack: removed, incomplete or unchecked
+MONITORING_REMOVAL_RESULT=""
 
 # Hardware detection (with better error handling)
 if [[ -f /proc/device-tree/model ]]; then
@@ -271,7 +290,9 @@ generate_removal_config() {
     "Set 'enabled': false for items you want to keep",
     "Child items are dependencies of their parent",
     "If you remove a parent, all children will be removed too",
-    "You can selectively remove children while keeping the parent"
+    "You can selectively remove children while keeping the parent",
+    "Removing internet_monitoring also removes Unbound, Suricata, ntopng, Alertmanager and ntfy - they run in that stack",
+    "The Death Star Bridge, the Fing agent and pi-audit.sh are never removed by this script"
   ],
   "removal_tree": {
     "services": {
@@ -296,21 +317,21 @@ generate_removal_config() {
         },
         "internet_monitoring": {
           "enabled": false,
-          "description": "Internet monitoring (Grafana & Prometheus)",
+          "description": "Internet monitoring stack: Grafana, Prometheus and the security services (Unbound, Suricata, ntopng, Alertmanager, ntfy)",
           "path": "CONFIG_DIR/internet-monitoring",
-          "impact": "Network monitoring dashboards will be lost",
+          "impact": "Removes every service of the stack, including the five security services. If Pi-hole uses Unbound, point it elsewhere first. The Bridge, Fing agent and pi-audit.sh stay",
           "children": {
             "containers": {
               "enabled": false,
-              "description": "Monitoring Docker containers and volumes"
+              "description": "Monitoring and security Docker containers and volumes"
             },
             "configuration": {
               "enabled": false,
-              "description": "Grafana and Prometheus configuration files"
+              "description": "Grafana, Prometheus and security service configuration files"
             },
             "data": {
               "enabled": false,
-              "description": "Historical monitoring data and dashboards"
+              "description": "Historical monitoring data, dashboards, Suricata logs and ntopng data"
             }
           }
         },
@@ -375,12 +396,12 @@ generate_removal_config() {
           "children": {
             "cleanup_resources": {
               "enabled": false,
-              "description": "Clean up unused Docker images, containers, networks"
+              "description": "Clean up unused Docker images, containers, networks (the Fing agent is left in place)"
             },
             "remove_completely": {
               "enabled": false,
               "description": "Remove Docker entirely from system",
-              "impact": "DANGER: Removes Docker completely - affects all containers"
+              "impact": "DANGER: Removes Docker completely - affects all containers, including the Fing agent"
             }
           }
         },
@@ -726,6 +747,32 @@ has_any_removals_enabled() {
     fi
 }
 
+# A service is removed when its own flag or the parent "services" flag is set
+service_removal_enabled() {
+    local config_file="$1"
+    local child="$2"
+    is_removal_enabled "${config_file}" ".services" ||
+    is_removal_enabled "${config_file}" ".services.children.${child}"
+}
+
+# Returns 0 when Pi-hole is running and sends its DNS lookups to Unbound
+# (the upstream list holds port 5335), 1 otherwise or when Pi-hole cannot be asked
+pihole_uses_unbound() {
+    local upstreams
+    command -v docker >/dev/null 2>&1 || return 1
+    upstreams=$(docker exec pihole pihole-FTL --config dns.upstreams 2>/dev/null) || return 1
+    [[ "${upstreams}" == *"5335"* ]]
+}
+
+# Unbound is part of the monitoring stack, so removing the stack takes away
+# the resolver Pi-hole forwards to. The upstream is not changed for the user.
+print_pihole_unbound_warning() {
+    echo -e "${YELLOW}⚠️  Pi-hole forwards its DNS lookups to Unbound (port 5335). Unbound is removed with the${NC}"
+    echo -e "${YELLOW}   monitoring stack, so DNS lookups on your network will fail until Pi-hole has another${NC}"
+    echo -e "${YELLOW}   upstream. Point it at a resolver you trust, before or right after the removal:${NC}"
+    echo -e "     docker exec pihole pihole-FTL --config dns.upstreams '[\"1.1.1.1\",\"1.0.0.1\"]'"
+}
+
 # Function to show what will be removed
 show_enabled_removals() {
     local config_file="$1"
@@ -739,11 +786,21 @@ show_enabled_removals() {
     is_removal_enabled "${config_file}" ".services.children.airgradient_monitoring"; then
         
         echo -e "  ${RED}🕳️  SERVICES:${NC}"
-        is_removal_enabled "${config_file}" ".services.children.pi_hole" && echo "    • Pi-hole (DNS filtering will stop)"
-        is_removal_enabled "${config_file}" ".services.children.internet_monitoring" && echo "    • Internet Monitoring (Grafana & Prometheus)"
-        is_removal_enabled "${config_file}" ".services.children.shelly_monitoring" && echo "    • Shelly Plug Monitoring"
-        is_removal_enabled "${config_file}" ".services.children.starlink_monitoring" && echo "    • Starlink Monitoring"
-        is_removal_enabled "${config_file}" ".services.children.airgradient_monitoring" && echo "    • AirGradient Monitoring"
+        service_removal_enabled "${config_file}" pi_hole && echo "    • Pi-hole (DNS filtering will stop)"
+        if service_removal_enabled "${config_file}" internet_monitoring; then
+            echo "    • Internet Monitoring (Grafana, Prometheus and the security services)"
+            echo "        also removes ${SECURITY_SERVICES_TEXT}: their containers, volumes and configuration"
+            echo "        stays in place: ${LEFT_IN_PLACE_TEXT}"
+        fi
+        service_removal_enabled "${config_file}" shelly_monitoring && echo "    • Shelly Plug Monitoring"
+        service_removal_enabled "${config_file}" starlink_monitoring && echo "    • Starlink Monitoring"
+        service_removal_enabled "${config_file}" airgradient_monitoring && echo "    • AirGradient Monitoring"
+
+        if service_removal_enabled "${config_file}" internet_monitoring &&
+        ! service_removal_enabled "${config_file}" pi_hole && pihole_uses_unbound; then
+            echo
+            print_pihole_unbound_warning
+        fi
     fi
     
     # Infrastructure
@@ -753,8 +810,8 @@ show_enabled_removals() {
     is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo"; then
         
         echo -e "  ${RED}🐳 INFRASTRUCTURE:${NC}"
-        is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.cleanup_resources" && echo "    • Docker cleanup (unused resources)"
-        is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely" && echo "    • Docker complete removal (⚠️  DANGER)"
+        is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.cleanup_resources" && echo "    • Docker cleanup (unused resources; the Fing agent is left in place)"
+        is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely" && echo "    • Docker complete removal (⚠️  DANGER - this also removes the Fing agent)"
         is_removal_enabled "${config_file}" ".infrastructure.children.ansible" && echo "    • Ansible"
         is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo" && echo "    • Internet-pi repository"
     fi
@@ -812,7 +869,7 @@ execute_removal_plan() {
         fi
         
         if is_removal_enabled "${config_file}" ".services" || is_removal_enabled "${config_file}" ".services.children.internet_monitoring"; then
-            [[ "${MONITORING_INSTALLED}" == "true" ]] && remove_service "${CONFIG_DIR}/internet-monitoring" "Internet Monitoring"
+            [[ "${MONITORING_INSTALLED}" == "true" ]] && remove_monitoring_stack
         fi
         
         if is_removal_enabled "${config_file}" ".services" || is_removal_enabled "${config_file}" ".services.children.shelly_monitoring"; then
@@ -1055,6 +1112,27 @@ show_removal_summary() {
     if is_removal_enabled "${config_file}" ".services" || has_service_removals "${config_file}"; then
         echo -e "  ✅ Services processed according to configuration"
         ((removed_items++))
+
+        case "${MONITORING_REMOVAL_RESULT}" in
+            removed)
+                echo -e "     ✅ Internet monitoring removed, including ${SECURITY_SERVICES_TEXT}"
+                ;;
+            incomplete)
+                echo -e "     ${YELLOW}⚠️  Internet monitoring removed, but some of its containers are still there (see above)${NC}"
+                ;;
+            unchecked)
+                echo -e "     ${YELLOW}⚠️  Internet monitoring files removed; Docker was not reachable, so ${SECURITY_SERVICES_TEXT} may still be running${NC}"
+                ;;
+            *) ;;
+        esac
+        if [[ -n "${MONITORING_REMOVAL_RESULT}" ]]; then
+            echo -e "     ℹ️  Left in place: ${LEFT_IN_PLACE_TEXT}"
+            if pihole_uses_unbound; then
+                echo
+                print_pihole_unbound_warning
+                echo
+            fi
+        fi
     fi
     
     if is_removal_enabled "${config_file}" ".infrastructure" || has_infrastructure_removals "${config_file}"; then
@@ -1174,8 +1252,9 @@ remove_service() {
             return
         }
         
-        # Stop containers and remove volumes
-        if docker compose down -v 2>/dev/null; then
+        # Stop containers and remove volumes (orphans: containers of this project
+        # that the compose files no longer describe)
+        if docker compose down -v --remove-orphans 2>/dev/null; then
             print_success "✅ Stopped ${service_name} containers and removed volumes"
         else
             print_warning "⚠️ Some issues stopping ${service_name} (may already be stopped)"
@@ -1194,12 +1273,67 @@ remove_service() {
     fi
 }
 
+# Function to remove the internet-monitoring stack. Its compose project holds
+# the five security services next to Grafana and Prometheus, so
+# "docker compose down -v" removes all of them together with their volumes.
+remove_monitoring_stack() {
+    local dir="${CONFIG_DIR}/${MONITORING_PROJECT}"
+    local override="${dir}/docker-compose.override.yml"
+    local leftovers
+
+    print_status "🛡️ The monitoring stack includes ${SECURITY_SERVICES_TEXT} - they are removed with it"
+
+    # setup.sh and update.sh set the override aside while they run. One left
+    # behind by an interrupted run still describes the security services, and
+    # compose only stops the services it can see.
+    if [[ -f "${override}.paused" && ! -f "${override}" ]]; then
+        if mv -f "${override}.paused" "${override}"; then
+            print_status "↩️  Restored the compose override that an interrupted setup/update had set aside"
+        fi
+    fi
+
+    remove_service "${dir}" "Internet Monitoring (with ${SECURITY_SERVICES_TEXT})"
+
+    # "down" errors are not shown above, so check that nothing of the project is left
+    if ! command -v docker >/dev/null 2>&1; then
+        MONITORING_REMOVAL_RESULT="removed"
+    elif docker ps >/dev/null 2>&1; then
+        leftovers=$(docker ps -a --filter "label=com.docker.compose.project=${MONITORING_PROJECT}" --format '{{.Names}}' 2>/dev/null) || leftovers=""
+        if [[ -z "${leftovers}" ]]; then
+            MONITORING_REMOVAL_RESULT="removed"
+            print_success "✅ ${SECURITY_SERVICES_TEXT} are removed together with the monitoring stack"
+        else
+            MONITORING_REMOVAL_RESULT="incomplete"
+            leftovers="${leftovers//$'\n'/ }"
+            print_warning "⚠️ These monitoring containers are still there: ${leftovers}"
+            print_status "💡 Remove them with: docker rm -f ${leftovers}"
+        fi
+    else
+        MONITORING_REMOVAL_RESULT="unchecked"
+        print_warning "⚠️ Docker is not reachable - could not confirm that ${SECURITY_SERVICES_TEXT} are stopped"
+    fi
+
+    print_status "ℹ️  Left in place: ${LEFT_IN_PLACE_TEXT}"
+}
+
 # Function to clean up Docker resources
 cleanup_docker() {
     print_status "🧹 Cleaning up Docker resources..."
     
+    # The Fing agent runs outside the compose stacks and stays. While it runs,
+    # nothing below touches it. A stopped one would be pruned with the other
+    # stopped containers, so then only images, volumes and build cache are
+    # cleaned: the agent's container, image, volumes and networks all remain.
+    local fing_running
+    if fing_running=$(docker inspect --format '{{.State.Running}}' "${FING_CONTAINER}" 2>/dev/null) && [[ "${fing_running}" != "true" ]]; then
+        print_warning "⚠️ ${FING_CONTAINER} is stopped - leaving stopped containers and networks alone so it stays in place"
+        if docker image prune -af 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
+            print_success "✅ Cleaned up unused images, volumes and build cache"
+        else
+            print_warning "⚠️ Some Docker cleanup operations may have failed"
+        fi
     # Remove all unused containers, networks, images, and build cache
-    if docker system prune -af --volumes 2>/dev/null; then
+    elif docker system prune -af --volumes 2>/dev/null; then
         print_success "✅ Cleaned up all unused Docker resources"
     else
         print_warning "⚠️ Some Docker cleanup operations may have failed"

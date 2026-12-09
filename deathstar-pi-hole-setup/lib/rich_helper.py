@@ -228,13 +228,17 @@ or anything else to use interactive mode."""
 This will completely remove all Death Star Pi components:
 • Pi-hole (DNS filtering)
 • Grafana & Prometheus (monitoring)
-• All monitoring services
+• Unbound, Suricata, ntopng, Alertmanager and ntfy
+  (the security services in the monitoring stack)
+• All other monitoring services
 • Docker containers, images, and volumes
 • internet-pi repository and configurations
 • Ansible collections and configurations
 • System hostname and /etc/hosts changes
 • Pi 5 boot optimizations (if applicable)
 • PADD alias and customizations (if applicable)
+
+Left in place: the Death Star Bridge, the Fing agent and pi-audit.sh
 
 [bold red]⚠️  THIS ACTION CANNOT BE UNDONE! ⚠️[/bold red]"""
         
