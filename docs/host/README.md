@@ -73,10 +73,10 @@ Primary deployment script that synchronizes local development files to your Rasp
   - `ssh-keygen` for key generation
   - `ssh-copy-id` for key deployment
   - `sha256sum` (or `shasum`) for the drift check's checksums
+- **JSON Parser**: `jq` to read `config.json` (required; see [config_loader.sh](#config_loadersh))
 
 #### Optional Dependencies
 - **Python 3.6+** with `rich` library for enhanced output
-- **jq** for advanced JSON configuration parsing
 - **nc` (netcat) for advanced connectivity testing
 
 #### Network Requirements
@@ -87,7 +87,7 @@ Primary deployment script that synchronizes local development files to your Rasp
 
 #### Disk Space
 - **Local**: Minimal (script calculates sync size)
-- **Remote**: ~50MB for all project files
+- **Remote**: ~1MB for all project files
 
 ### Usage Examples
 
@@ -166,7 +166,7 @@ Intelligent SSH connection script that provides seamless access to your Raspberr
 2. **Parameter Processing**
    - Reads the Pi's address and username from `.env` or `config.json` and offers them as the defaults of its prompts
    - Takes `-h`/`--help`, `-i`/`--info` (show the connection details only) and an optional quoted command to run on the Pi; there are no positional `[user] [ip]` arguments
-   - Validates format and saves preferences
+   - Validates format
 
 3. **Connection Testing & Failover**
    - Tests network connectivity with ping
@@ -196,6 +196,7 @@ Intelligent SSH connection script that provides seamless access to your Raspberr
   - `ping` for connectivity testing
   - `ssh-keygen` for key management
   - `ssh-copy-id` for key deployment
+- **JSON Parser**: `jq` to read `config.json` (required; see [config_loader.sh](#config_loadersh))
 
 #### Optional Dependencies
 - **Python 3.6+** with `rich` library for enhanced terminal output
@@ -224,14 +225,11 @@ Intelligent SSH connection script that provides seamless access to your Raspberr
 ### Features
 - **Automatic Failover**: Multiple connection methods
 - **Host Key Management**: Resolves SSH conflicts automatically
-- **Connection Caching**: Remembers successful connections
 - **Security Enforcement**: SSH keys required for connections
 
 ### Exit Codes
 - `0` - Success: Connected and disconnected normally
 - `1` - Error: Connection failed or SSH issues
-- `2` - Error: Network connectivity problems
-- `3` - Error: SSH key setup required but failed
 
 ---
 
@@ -369,8 +367,7 @@ Shared configuration loading library that provides centralized configuration man
    - Handles data type conversion (strings, numbers, booleans, arrays)
    - Manages configuration validation
 
-3. **Environment Detection**
-   - Detects host vs Pi environment
+3. **Environment Handling**
    - Loads appropriate configuration sections
    - Handles path translations between environments
    - Provides environment-specific defaults
@@ -385,12 +382,12 @@ Shared configuration loading library that provides centralized configuration man
 
 #### Core Requirements
 - **Shell**: Bash 4.0+ with associative arrays
-- **Tools**: `jq` for JSON parsing (optional, has fallbacks)
+- **Tools**: `jq` for JSON parsing (**required**; install it first)
 - **Files**: Read access to `config.json`
 
-#### Optional Dependencies
-- **jq**: For advanced JSON parsing
-- **python3**: Fallback JSON processor
+#### Dependency Notes
+- **jq**: Required, not optional; install it first (`sudo apt install jq` or `sudo dnf install jq`). `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` and cannot read `config.json`
+- **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host; the `grep`/`sed` fallback exists only in the Pi-side `deathstar-pi-hole-setup/lib/config_loader.sh`
 
 ### Configuration Structure
 
@@ -435,15 +432,29 @@ Shared configuration loading library that provides centralized configuration man
 ### Functions Provided
 
 #### Core Functions
-- `init_config()` - Initialize configuration system
-- `get_config()` - Retrieve configuration values
-- `validate_config()` - Validate configuration integrity
-- `reload_config()` - Reload configuration from disk
+- `init_config()` - Load every section in one call; takes `username`, `target` and `local_dir`, and loads the banners only when all three are given
+- `load_config()` - Read one value by jq path with an optional default, for example `load_config '.network.pi.default_ip' 'fallback'`
+- `load_config_array()` - Read an array by jq path, one element per line
+- `validate_config()` - Check that `config.json` exists, is valid JSON and that `jq` is installed
+- `show_config()` - Print the current configuration values (for debugging)
 
-#### Environment Functions
-- `detect_environment()` - Determine host vs Pi environment
-- `get_env_config()` - Get environment-specific settings
-- `set_env_defaults()` - Apply environment defaults
+#### Section Loaders
+- `load_network_config()` - Pi address, SSH timeout and retry settings; applies the `.env` overrides
+- `load_directory_config()` - Local and remote paths, with the Pi username substituted
+- `load_deployment_config()` - rsync options and the expected file count
+- `load_color_config()` - Terminal colors
+- `load_display_config()` - Rich formatting switches
+- `load_banner_config()` - Banner titles and subtitles
+- `load_security_config()` - SSH batch mode, target validation, overwrite confirmation and script permissions
+
+#### File Lists
+- `get_files_to_sync()` - The deploy set, from `deployment.rsync.files_to_sync`
+- `get_validation_files()` - One validation list: `host_scripts`, `pi_scripts` or `required_files`
+
+#### Helper Functions
+- `check_jq_available()` - Succeeds when `jq` is installed; otherwise prints the "jq is required" error and fails
+- `check_config_file()` - Succeeds when `config.json` exists; otherwise prints an error and fails
+- `load_local_overrides()` - Reads `DEATHSTAR_PI_HOST` and `DEATHSTAR_PI_USER` from the git-ignored `.env` (parsed, never sourced)
 
 ### Usage in Other Scripts
 
@@ -454,15 +465,15 @@ source "${SCRIPT_DIR}/config_loader.sh"
 # Initialize with defaults
 init_config "" "" ""
 
-# Access configuration values
-PI_IP=$(get_config "network.pi.default_ip")
-SSH_TIMEOUT=$(get_config "network.pi.ssh.connect_timeout")
+# Read values from config.json (jq path, optional default)
+PI_IP=$(load_config '.network.pi.default_ip')
+SSH_TIMEOUT=$(load_config '.network.pi.ssh.connect_timeout' '5')
 ```
 
 ### Error Handling
 - **Missing Files**: Provides safe defaults
 - **Invalid JSON**: Falls back to hardcoded values
-- **Missing Keys**: Returns default values with warnings
+- **Missing Keys**: Returns default values
 - **Type Conversion**: Handles string/number conversion safely
 
 ---
@@ -482,10 +493,9 @@ Master configuration file containing all system settings:
 - **Features**: Feature toggles and capabilities
 
 ### Configuration Hierarchy
-1. **Command-line arguments** (highest priority)
-2. **Environment variables**
-3. **config.json settings**
-4. **Script defaults** (lowest priority)
+1. **Environment variables** (highest priority)
+2. **config.json settings**
+3. **Script defaults** (lowest priority)
 
 ---
 
