@@ -303,13 +303,25 @@ http_body() {
     curl -s --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null || true
 }
 
-# "<status> <target>" of a GET, without following a redirect: 000 when nothing
-# answers, an empty target when there is no redirect. Extra arguments go to curl.
+# "<status> <location>" of a GET, without following a redirect: 000 when nothing
+# answers, an empty location when the response has none. The Location comes from
+# the response headers as the server sent it, so a relative one stays relative:
+# curl's %{redirect_url} is empty for the Bridge's "Location: /login". Nothing
+# else of the headers is kept. Extra arguments go to curl.
 http_redirect() {
-    local url="$1" out
+    local url="$1" line status="" location=""
     shift
-    out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null) || true
-    printf '%s' "${out:-000 }"
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "${line}" =~ ^HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
+            # Only the last response counts (a 100 Continue comes before it)
+            status="${BASH_REMATCH[1]}"
+            location=""
+        elif [[ "${line,,}" == location:* ]]; then
+            read -r location <<<"${line#*:}"
+        fi
+    done < <(curl -s -D - -o /dev/null --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null || true)
+    printf '%s %s' "${status:-000}" "${location}"
 }
 
 # Local addresses listening on a TCP port, one per line (nothing when ss is
@@ -1155,9 +1167,12 @@ check_bridge_lan_http() {
 
 # The passkey login as a client on the tailnet (or the LAN) meets it: unauthenticated, and from an
 # address that is not localhost, which is exempt. Only / and /auth/status are requested; the Bridge's
-# backdoor token and its credential and session files are never read, and no body is printed.
+# backdoor token and its credential and session files are never read, and no body is printed. The
+# redirect's Location may be relative (as the Bridge sends it) or an absolute https URL, with or
+# without a query: only its path is compared with /login, and the Location is never printed.
 check_bridge_login() {
-    local addr="$1" base result code target redirect_path got body enrolled can_enroll
+    local addr="$1" base result code location redirect_path got body enrolled can_enroll
+    local location_re='^(https://[^/?#]*)?(/[^?#]*)'
     local enrolled_re='"enrolled"[[:space:]]*:[[:space:]]*(true|false)'
     local can_enroll_re='"can_enroll"[[:space:]]*:[[:space:]]*(true|false)'
     local -a probe=(-k -H "Host: ${BRIDGE_HOST}")
@@ -1165,10 +1180,10 @@ check_bridge_login() {
 
     result=$(http_redirect "${base}/" "${probe[@]}")
     code="${result%% *}"
-    target="${result#* }"
+    location="${result#* }"
     redirect_path=""
-    if [[ "${target}" =~ ^https?://[^/?#]*(/[^?#]*) ]]; then
-        redirect_path="${BASH_REMATCH[1]}"
+    if [[ "${location}" =~ ${location_re} ]]; then
+        redirect_path="${BASH_REMATCH[2]}"
     fi
     if [[ "${code}" == "302" && "${redirect_path%/}" == "/login" ]]; then
         pass "The Bridge redirects unauthenticated HTTPS to its passkey login (HTTP 302 to /login for / via ${addr})"
