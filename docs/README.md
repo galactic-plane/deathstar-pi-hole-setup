@@ -121,8 +121,8 @@ Each script documentation includes:
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
 | Host | 5 scripts | ~4,400 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 6 lib | ~11,600 lines | [Detailed docs](pi/README.md) |
-| **Total** | **16 components** | **~16,000 lines** | **Complete coverage** |
+| Pi | 5 main + 6 lib | ~11,800 lines | [Detailed docs](pi/README.md) |
+| **Total** | **16 components** | **~16,200 lines** | **Complete coverage** |
 
 ---
 
