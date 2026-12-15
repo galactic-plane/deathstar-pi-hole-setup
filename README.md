@@ -341,7 +341,7 @@ How it works:
 Two more services run on the live Pi outside this installer. This repo does not install them; `./status.sh` checks both, and `./update.sh` also pulls the Fing agent image:
 
 - **Fing agent** (container `FingAgent`, image `fing/fing-agent:latest`, local API on port 49090). `./update.sh` pulls its image; recreate the container yourself to use it. `./remove.sh` leaves it alone (only the "remove Docker completely" option takes every container with it). Its API key lives in `~/network-dashboard/fing_api_key` (mode 600) and is never printed or committed.
-- **Death Star Bridge** (`~/network-dashboard/app.py`, HTTPS only on port 8443 with a private CA). `./status.sh` checks it; `./remove.sh` leaves it alone. Its CA key stays on the Pi, and this repo never touches it. `./setup.sh` keeps the Bridge's UFW rule when it rebuilds the firewall rules.
+- **Death Star Bridge** (`~/network-dashboard/app.py`, HTTPS only on port 8443 with a private CA). `./status.sh` checks it; `./remove.sh` leaves it alone. Its CA key stays on the Pi, and this repo never touches it. `./setup.sh` keeps the Bridge's UFW rules for ports 8443 and 8080 when it rebuilds the firewall rules (it never creates them).
 
 ## Router Configuration (Final Setup Step)
 

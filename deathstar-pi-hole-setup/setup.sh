@@ -2047,13 +2047,24 @@ harden_pi_security() {
     fi
     
     print_status "[*] Initializing UFW firewall..."
-    # "ufw --force reset" deletes every rule, including the one that lets the
-    # LAN reach the Bridge (a separate HTTPS app this script does not manage).
-    # Read the Pi's current rules for that port first and put them back below.
+    # "ufw --force reset" deletes every rule, including the ones that let the
+    # LAN reach the Bridge (a separate app this script does not manage): its
+    # HTTPS UI (DS_BRIDGE_PORT) and its plain HTTP port (DS_BRIDGE_HTTP_PORT),
+    # which serves the speakers on the LAN the Cast announcement MP3 and
+    # nothing else (the UI stays HTTPS-only). Read the Pi's current rules for
+    # both ports first and put them back below. Rules are only kept, never
+    # created: a Pi without a rule for a port gets none, so a fresh install
+    # does not open plain HTTP for an app this script does not install. The
+    # rules are read in one pass, so one is kept once even when both ports
+    # are set to the same number.
     local -a bridge_rules=()
     if [[ "${DRY_RUN}" != "1" ]]; then
-        # shellcheck disable=SC2154  # DS_BRIDGE_PORT is defined in lib/security_stack.sh
-        mapfile -t bridge_rules < <(sudo ufw show added 2>/dev/null | grep -E "^ufw .*[ /]${DS_BRIDGE_PORT}([ /]|$)" | sed -E "s/ comment '.*'\$//" || true)
+        # shellcheck disable=SC2154  # the Bridge ports are defined in lib/security_stack.sh
+        local bridge_ports="${DS_BRIDGE_PORT}|${DS_BRIDGE_HTTP_PORT}"
+        # Drop the comment first so that only the rule itself is matched, and
+        # match a port only as a whole word ("8080", "8080/tcp"): 18080 and an
+        # address that merely contains the digits are not the Bridge's
+        mapfile -t bridge_rules < <(sudo ufw show added 2>/dev/null | sed -E "s/ comment '.*'\$//" | grep -E "^ufw .*[ /](${bridge_ports})([ /]|$)" || true)
     fi
     # Ensure UFW service is available and reset to clean state
     ${SUDO} systemctl enable ufw
@@ -2076,7 +2087,8 @@ harden_pi_security() {
         fi
     fi
     # Put back the Bridge's rules, exactly as they were (e.g. "ufw allow
-    # 8443/tcp"), so the Bridge stays reachable the way it was
+    # 8443/tcp" or "ufw allow from 192.168.0.0/24 to any port 8080"), so the
+    # Bridge and the speaker announcements stay reachable the way they were
     local bridge_rule
     local -a bridge_rule_args=()
     for bridge_rule in "${bridge_rules[@]+"${bridge_rules[@]}"}"; do

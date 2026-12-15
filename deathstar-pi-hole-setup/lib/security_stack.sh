@@ -96,9 +96,14 @@ DS_UNBOUND_CONTAINER="${DS_UNBOUND_CONTAINER:-internet-monitoring-unbound-1}"
 # the template's own default is the live Pi's tailnet address, 100.115.237.31).
 DS_NTFY_PORT=8085
 
-# The Bridge is a separate app this repo does not manage. It serves HTTPS on
-# this port, and its firewall rule must survive the UFW reset in setup.sh.
+# The Bridge is a separate app this repo does not manage. Its UI is HTTPS only,
+# on DS_BRIDGE_PORT. Its plain HTTP port, DS_BRIDGE_HTTP_PORT, serves the LAN
+# only the Cast announcement MP3 (/cast-announce.mp3) that the speakers fetch;
+# the UI and the APIs answer 403 there to anything but localhost. The UFW rules
+# for both ports must survive the UFW reset in setup.sh, which keeps the ones
+# that exist and never creates one.
 DS_BRIDGE_PORT="${DS_BRIDGE_PORT:-8443}"
+DS_BRIDGE_HTTP_PORT="${DS_BRIDGE_HTTP_PORT:-8080}"
 
 # First line of the override file this library writes. A file without it was
 # written by someone else and is never modified or removed.
