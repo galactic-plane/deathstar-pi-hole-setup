@@ -30,12 +30,14 @@
 #
 # Secrets:     The Fing API key is read from its key file, handed to curl on
 #              stdin (never on a command line) and never printed. The Bridge's
-#              CA key is never read; only its file mode is looked at.
+#              CA key is never read; only its file mode is looked at. Nothing of
+#              the Bridge's login is read either (its backdoor token, credential
+#              and session files): the only auth endpoint called is /auth/status.
 #
 # Target Environment:
 #   OS: Raspberry Pi OS / Debian 13 (trixie) aarch64
 #   Dependencies: bash, curl, docker
-#   Optional: dig, ss, ps, openssl, python3, tailscale, sudo (UFW rule check)
+#   Optional: dig, ss, ip, ps, openssl, python3, tailscale, sudo (UFW rule check)
 #
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -85,6 +87,12 @@ BRIDGE_DIR="${DS_AUDIT_BRIDGE_DIR:-${HOME}/network-dashboard}"
 FING_KEY_FILE="${DS_AUDIT_FING_KEY_FILE:-${BRIDGE_DIR}/fing_api_key}"
 BRIDGE_HTTPS_PORT=8443
 BRIDGE_HTTP_PORT=8080
+# The Bridge's host name: the login checks send it as the Host header
+BRIDGE_HOST="bridge.empire"
+# The one thing plain HTTP serves to the LAN (the Cast announcement the speakers fetch) and the
+# one auth endpoint the audit calls
+BRIDGE_ANNOUNCE_PATH="/cast-announce.mp3"
+BRIDGE_AUTH_STATUS_PATH="/auth/status"
 CERT_WARN_DAYS=30
 # Tailnet devices that are switched off on purpose, comma separated, named as in the
 # offline warning (the live Pi's: stormtrooper). One that is offline is reported as
@@ -295,6 +303,15 @@ http_body() {
     curl -s --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null || true
 }
 
+# "<status> <target>" of a GET, without following a redirect: 000 when nothing
+# answers, an empty target when there is no redirect. Extra arguments go to curl.
+http_redirect() {
+    local url="$1" out
+    shift
+    out=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --connect-timeout 3 --max-time 8 "$@" "${url}" 2>/dev/null) || true
+    printf '%s' "${out:-000 }"
+}
+
 # Local addresses listening on a TCP port, one per line (nothing when ss is
 # missing or the port is closed)
 listen_addrs() {
@@ -366,6 +383,34 @@ binding_url() {
         *) ;;
     esac
     printf 'http://%s:%s' "${host}" "${port}"
+}
+
+# The Pi's LAN address: the source address of its route to the internet (nothing
+# when ip is missing or there is no default route). A request the Pi sends to it
+# reaches a service from that address, not from localhost, as a LAN client would.
+lan_address() {
+    local route word prev=""
+    local -a words
+    have ip || return 0
+    route=$(ip -4 route get 1.1.1.1 2>/dev/null) || return 0
+    read -ra words <<<"${route}"
+    for word in "${words[@]}"; do
+        if [[ "${prev}" == "src" && "${word}" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            printf '%s' "${word}"
+            return 0
+        fi
+        prev="${word}"
+    done
+}
+
+# The Pi's Tailscale IPv4 address (nothing when Tailscale is missing, down or has none)
+tailnet_address() {
+    local addr
+    have tailscale || return 0
+    addr=$(timeout 10 tailscale ip -4 2>/dev/null | head -n 1) || addr=""
+    if [[ "${addr}" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        printf '%s' "${addr}"
+    fi
 }
 
 load_containers() {
@@ -1080,8 +1125,83 @@ check_fing() {
     esac
 }
 
+# Plain HTTP as a speaker on the LAN meets it: the UI blocked with 403, the Cast announcement
+# reachable. The requests go to the Pi's own LAN address, so the Bridge sees that address, not
+# localhost. They arrive over the loopback interface, which a firewall does not block, so this
+# does not test the UFW rule for the port.
+check_bridge_lan_http() {
+    local lan_addr="$1" base code
+    base="http://${lan_addr}:${BRIDGE_HTTP_PORT}"
+
+    code=$(http_code "${base}/")
+    if [[ "${code}" == "403" ]]; then
+        pass "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} blocks the UI from the LAN (HTTP 403 for / on ${lan_addr})"
+    else
+        fail "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} does not return 403 for the UI on the LAN (HTTP ${code} for / on ${lan_addr})"
+        fix "curl -s -D - -o /dev/null ${base}/ (must say 403: the UI is HTTPS only, on port ${BRIDGE_HTTPS_PORT})"
+    fi
+
+    # 404 only means that no announcement is staged: the route itself is reachable
+    code=$(http_code "${base}${BRIDGE_ANNOUNCE_PATH}")
+    case "${code}" in
+        200) pass "The Bridge serves the Cast announcement to the LAN (HTTP 200 for ${BRIDGE_ANNOUNCE_PATH} on ${lan_addr})" ;;
+        404) pass "The Bridge's Cast announcement route is reachable from the LAN (HTTP 404 for ${BRIDGE_ANNOUNCE_PATH} on ${lan_addr}: none is staged)" ;;
+        *)
+            fail "The Bridge does not serve ${BRIDGE_ANNOUNCE_PATH} to the LAN (HTTP ${code} on ${lan_addr}, expected 200 or 404) - speaker announcements would not play"
+            fix "curl -s -D - -o /dev/null ${base}${BRIDGE_ANNOUNCE_PATH} (must say 200, or 404 when no announcement is staged)"
+            ;;
+    esac
+}
+
+# The passkey login as a client on the tailnet (or the LAN) meets it: unauthenticated, and from an
+# address that is not localhost, which is exempt. Only / and /auth/status are requested; the Bridge's
+# backdoor token and its credential and session files are never read, and no body is printed.
+check_bridge_login() {
+    local addr="$1" base result code target redirect_path got body enrolled can_enroll
+    local enrolled_re='"enrolled"[[:space:]]*:[[:space:]]*(true|false)'
+    local can_enroll_re='"can_enroll"[[:space:]]*:[[:space:]]*(true|false)'
+    local -a probe=(-k -H "Host: ${BRIDGE_HOST}")
+    base="https://${addr}:${BRIDGE_HTTPS_PORT}"
+
+    result=$(http_redirect "${base}/" "${probe[@]}")
+    code="${result%% *}"
+    target="${result#* }"
+    redirect_path=""
+    if [[ "${target}" =~ ^https?://[^/?#]*(/[^?#]*) ]]; then
+        redirect_path="${BASH_REMATCH[1]}"
+    fi
+    if [[ "${code}" == "302" && "${redirect_path%/}" == "/login" ]]; then
+        pass "The Bridge redirects unauthenticated HTTPS to its passkey login (HTTP 302 to /login for / via ${addr})"
+    else
+        got="HTTP ${code}"
+        if [[ "${code}" == "302" ]]; then
+            got="HTTP 302 to somewhere other than /login"
+        fi
+        fail "The Bridge does not redirect unauthenticated HTTPS to its passkey login (${got} for / via ${addr}, expected 302 to /login)"
+        fix "curl -sk -D - -o /dev/null -H 'Host: ${BRIDGE_HOST}' ${base}/ (must say 302 with a Location of /login)"
+    fi
+
+    body=$(http_body "${base}${BRIDGE_AUTH_STATUS_PATH}" "${probe[@]}")
+    enrolled="" can_enroll=""
+    if [[ "${body}" =~ ${enrolled_re} ]]; then
+        enrolled="${BASH_REMATCH[1]}"
+    fi
+    if [[ "${body}" =~ ${can_enroll_re} ]]; then
+        can_enroll="${BASH_REMATCH[1]}"
+    fi
+    if [[ "${enrolled}" == "true" && "${can_enroll}" == "false" ]]; then
+        pass "The Bridge has a passkey enrolled and enrollment is closed (${BRIDGE_AUTH_STATUS_PATH} via ${addr})"
+    elif [[ -z "${enrolled}" || -z "${can_enroll}" ]]; then
+        warn "Could not read the Bridge's login state from ${BRIDGE_AUTH_STATUS_PATH} via ${addr} - a closed enrollment was not confirmed"
+        fix "curl -sk -H 'Host: ${BRIDGE_HOST}' ${base}${BRIDGE_AUTH_STATUS_PATH} (expect enrolled true, can_enroll false)"
+    else
+        warn "The Bridge's login is not in its expected state (${BRIDGE_AUTH_STATUS_PATH} via ${addr}: enrolled ${enrolled}, can_enroll ${can_enroll}, expected true and false)"
+        fix "curl -sk -H 'Host: ${BRIDGE_HOST}' ${base}${BRIDGE_AUTH_STATUS_PATH} (enrollment should be closed once a passkey is enrolled)"
+    fi
+}
+
 check_bridge() {
-    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out rc pid_list
+    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out pid_list lan_addr login_addr
     section "Death Star Bridge"
     if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
         note "No Bridge found at ${BRIDGE_DIR} - skipped"
@@ -1140,8 +1260,11 @@ check_bridge() {
         fi
     fi
 
-    # The Bridge is HTTPS-only for the network: plain HTTP is for the speaker
-    # routines on the Pi itself, so it must answer locally and listen on localhost only
+    # The UI is HTTPS only, behind a passkey login that exempts localhost (the Pi's own scripts and the
+    # speaker routines use the Bridge there). Plain HTTP is open to the LAN but serves it only the Cast
+    # announcement MP3 the speakers fetch, and returns 403 for the UI and the APIs. It answers locally
+    # first; then it is tried from the Pi's own LAN address, which the Bridge sees as a LAN client. A
+    # LAN-scoped UFW allow for the plain HTTP port is intended: it is not flagged.
     http_status=$(http_code "http://127.0.0.1:${BRIDGE_HTTP_PORT}/")
     if [[ "${http_status}" == "000" ]]; then
         fail "The Bridge does not answer on local HTTP port ${BRIDGE_HTTP_PORT} - the speaker routines use it"
@@ -1149,17 +1272,22 @@ check_bridge() {
     else
         pass "The Bridge answers on local HTTP port ${BRIDGE_HTTP_PORT} (HTTP ${http_status})"
     fi
-    rc=0
-    loopback_only "${BRIDGE_HTTP_PORT}" || rc=$?
-    case "${rc}" in
-        0) pass "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} listens on localhost only" ;;
-        1) fail "The Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} is reachable from other hosts - it must stay on localhost (HTTPS only on ${BRIDGE_HTTPS_PORT})" ;;
-        *)
-            if [[ "${http_status}" != "000" ]]; then
-                note "Could not tell which address the Bridge's plain HTTP port ${BRIDGE_HTTP_PORT} listens on (ss is missing or gave no answer)"
-            fi
-            ;;
-    esac
+
+    lan_addr=$(lan_address)
+    if [[ -n "${lan_addr}" ]]; then
+        check_bridge_lan_http "${lan_addr}"
+    else
+        note "Could not find the Pi's LAN address (ip is missing or there is no default route) - plain HTTP port ${BRIDGE_HTTP_PORT} was not tried from the LAN"
+    fi
+    login_addr=$(tailnet_address)
+    if [[ -z "${login_addr}" ]]; then
+        login_addr="${lan_addr}"
+    fi
+    if [[ -n "${login_addr}" ]]; then
+        check_bridge_login "${login_addr}"
+    else
+        note "Could not find the Pi's tailnet or LAN address - the Bridge's passkey login was not checked"
+    fi
 
     if [[ -e "${BRIDGE_DIR}/ca/ca.key" ]]; then
         mode=$(stat -c '%a' "${BRIDGE_DIR}/ca/ca.key" 2>/dev/null) || mode=""

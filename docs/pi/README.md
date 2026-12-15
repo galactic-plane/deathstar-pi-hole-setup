@@ -263,7 +263,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Alertmanager | Healthy on `127.0.0.1:9093`; active alerts; Prometheus sends its alerts to it |
 | ntfy | Healthy, checked on the address Docker publishes it on (read from the container with `docker port`, not assumed to be loopback); a warning if it is published on all interfaces (it has no login) or on no address at all |
 | Fing agent | Container state (a missing container is a failure when the API key file exists, because the agent was set up here and is gone, and only a note when there is no key file); the local API on port 49090 answers; the API key file is not readable by others; device and online counts when the key can be read |
-| Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs; certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and listens on localhost only; the CA key file has mode 600; UFW has an allow rule for port 8443 |
+| Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs; certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and, from the Pi's own LAN address, returns 403 for the UI (`/`) and 200 or 404 for `/cast-announce.mp3` (404 only means no announcement is staged; anything else fails); an unauthenticated HTTPS request for `/`, sent with `Host: bridge.empire` to the Pi's tailnet address (its LAN address when it has none), must be redirected (302) to the passkey login, or it fails; `/auth/status` must report a passkey enrolled and enrollment closed (a warning otherwise); the CA key file has mode 600; UFW has an allow rule for port 8443 (a LAN-scoped allow for port 8080 is expected and is not flagged) |
 
 **Rest of the Pi** (only in a full audit):
 
@@ -280,7 +280,7 @@ If Docker is not accessible the security checks fail with that reason. If the `~
 
 ### Secrets
 
-The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`), handed to `curl` on standard input and never printed or put on a command line. The Bridge's CA key is never read; only its file mode is looked at.
+The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`), handed to `curl` on standard input and never printed or put on a command line. The Bridge's CA key is never read; only its file mode is looked at. Nothing of the Bridge's login is read either (its backdoor token, credential and session files): the audit only asks `/auth/status` whether a passkey is enrolled and enrollment is closed.
 
 ### Notes
 
@@ -601,7 +601,7 @@ On a minimal system, `sudo apt install cron logrotate` first. The rule's syntax 
 The Fing agent and the Death Star Bridge exist on the live Pi but are **checked, not managed** by this repo.
 
 - **Fing agent**: a container named `FingAgent` (image `fing/fing-agent:latest`) started by hand outside Compose. Its local API (read-only) is on port 49090. `update.sh` pulls the newest image and tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. If the container is missing, `pi-audit.sh` fails when its API key file exists (the agent was set up here and is gone) and only notes it when there is no key file (a Pi that never had the optional agent). Its API key is never stored in this repo, never printed and never put on a command line.
-- **Bridge**: the web app in `~/network-dashboard`, HTTPS only on port 8443 (plain HTTP on port 8080 stays on localhost) with no login and a private CA that never leaves the Pi. It is started from your crontab. `pi-audit.sh` checks it, `setup.sh` keeps its firewall rule when it resets UFW, and `remove.sh` leaves it alone. Nothing here changes how it is exposed.
+- **Bridge**: the web app in `~/network-dashboard`. Its UI is HTTPS only, on port 8443, behind a passkey login: an unauthenticated request is redirected (302) to `/login`, the APIs answer 401, and localhost is exempt, so the Pi's own scripts and the speaker announcements keep working. Plain HTTP on port 8080 is open to the LAN but serves it only the Cast announcement (`/cast-announce.mp3`) that the speakers fetch; the UI and the APIs answer 403 to anything but localhost. A private CA that never leaves the Pi signs its certificate. It is started from your crontab. `pi-audit.sh` checks it, `setup.sh` keeps its port 8443 firewall rule when it resets UFW (but not a LAN-scoped allow for port 8080, which you add again yourself), and `remove.sh` leaves it alone. Nothing here changes how it is exposed. The audit's requests to the Pi's own LAN and tailnet addresses never leave the Pi, so they show what the Bridge answers to a client that is not localhost, not whether UFW lets the speakers through.
 
 ### Safe to Re-run
 
@@ -684,7 +684,7 @@ docker with the compose plugin
 systemctl, journalctl, ufw
 ```
 
-Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss`, `openssl`, `python3` with `rich`, `tailscale` and `vcgencmd`. `pi-audit.sh` skips the checks that need a tool it does not find.
+Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss`, `ip`, `openssl`, `python3` with `rich`, `tailscale` and `vcgencmd`. `pi-audit.sh` skips the checks that need a tool it does not find.
 
 ### Network requirements
 
@@ -699,10 +699,10 @@ Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss
 | 3030 | Grafana | Allowed by UFW when monitoring is enabled |
 | 9090 | Prometheus | Published by the monitoring stack, no login |
 | 8085 | ntfy | The Pi's tailnet address only (`NTFY_BIND_ADDRESS`), no login |
-| 8443 | Death Star Bridge | HTTPS only; the firewall rule is yours and `setup.sh` keeps it |
+| 8443 | Death Star Bridge | HTTPS only, behind a passkey login (localhost exempt); the firewall rule is yours and `setup.sh` keeps it |
 | 3000, 9093 | ntopng, Alertmanager | `127.0.0.1` only |
 | 5335 | Unbound | Not published: reachable only by containers on the `internet-monitoring-back-tier` network (Pi-hole) |
-| 8080 | Bridge plain HTTP | `127.0.0.1` only; `pi-audit.sh` fails if it is reachable from elsewhere |
+| 8080 | Bridge plain HTTP | Open to the LAN for `/cast-announce.mp3` only (the UI and the APIs answer 403 to anything but localhost); the firewall rule is yours and `setup.sh` does not keep it; `pi-audit.sh` fails if the UI answers on the LAN address or the announcement does not |
 | 49090 | Fing agent local API | Read-only; checked on `127.0.0.1` |
 
 ---
@@ -727,6 +727,6 @@ Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss
 
 - `setup.sh`, `update.sh`, `status.sh` and `remove.sh` refuse to run as root and use `sudo` for the steps that need it. `pi-audit.sh` only reads, so it runs as any user.
 - `setup.sh` turns on UFW (incoming traffic denied; SSH, Pi-hole, Grafana and Tailscale allowed; the Bridge's rule kept), enables unattended security upgrades and `fail2ban`, turns off SSH root login and turns on public-key login (password login stays on so you cannot lock yourself out), and applies sysctl hardening.
-- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
-- Prometheus, ntfy and the exporters have no login, as on the live Pi, and the Bridge has none either; the Bridge is only reachable over HTTPS, and ntfy is bound to the Pi's tailnet address only. Keep these ports on a network you trust.
+- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
+- Prometheus, ntfy and the exporters have no login, as on the live Pi, and ntfy is bound to the Pi's tailnet address only. The Bridge's UI is HTTPS only, behind a passkey login (localhost exempt), and its plain HTTP port serves the LAN only the Cast announcement. Keep these ports on a network you trust.
 - Everything the scripts log is in the files under `lib/` (see [lib/log_handler.sh](#liblog_handlersh)).
