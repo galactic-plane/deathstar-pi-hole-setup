@@ -298,4 +298,33 @@ remove_monitoring_stack >/dev/null 2>&1
 t_not "once the directory is gone the jobs go" test -e "${CRON}"
 t_not "the directory is gone" test -e "${MON}"
 
+#===============================================================================
+t_section "the summary says that the hardening stays in place"
+#===============================================================================
+# The text itself is read from remove.sh, so what is checked is what the script prints
+# shellcheck disable=SC1090
+source <(grep '^HARDENING_STAYS_TEXT' "${REMOVE}")
+CYAN="" GREEN="" YELLOW="" NC=""
+MONITORING_REMOVAL_RESULT=""
+is_removal_enabled() { return 1; }
+has_service_removals() { return 1; }
+has_infrastructure_removals() { return 1; }
+has_system_modification_removals() { return 1; }
+# shellcheck disable=SC1090
+source <(cut_fn print_hardening_note)
+# shellcheck disable=SC1090
+source <(cut_fn show_removal_summary)
+t_has "the text names what stays" "${HARDENING_STAYS_TEXT}" "the firewall (UFW) rules, fail2ban"
+SUMMARY="$(show_removal_summary "${T_TMP}/none.json" 2>&1)"
+t_has "the summary says it stays in place" "${SUMMARY}" "System hardening stays in place:"
+t_has "and names the firewall" "${SUMMARY}" "the firewall (UFW) rules"
+t_has "and that remove.sh does not undo it" "${SUMMARY}" "remove.sh does not undo any of it"
+t_eq "it is said once" "$(grep -c 'hardening stays in place' <<<"${SUMMARY}")" 1
+is_removal_enabled() { return 0; }
+has_service_removals() { return 0; }
+has_infrastructure_removals() { return 0; }
+has_system_modification_removals() { return 0; }
+pihole_uses_unbound() { return 1; }
+SUMMARY="$(show_removal_summary "${T_TMP}/none.json" 2>&1)"
+t_eq "and once when everything was removed" "$(grep -c 'hardening stays in place' <<<"${SUMMARY}")" 1
 t_finish

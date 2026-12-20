@@ -382,14 +382,14 @@ ds_harden_pihole() {
         "s|^([[:space:]]*FTLCONF_dns_listeningMode:).*\$|\\1 'all'|"
         '/^[[:space:]]*FTLCONF_dns_interface:/d'
         "/^[[:space:]]*-[[:space:]]*[\"']?67:67\\/udp[\"']?[[:space:]]*\$/d"
-        "s|^([[:space:]]*-[[:space:]]*)[\"']?9617:9617[\"']?[[:space:]]*\$|\\1\"127.0.0.1:9617:9617\"|"
     )
     if [[ -n "${tz}" ]]; then
         exprs+=("s|^([[:space:]]*TZ:).*\$|\\1 '${tz}'|")
     fi
 
     _dsh_compose_rewrite "${dir}" "${exprs[@]}" || return 1
-    # Pinned images and log limits, for known-old definitions only
+    # Pinned images, log limits and the exporter's loopback port, for known
+    # patterns only (the same exact port matcher as every other exporter)
     ds_migrate_compose "${dir}" "pi-hole" || return 1
     _dsh_restart_if_changed "${dir}" "Pi-hole" "${1:-}"
 }
@@ -571,6 +571,9 @@ ds_lock_internet_pi_pihole() {
 # and the volume names those services use, such as ntfy_data - is gone from it
 # afterwards (a running container keeps running, but its definition is lost).
 # Keep a timestamped copy before the playbook runs. Sets DSH_LAST_BACKUP.
+# The five security services are not left to this copy: ds_playbook_guard
+# (security_stack.sh) refuses the playbook when the base defines any of them.
+# This copy is the record for anything else added by hand.
 #-------------------------------------------------------------------------------
 ds_backup_monitoring_base() {
     local compose stamp backup n=0
@@ -702,12 +705,6 @@ ds_check_stack_hardening() {
         else
             _dsh_warn "Pi-hole compose file contains a plain-text password"
             _dsh_fix "Run ./update.sh (Docker method) to move it into .env"
-            problems=$((problems + 1))
-        fi
-
-        if grep -qE '^[[:space:]]*-[[:space:]]*["'"'"']?9617:9617' "${compose}"; then
-            _dsh_warn "pihole-exporter is published on all interfaces (port 9617, no login)"
-            _dsh_fix "Run ./update.sh (Docker method) to bind it to 127.0.0.1"
             problems=$((problems + 1))
         fi
 

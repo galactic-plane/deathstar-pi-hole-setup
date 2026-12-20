@@ -17,11 +17,18 @@
 #                           Unbound image (see below)
 #                ping,      a published exporter port on every interface ->
 #                speedtest  "expose" only (Prometheus uses the Docker network)
-#                nodeexp    9100 on every interface -> 127.0.0.1; privileged:
-#                           true dropped; "/:/rootfs:ro" -> ":ro,rslave"; the
-#                           deprecated ignored-mount-points flag ->
-#                           mount-points-exclude (plus --path.rootfs)
-#                prometheus the --web.console.* flags, gone in Prometheus 3
+#                nodeexp,   9100 / 9617 published on every interface ->
+#                pihole-    127.0.0.1, in the forms port_form recognises (bare,
+#                exporter   "0.0.0.0:...", "/tcp", a trailing comment, which is
+#                           kept); any other entry is reported, not edited
+#                nodeexp    also: privileged: true dropped; "/:/rootfs:ro" ->
+#                           ":ro,rslave"; the deprecated ignored-mount-points
+#                           flag -> mount-points-exclude (plus --path.rootfs)
+#                prometheus the --web.console.* flags, gone in Prometheus 3.
+#                           When they sit in a form that cannot be edited (a
+#                           scalar command) the service is HELD: its image is
+#                           neither moved nor pulled, because Prometheus 3
+#                           refuses to start with them
 #                every      no log limits -> "logging: *logging" (json-file,
 #                service    10m x 3) and the x-logging anchor it points at.
 #                of ours    "Of ours" is the services in stack_versions.sh plus
@@ -31,7 +38,15 @@
 #                unbound    mvance/unbound-rpi, when the block is exactly the
 #                           old template's shape -> the template's klutchell
 #                           block (only with --unbound: it needs the swap
-#                           sequence in security_stack.sh around it)
+#                           sequence in security_stack.sh around it). A
+#                           klutchell block on a floating tag is repinned, and
+#                           replaced the same way when its definition has a
+#                           fault the distroless image cannot live with: a
+#                           shell healthcheck, "@127.0.0.1" before "-p 5335",
+#                           5335 published, custom.conf.d not mounted. A block
+#                           of any other shape is never repinned, so the swap
+#                           is refused before anything stops; a pinned
+#                           klutchell with such a fault is reported, not edited
 #
 #              Rules that keep it safe:
 #                * Known patterns only. Anything else - a custom tag, a changed
@@ -46,19 +61,26 @@
 #                * Volumes are never renamed or removed (a renamed volume is an
 #                  empty one): ntfy_data stays ntfy_data, an unused unbound_data
 #                  stays declared.
-#                * Prometheus (9090), Grafana (3030) and Pi-hole (53/80/443) are
-#                  never touched: they stay reachable from the LAN and tailnet.
-#                * ntopng is never touched (built locally, never pulled).
+#                * The ports of Prometheus (9090), Grafana (3030) and Pi-hole
+#                  (53/80/443) are never edited: they stay reachable from the
+#                  LAN and tailnet.
+#                * ntopng is built locally and never pulled (stack_versions.sh
+#                  names it, not its build: section), so its image is never
+#                  judged or repinned; it is "of ours", so the log-limit rule
+#                  does edit its block when the limits are missing.
 #                * Backup first, validate with `docker compose config -q`,
 #                  restore on rejection: _dsh_compose_commit in
 #                  stack_hardening.sh, the same path as every other rewrite.
 #                * Idempotent: a migrated file is a known-current file, so a
 #                  second run changes nothing.
 #
-#              The parser reads block-style compose files with the layout
-#              internet-pi writes (services at 2 spaces, keys at 4). It is a
-#              line-based rewriter, not a YAML library: comments, quoting and
-#              the order of keys in the user's file survive.
+#              The parser reads compose files with the layout internet-pi
+#              writes (services at 2 spaces, keys at 4). Log options are read
+#              in block style and in flow style (`options: {max-size: "10m",
+#              max-file: "3"}`, the form the live Pi's anchor is written in),
+#              in the x-logging anchor and in a service's own logging block.
+#              It is a line-based rewriter, not a YAML library: comments,
+#              quoting and the order of keys in the user's file survive.
 #
 #              Should be sourced by other scripts. Prints nothing by itself.
 #
@@ -101,7 +123,9 @@ DSM_CHANGES=0
 DSM_LEFT_ALONE=0
 
 # The report of the last call: "<kind><TAB><service><TAB><message>" lines.
-# kinds: migrated, pending, custom, shim, layout
+# kinds: migrated, pending, custom, held, shim, layout
+# (held: the service's image stays as it is, and must not be pulled either, because its definition
+# cannot move to the newer image with it - see ds_migration_held_services)
 DSM_REPORT=""
 
 #===============================================================================
@@ -259,6 +283,26 @@ function gfind(s, key,   g) {
     return 0
 }
 
+# The items of a flow list such as ["5335:5335", "5335:5335/udp"] into ITV[]; returns their number, or
+# -1 when the text is anything else
+function flow_items(text,   n, parts, i) {
+    text = trim(text)
+    if (substr(text, 1, 1) != "[" || substr(text, length(text), 1) != "]") return -1
+    text = substr(text, 2, length(text) - 2)
+    if (index(text, "[") > 0 || index(text, "{") > 0) return -1
+    if (trim(text) == "") return 0
+    n = split(text, parts, ",")
+    for (i = 1; i <= n; i++) ITV[i] = scalar(parts[i])
+    return n
+}
+
+# The items of a group written as a block list or as a flow list (-1 for anything else)
+function list_items(s, g,   n) {
+    n = items(s, g)
+    if (n < 0) n = flow_items(GV[s, g])
+    return n
+}
+
 # The items of a plain block list into ITV[]/ITL[]; returns their number, or -1
 # when the group is anything else (a flow list, a nested map, a scalar)
 function items(s, g,   i, line, n) {
@@ -286,7 +330,55 @@ function port_form(v, p) {
     return "other"
 }
 
-# True when a block is exactly the json-file driver with 3 files of 10m
+# The pairs of a flat flow mapping such as {max-size: "10m", max-file: "3"} into FP[]; returns how
+# many there are, or -1 for anything else (nested, a list, an empty key, a repeated key)
+function flow_pairs(text,   n, parts, i, k, key, c) {
+    split("", FP)
+    text = trim(text)
+    if (substr(text, 1, 1) != "{" || substr(text, length(text), 1) != "}") return -1
+    text = substr(text, 2, length(text) - 2)
+    if (index(text, "{") > 0 || index(text, "}") > 0 || index(text, "[") > 0 || index(text, "]") > 0) return -1
+    n = split(text, parts, ",")
+    c = 0
+    for (i = 1; i <= n; i++) {
+        k = index(parts[i], ":")
+        if (k < 2) return -1
+        key = scalar(substr(parts[i], 1, k - 1))
+        if (key == "" || (key in FP)) return -1
+        FP[key] = scalar(substr(parts[i], k + 1))
+        c++
+    }
+    return c
+}
+
+# True when a flow mapping is exactly the json-file options: {max-size: "10m", max-file: "3"}
+function flow_opts_ok(text) {
+    return (flow_pairs(text) == 2 && FP["max-size"] == "10m" && FP["max-file"] == "3")
+}
+
+# True when a flow mapping is the whole logging block, the keys in either order:
+# {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+function flow_logging_ok(text,   t, a, b, inner) {
+    text = trim(text)
+    if (substr(text, 1, 1) != "{" || substr(text, length(text), 1) != "}") return 0
+    t = substr(text, 2, length(text) - 2)
+    if (!match(t, /options[ ]*:[ ]*[{][^{}]*[}]/)) return 0
+    a = RSTART; b = RLENGTH
+    inner = substr(t, a, b)
+    inner = substr(inner, index(inner, "{"))
+    if (!flow_opts_ok(inner)) return 0
+    t = "{" substr(t, 1, a - 1) "options: x" substr(t, a + b) "}"
+    return (flow_pairs(t) == 2 && FP["driver"] == "json-file" && FP["options"] == "x")
+}
+
+# True when the lines a..b hold nothing but blanks and comments
+function block_empty(a, b,   i) {
+    for (i = a; i <= b; i++) if (!blank(L[i])) return 0
+    return 1
+}
+
+# True when a block is exactly the json-file driver with 3 files of 10m. The options may be
+# written as a block or, as on the live Pi, as a flow mapping: options: {max-size: "10m", max-file: "3"}
 function logging_block_ok(a, b,   i, line, k, v, d, sz, nf) {
     d = ""; sz = ""; nf = ""
     for (i = a; i <= b; i++) {
@@ -298,7 +390,12 @@ function logging_block_ok(a, b,   i, line, k, v, d, sz, nf) {
         if (k == "driver") d = v
         else if (k == "max-size") sz = v
         else if (k == "max-file") nf = v
-        else if (k != "options") return 0
+        else if (k == "options") {
+            if (v != "") {
+                if (!flow_opts_ok(v)) return 0
+                sz = FP["max-size"]; nf = FP["max-file"]
+            }
+        } else return 0
     }
     return (d == "json-file" && sz == "10m" && nf == "3")
 }
@@ -310,6 +407,25 @@ function load_image(s,   g) {
     g = gfind(s, "image")
     if (g) IMG[s] = GV[s, g]
     return g
+}
+
+# True when a service has a --web.console.* flag that rule_prometheus cannot take out: in a command that is
+# not a plain block list (a string, a flow list, a block scalar), in any other key, or as an item that is not
+# one flag written with "=". Prometheus 3 refuses to start with such a flag.
+function prom_console_stuck(s,   gc, n, k, i, line) {
+    split("", DELL)
+    gc = gfind(s, "command")
+    if (gc) {
+        n = items(s, gc)
+        for (k = 1; k <= n; k++) {
+            if (starts(ITV[k], "--web.console.libraries=") || starts(ITV[k], "--web.console.templates=")) DELL[ITL[k]] = 1
+        }
+    }
+    for (i = SH[s] + 1; i <= SE[s]; i++) {
+        line = L[i]
+        if (!blank(line) && index(line, "--web.console.") > 0 && !(i in DELL)) return 1
+    }
+    return 0
 }
 
 function rule_image(s,   name, g, img) {
@@ -324,6 +440,13 @@ function rule_image(s,   name, g, img) {
         return
     }
     if (name in PIN) {
+        # An image moves only together with the rest of its definition: the new Prometheus cannot start
+        # with console flags that were not taken out, so the image stays, and update.sh does not pull it
+        if (name == "prometheus" && prom_console_stuck(s)) {
+            say("held", name, "image " img " stays: its command has --web.console flags in a form this repo cannot edit, and " \
+                "Prometheus 3 refuses to start with them - take them out by hand, then run update.sh again")
+            return
+        }
         repl(GL[s, g], "    image: " PIN[name])
         say("migrated", name, "image " img " -> " PIN[name])
         IMGOK[s] = 1
@@ -368,23 +491,45 @@ function known_flag(v) {
         || v == IGN || starts(v, IGN "=") || starts(v, "--collector.filesystem.mount-points-exclude="))
 }
 
-# nodeexp: loopback port, no privileged mode, the current flag name
-function rule_nodeexp(s,   name, g, n, i, v, f, il, pre, rx, flags_known, has_root, priv, gp, gc, gv, k, shape, old_flag, mig, would) {
+# The comment that ends a list item line, with the blanks in front of it, else "" (the text inside a
+# quoted scalar is skipped, so a "#" in it is not taken for one)
+function comment_of(line,   t, c, q) {
+    t = line
+    sub(/^[ ]*-[ ]+/, "", t)
+    c = substr(t, 1, 1)
+    if (c == "\"" || c == SQ) {
+        q = index(substr(t, 2), c)
+        if (q == 0) return ""
+        t = substr(t, q + 2)
+    }
+    if (match(t, /[ \t]+#.*$/)) return substr(t, RSTART)
+    return ""
+}
+
+# An exporter port that is open on every interface -> 127.0.0.1 only (Prometheus reaches the exporter
+# over the Docker network). The forms are the exact ones port_form knows, and a comment on the line
+# is kept; any other entry is reported and left alone.
+function rule_loopback(s, port,   name, g, n, i, f) {
     name = SN[s]
     g = gfind(s, "ports")
-    if (g) {
-        n = items(s, g)
-        if (n < 0) say("custom", name, "ports: not a plain list - left alone")
-        else for (i = 1; i <= n; i++) {
-            f = port_form(ITV[i], 9100)
-            if (f == "all") {
-                repl(ITL[i], pre_of(L[ITL[i]]) "- \"127.0.0.1:9100:9100\"")
-                say("migrated", name, "port 9100 is bound to 127.0.0.1 (it was open on every interface)")
-            } else if (f == "other") {
-                say("custom", name, "published port " ITV[i] " is not a known pattern - left alone")
-            }
+    if (!g) return
+    n = items(s, g)
+    if (n < 0) { say("custom", name, "ports: not a plain list - left alone"); return }
+    for (i = 1; i <= n; i++) {
+        f = port_form(ITV[i], port)
+        if (f == "all") {
+            repl(ITL[i], pre_of(L[ITL[i]]) "- \"127.0.0.1:" port ":" port "\"" comment_of(L[ITL[i]]))
+            say("migrated", name, "port " port " is bound to 127.0.0.1 (it was open on every interface)")
+        } else if (f == "other") {
+            say("custom", name, "published port " ITV[i] " is not a known pattern - left alone")
         }
     }
+}
+
+# nodeexp: loopback port, no privileged mode, the current flag name
+function rule_nodeexp(s,   name, n, i, v, il, pre, rx, flags_known, has_root, priv, gp, gc, gv, k, shape, old_flag, mig, would) {
+    name = SN[s]
+    rule_loopback(s, 9100)
 
     gp = gfind(s, "privileged")
     priv = (gp && GV[s, gp] == "true")
@@ -421,7 +566,7 @@ function rule_nodeexp(s,   name, g, n, i, v, f, il, pre, rx, flags_known, has_ro
             il = ITL[i]
             pre = pre_of(L[il])
             if (v == IGN) {
-                if (i == n) break
+                if (i == n) { say("custom", name, "the deprecated ignored-mount-points flag is the last item and has no pattern after it - left alone"); break }
                 rx = ITV[i + 1]
                 del(ITL[i + 1])
             } else {
@@ -473,11 +618,19 @@ function rule_nodeexp(s,   name, g, n, i, v, f, il, pre, rx, flags_known, has_ro
     }
 }
 
-# prometheus: Prometheus 3 has no console flags and refuses to start with them
+# prometheus: Prometheus 3 has no console flags and refuses to start with them. A service whose flags
+# cannot all be taken out is left exactly as it is (rule_image held the image of a floating tag back;
+# this reports an image that is already current)
 function rule_prometheus(s,   name, g, n, i, v, gone) {
     name = SN[s]
+    if (!(s in IMGOK)) return
+    if (prom_console_stuck(s)) {
+        say("custom", name, "the command has --web.console flags in a form this repo cannot edit, and " \
+            "Prometheus 3 refuses to start with them - take them out by hand")
+        return
+    }
     g = gfind(s, "command")
-    if (!g || !(s in IMGOK)) return
+    if (!g) return
     n = items(s, g)
     if (n < 0) return
     gone = 0
@@ -488,65 +641,187 @@ function rule_prometheus(s,   name, g, n, i, v, gone) {
     if (gone > 0) say("migrated", name, "removed the --web.console.* flags (gone in Prometheus 3)")
 }
 
-# unbound: the klutchell image's own block replaces the abandoned mvance one
-function rule_unbound(s,   name, g, n, i, v, shape, k, img, block, line) {
-    name = "unbound"
-    img = IMG[s]
-    if (repo_of(img) != repo_of(unbound_pin) && ST[name] == "old") {
-        UNBOUND_HELD = 1
-        if (!DO_UNBOUND) {
-            say("pending", name, "image " img " is moved to " unbound_pin " by update.sh's checked Unbound swap")
-            return
-        }
-        shape = 1
-        for (k = 1; k <= NG[s]; k++) {
-            if (GK[s, k] !~ /^(image|restart|healthcheck|volumes|logging|networks)$/) shape = 0
-        }
-        g = gfind(s, "restart")
-        if (g && GV[s, g] != "always" && GV[s, g] != "unless-stopped") shape = 0
-        g = gfind(s, "networks")
-        if (g) {
-            n = items(s, g)
-            if (n < 0) shape = 0
-            for (i = 1; i <= n; i++) if (ITV[i] != "back-tier") shape = 0
-        }
-        g = gfind(s, "volumes")
-        if (g) {
-            n = items(s, g)
-            if (n < 0) shape = 0
-            for (i = 1; i <= n; i++) {
-                v = ITV[i]
-                if (!(v == "/etc/localtime:/etc/localtime:ro" || v == "./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro")) shape = 0
+# What is wrong with the healthcheck of a klutchell Unbound, as faults (see add_fault). The image is distroless: a
+# shell form (CMD-SHELL, or a plain string, which Compose hands to a shell) can never run. And this build's drill
+# reads "-p 5335" only before "@127.0.0.1": in the reverse order it asks port 53 and the container shows
+# unhealthy while DNS works.
+function hc_faults(s,   g, i, line, t, ci, in_test, text, shell, v, n, w, pp, at, has_drill) {
+    g = gfind(s, "healthcheck")
+    if (!g) return
+    text = ""; shell = 0
+    if (GV[s, g] != "") {
+        text = GV[s, g]
+    } else {
+        ci = 0; in_test = 0
+        for (i = GL[s, g] + 1; i <= GE[s, g]; i++) {
+            line = L[i]
+            if (blank(line)) continue
+            if (!ci) ci = indent(line)
+            t = trim(line)
+            sub(/[ \t]+#.*$/, "", t)
+            if (indent(line) == ci && t ~ /^[A-Za-z_]+:/) {
+                in_test = starts(t, "test:")
+                if (in_test) {
+                    v = trim(substr(t, 6))
+                    if (v != "" && substr(v, 1, 1) != "[") shell = 1
+                    text = text " " v
+                }
+            } else if (in_test) {
+                text = text " " t
             }
         }
-        g = gfind(s, "healthcheck")
-        if (g) {
-            k = 0
-            for (i = GL[s, g] + 1; i <= GE[s, g]; i++) if (index(L[i], "drill") > 0) k = 1
-            if (!k) shape = 0
+    }
+    if (index(text, "CMD-SHELL") > 0) shell = 1
+    gsub(/\[/, " ", text); gsub(/\]/, " ", text); gsub(/,/, " ", text); gsub(/"/, " ", text); gsub(SQ, " ", text)
+    n = split(text, w, " ")
+    pp = 0; at = 0; has_drill = 0
+    for (i = 1; i <= n; i++) {
+        if (w[i] == "drill") has_drill = 1
+        if (!pp && starts(w[i], "-p")) pp = i
+        if (!at && starts(w[i], "@")) at = i
+    }
+    if (shell) add_fault("its healthcheck is a shell command (CMD-SHELL or a plain string) and this image has no shell, so it can never pass")
+    if (has_drill && at && (!pp || at < pp)) add_fault("its healthcheck does not put -p 5335 ahead of the server, so drill asks port 53 and the container shows unhealthy while DNS works")
+}
+
+function add_fault(text) {
+    NUF++
+    if (UF == "") UF = text
+    else UF = UF "; " text
+}
+
+# A ports: entry that publishes Unbound's 5335 on every interface (udp too, or the bare container port)
+function pub5335(v) {
+    sub(/\/udp$/, "", v)
+    if (v == "5335" || v == "5335/tcp") return 1
+    return (port_form(v, 5335) == "all")
+}
+
+# What is wrong with a klutchell Unbound's definition, into UF ("; " between the faults); returns how many. A
+# resolver that answers the whole network, a healthcheck that can never pass, or settings that are not the ones
+# its container loads (the image takes them from the ./unbound/custom.conf.d mount).
+function unbound_faults(s,   g, n, i, mounted) {
+    UF = ""; NUF = 0
+    g = gfind(s, "ports")
+    if (g) {
+        n = list_items(s, g)
+        for (i = 1; i <= n; i++) {
+            if (pub5335(ITV[i])) { add_fault("5335 is published on every interface (Unbound answers the whole network; it belongs inside Docker only)"); break }
         }
-        g = gfind(s, "logging")
-        if (g) {
-            if (!(GV[s, g] == "*logging" || (GV[s, g] == "" && logging_block_ok(GL[s, g] + 1, GE[s, g])))) shape = 0
+    }
+    hc_faults(s)
+    mounted = 0
+    g = gfind(s, "volumes")
+    if (g) {
+        n = list_items(s, g)
+        for (i = 1; i <= n; i++) if (index(ITV[i], "/etc/unbound/custom.conf.d") > 0) mounted = 1
+    }
+    if (!mounted) add_fault("./unbound/custom.conf.d is not mounted at /etc/unbound/custom.conf.d, so the settings update.sh checks are not the ones Unbound loads")
+    return NUF
+}
+
+# True when the Unbound service holds only what the template's definition (kl) or the old one's has: its keys,
+# restart policy, network, mounts, healthcheck and logging. kl: the klutchell image takes its settings from
+# ./unbound/custom.conf.d, which must be mounted (the checks run on that directory), the audit shim is the live
+# Pi's own leftover, and a published 5335 is the one extra it may carry - a fault unbound_faults names.
+function unbound_shape(s, kl,   shape, k, g, n, i, v, mounted, keys) {
+    shape = 1
+    keys = "^(image|restart|healthcheck|volumes|logging|networks)$"
+    if (kl) keys = "^(image|restart|healthcheck|volumes|logging|networks|ports)$"
+    for (k = 1; k <= NG[s]; k++) if (GK[s, k] !~ keys) shape = 0
+    g = gfind(s, "restart")
+    if (g && GV[s, g] != "always" && GV[s, g] != "unless-stopped") shape = 0
+    g = gfind(s, "networks")
+    if (g) {
+        n = items(s, g)
+        if (n < 0) shape = 0
+        for (i = 1; i <= n; i++) if (ITV[i] != "back-tier") shape = 0
+    }
+    mounted = 0
+    g = gfind(s, "volumes")
+    if (g) {
+        n = items(s, g)
+        if (n < 0) shape = 0
+        for (i = 1; i <= n; i++) {
+            v = ITV[i]
+            if (v == "/etc/localtime:/etc/localtime:ro") continue
+            if (!kl && v == "./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro") continue
+            if (kl && v == "./unbound/custom.conf.d:/etc/unbound/custom.conf.d:ro") { mounted = 1; continue }
+            if (kl && v == "./unbound/audit-shim.conf:/opt/unbound/etc/unbound/unbound.conf:ro") continue
+            shape = 0
         }
+    }
+    if (kl && !mounted) shape = 0
+    g = gfind(s, "ports")
+    if (g) {
+        n = list_items(s, g)
+        if (n < 0) shape = 0
+        for (i = 1; i <= n; i++) if (!pub5335(ITV[i])) shape = 0
+    }
+    g = gfind(s, "healthcheck")
+    if (g) {
+        k = 0
+        for (i = GL[s, g] + 1; i <= GE[s, g]; i++) if (index(L[i], "drill") > 0) k = 1
+        if (!k) shape = 0
+    }
+    g = gfind(s, "logging")
+    if (g) {
+        if (!(GV[s, g] == "*logging" || (GV[s, g] == "" && logging_block_ok(GL[s, g] + 1, GE[s, g])) || flow_logging_ok(GV[s, g]))) shape = 0
+    }
+    return shape
+}
+
+# The template's Unbound block in place of the service's own
+function replace_unbound(s, img, how,   block, line) {
+    block = ""
+    while ((getline line < unbound_src) > 0) {
+        if (block == "") block = line
+        else block = block "\n" line
+    }
+    close(unbound_src)
+    if (block == "") { say("custom", "unbound", "the template's Unbound block was not found - left alone"); return }
+    del_range(SH[s], SE[s])
+    add_before(SH[s], block)
+    say("migrated", "unbound", "image " img " -> " unbound_pin " (the template's definition replaces " how ")")
+}
+
+# unbound: the template's klutchell block replaces the abandoned mvance definition, and a klutchell definition on a
+# floating tag that has a fault (unbound_faults) - in the checked swap only (do_unbound), which verifies the result
+# and rolls back. A definition of any other shape is never guessed at: it is reported and its image stays, so the
+# swap is blocked before anything stops (a repinned image under a healthcheck that cannot pass would be rolled
+# back, and the rollback would wait on the same healthcheck: a DNS blip at every update). A pinned klutchell with
+# a fault is only reported: recreating it belongs to the swap, which a pinned image never enters.
+function rule_unbound(s,   name, g, n, i, img, kl, nf, shape, template) {
+    name = "unbound"
+    img = IMG[s]
+    kl = (repo_of(img) == repo_of(unbound_pin))
+    nf = 0
+    if (kl) nf = unbound_faults(s)
+    if (ST[name] == "old") {
+        template = "the old template's"
+        if (kl) template = "the template's"
+        shape = unbound_shape(s, kl)
         if (!shape) {
-            say("custom", name, "image " img " with a definition that is not the old template's - left alone (replace it by hand: unbound/ROLLBACK.txt)")
+            UNBOUND_HELD = 1
+            say("custom", name, "image " img " with a definition that is not " template " - left alone (replace it by hand: unbound/ROLLBACK.txt)")
             return
         }
-        block = ""
-        while ((getline line < unbound_src) > 0) {
-            if (block == "") block = line
-            else block = block "\n" line
+        if (kl && nf == 0) { rule_image(s); return }
+        UNBOUND_HELD = 1
+        if (!DO_UNBOUND) {
+            if (nf > 0) say("pending", name, "image " img " is moved to " unbound_pin " by update.sh's checked Unbound swap, which also replaces the definition: " UF)
+            else say("pending", name, "image " img " is moved to " unbound_pin " by update.sh's checked Unbound swap")
+            return
         }
-        close(unbound_src)
-        if (block == "") { say("custom", name, "the template's Unbound block was not found - left alone"); return }
-        del_range(SH[s], SE[s])
-        add_before(SH[s], block)
-        say("migrated", name, "image " img " -> " unbound_pin " (the template's definition replaces the old block)")
+        if (nf > 0) replace_unbound(s, img, "the block: " UF)
+        else replace_unbound(s, img, "the old block")
         return
     }
-    if (ST[name] == "old") { rule_image(s); return }
     if (ST[name] == "custom") { rule_image(s); return }
+    if (nf > 0) {
+        say("custom", name, "definition problem: " UF " - left alone, because fixing it recreates the resolver outside its checked sequence " \
+            "(replace the block with the unbound: service of docker-compose.security.yml, then recreate it and restart Pi-hole: unbound/ROLLBACK.txt)")
+    }
     g = gfind(s, "volumes")
     if (g) {
         n = items(s, g)
@@ -567,6 +842,7 @@ function rule_logging(s,   name, g, v) {
             return
         }
         if (v == "" && logging_block_ok(GL[s, g] + 1, GE[s, g])) return
+        if (flow_logging_ok(v)) return
         say("custom", name, "log options differ from json-file 10m x 3 - left alone")
         return
     }
@@ -593,16 +869,21 @@ function unbound_logging(s) {
     }
 }
 
-# The x-logging anchor: "ok" (exactly 10m x 3), "bad" (another x-logging, or an
-# anchor named like ours that says something else) or "none"
-function find_anchor(   i, j, last, first) {
+# The x-logging anchor: "ok" (exactly 10m x 3, written as a block, with flow-style options as on
+# the live Pi, or all as one flow mapping), "bad" (another x-logging, or an anchor named like ours
+# that says something else) or "none"
+function find_anchor(   i, j, last, v) {
     anchor = "none"
     for (i = 1; i <= nl; i++) {
         if (L[i] ~ /^x-logging:/) {
             last = nl
             for (j = i + 1; j <= nl; j++) if (L[j] ~ /^[^ #]/) { last = j - 1; break }
-            if (L[i] ~ /^x-logging:[ ]+&logging[ ]*(#.*)?$/ && logging_block_ok(i + 1, last)) anchor = "ok"
-            else anchor = "bad"
+            v = L[i]
+            if (v ~ /^x-logging:[ ]+&logging[ ]*(#.*)?$/ && logging_block_ok(i + 1, last)) anchor = "ok"
+            else if (v ~ /^x-logging:[ ]+&logging[ ]+[{]/) {
+                sub(/^x-logging:[ ]+&logging[ ]+/, "", v)
+                anchor = (flow_logging_ok(scalar(v)) && block_empty(i + 1, last)) ? "ok" : "bad"
+            } else anchor = "bad"
             return
         }
     }
@@ -661,6 +942,7 @@ END {
         if (SN[s] == "ping") rule_expose(s, 9115)
         else if (SN[s] == "speedtest") rule_expose(s, 9798)
         else if (SN[s] == "nodeexp") rule_nodeexp(s)
+        else if (SN[s] == "pihole-exporter") rule_loopback(s, 9617)
         else if (SN[s] == "prometheus") rule_prometheus(s)
         if (SN[s] in MANAGED) {
             if (SN[s] != "unbound") rule_logging(s)
@@ -727,7 +1009,8 @@ _dsm_transform() {
 
     while IFS=$'\t' read -r svc image; do
         [[ -n "${svc}" ]] || continue
-        # ntopng is built on the Pi and never rewritten
+        # ntopng's image is built on the Pi: it is never judged or repinned here (its logging block is
+        # still edited by the log-limit rule, which reads the service name, not this list)
         [[ "${svc}" != "ntopng" ]] || continue
         pinned="$(ds_stack_image "${svc}")" || continue
         state="$(ds_image_state "${svc}" "${image}")"
@@ -789,7 +1072,7 @@ ds_migrate_compose() {
                     _dsh_info "${label}: ${svc}: ${msg}"
                 fi
                 ;;
-            custom | layout)
+            custom | layout | held)
                 DSM_LEFT_ALONE=$((DSM_LEFT_ALONE + 1))
                 _dsh_warn "${label}: ${svc}: ${msg}"
                 ;;
@@ -815,4 +1098,25 @@ ds_migrate_compose() {
 # Monitoring stack (~/internet-monitoring) without the Unbound swap
 ds_migrate_monitoring() {
     ds_migrate_compose "$(ds_monitoring_dir)" "internet-monitoring" "$@"
+}
+
+#-------------------------------------------------------------------------------
+# Function: ds_migration_held_services <dir>
+# Prints, one per line, the services of <dir>/docker-compose.yml whose image the
+# migration holds back (kind "held"): their definition cannot move to the newer
+# image, so no newer image may be pulled under them - Compose would recreate the
+# service on it at the next "up". Reads only; prints nothing for a file it
+# cannot read.
+#-------------------------------------------------------------------------------
+ds_migration_held_services() {
+    local compose="$1/docker-compose.yml" tmp kind svc
+    [[ -f "${compose}" ]] || return 0
+    tmp="$(mktemp)" || return 0
+    while IFS=$'\t' read -r kind svc _; do
+        if [[ "${kind}" == "held" ]]; then
+            printf '%s\n' "${svc}"
+        fi
+    done < <(_dsm_transform "${compose}" "${tmp}" 0)
+    rm -f "${tmp}"
+    return 0
 }

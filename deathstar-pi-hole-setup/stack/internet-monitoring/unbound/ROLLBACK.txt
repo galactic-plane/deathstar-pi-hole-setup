@@ -84,20 +84,40 @@ Going back to the old image (mvance/unbound-rpi:1.22.0)
 -------------------------------------------------------
 Only for a Pi that was UPGRADED by update.sh and where the new resolver
 misbehaves. Everything it needs was kept on purpose and is still on the Pi:
-  - the old image (cleanup_docker never removes it):
+  - the old image. The cleanup at the end of update.sh keeps it: any
+    mvance/unbound-rpi image is kept, and so is whichever image the swap
+    replaced, whose name is written to ~/internet-monitoring/unbound/replaced-image
+    (a floating klutchell/unbound tag that was moved to the pinned one is kept
+    the same way):
       docker image ls mvance/unbound-rpi
+      cat ~/internet-monitoring/unbound/replaced-image
   - the old settings, which nothing reads while the new image runs:
       ~/internet-monitoring/unbound/unbound.conf
   - the compose file as it was before the swap:
       ~/internet-monitoring/docker-compose.yml.bak.<timestamp>
       (docker-compose.override.yml.bak.<timestamp> when the override defined
-      Unbound). Use the newest backup that still names the old image: it is the
-      file as it was just before the swap, so it keeps every other change the
-      update made. The last line of this lists it:
+      Unbound). Use the newest backup that still names the old image. The last
+      line of this lists it:
       grep -l 'image: mvance/unbound-rpi' ~/internet-monitoring/docker-compose*.yml.bak.*
 update.sh prints the whole rollback as one line at the end of the swap, with the
 real backup name. If it already rolled itself back ("the old resolver runs
 again"), there is nothing to do.
+
+What that backup keeps depends on the update method, because the swap runs at a
+different point in each:
+  - Docker Compose method (option 1): the pass that brings the other definitions
+    forward (log limits, contained ports) runs BEFORE the swap, so the backup
+    keeps those changes. Restoring it puts back the old Unbound and nothing else.
+  - Ansible playbook method (option 2): the swap runs BEFORE the playbook, so the
+    backup is the file as it stood before the update began. It holds nothing the
+    playbook or the hardening pass wrote afterwards: restoring it puts back the
+    whole old file, and the next playbook run rewrites it again. Pick it with the
+    grep above, not by age: when hardening had to rewrite the file the playbook
+    wrote, the NEWEST docker-compose.yml.bak.* is a copy of that file, and it
+    never names the old image. (A base that defines any of the five security
+    services by hand is not updated by the playbook at all: update.sh refuses
+    that method, because the playbook would replace the file and the services
+    in it.)
 
   cd ~/internet-monitoring
   # 1. Put the old definition back. This is your exact old file:

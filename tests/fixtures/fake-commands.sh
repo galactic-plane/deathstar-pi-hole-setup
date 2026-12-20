@@ -6,7 +6,7 @@
 #              the repo's code against. It is reached through symlinks named
 #              after the command (t_fake_commands in tests/lib/harness.sh) and
 #              acts as that command: ufw, systemctl, sshd, journalctl, crontab,
-#              passwd, loginctl, getent, dpkg-query, apt-get, sudo, pgrep,
+#              passwd, loginctl, getent, dpkg-query, apt-get, sudo, pgrep, ps,
 #              vcgencmd, smartctl, nvme, rpi-eeprom-update, systemd-analyze and
 #              docker.
 #
@@ -45,7 +45,12 @@ state_val() {
 }
 
 # ufw as far as the repo's code uses it. The rules live in FAKE_STATE/ufw.rules in the
-# "ufw show added" notation; "ufw status" prints FAKE_STATE/ufw.status.
+# "ufw show added" notation. "ufw status" prints FAKE_STATE/ufw.status, which "enable"
+# sets to active and "reset" and "disable" to inactive, as the real ufw does (a file
+# "ufw.stayoff" makes enable succeed without turning it on). Reset, enable and disable
+# are also appended to ufw.events. Each line of FAKE_STATE/ufw.fail is a glob matched
+# against the arguments (without --force, joined by spaces): a call that matches prints
+# an error, exits 1 and changes nothing, like ufw refusing a rule or the firewall.
 fake_ufw() {
     local rules="${S}/ufw.rules" a line bare want tmp
     local -a args=()
@@ -56,6 +61,19 @@ fake_ufw() {
         fi
     done
     set -- "${args[@]+"${args[@]}"}"
+    if [[ -f "${S}/ufw.fail" ]]; then
+        while IFS= read -r want; do
+            [[ -n "${want}" ]] || continue
+            # shellcheck disable=SC2254  # the line is a glob on purpose
+            case "$*" in
+                ${want})
+                    echo "ERROR: fake ufw refuses: $*" >&2
+                    exit 1
+                    ;;
+                *) ;;
+            esac
+        done <"${S}/ufw.fail"
+    fi
     case "${1:-}" in
         show)
             if [[ "${2:-}" == "added" ]]; then
@@ -72,9 +90,20 @@ fake_ufw() {
             ;;
         reset)
             : >"${rules}"
+            echo "Status: inactive" >"${S}/ufw.status"
             echo reset >>"${S}/ufw.events"
             ;;
-        default | enable | disable) ;;
+        enable)
+            if [[ ! -f "${S}/ufw.stayoff" ]]; then
+                echo "Status: active" >"${S}/ufw.status"
+            fi
+            echo enable >>"${S}/ufw.events"
+            ;;
+        disable)
+            echo "Status: inactive" >"${S}/ufw.status"
+            echo disable >>"${S}/ufw.events"
+            ;;
+        default) ;;
         delete)
             shift
             want="ufw $*"
@@ -114,7 +143,8 @@ fake_ufw() {
 }
 
 # is-enabled and is-active print their answer and exit non-zero for anything
-# but enabled / active, as systemctl does
+# but enabled / active, as systemctl does. FAKE_STATE/fail.disable makes every
+# disable fail, and FAKE_STATE/fail.enable.<unit> makes enabling that unit fail.
 fake_systemctl() {
     local sub="${1:-}" f unit v
     shift || true
@@ -146,6 +176,11 @@ fake_systemctl() {
             echo disabled >"${S}/enabled.${unit}"
             echo inactive >"${S}/active.${unit}"
             if [[ -f "${S}/fail.disable" ]]; then
+                exit 1
+            fi
+            ;;
+        enable)
+            if [[ -f "${S}/fail.enable.${1:-}" ]]; then
                 exit 1
             fi
             ;;
@@ -310,8 +345,9 @@ fake_apt_get() {
     esac
 }
 
-# sudo -n <command>: runs the command as the caller. FAKE_STATE/sudo.deny makes
-# it fail the way a password prompt does under -n.
+# sudo -n <command>: runs the command as the caller, marked as run by root
+# (FAKE_AS_ROOT=1, which the root-only fakes look for). FAKE_STATE/sudo.deny
+# makes it fail the way a password prompt does under -n.
 fake_sudo() {
     if [[ -f "${S}/sudo.deny" ]]; then
         echo "sudo: a password is required" >&2
@@ -320,15 +356,30 @@ fake_sudo() {
     while [[ "${1:-}" == -* ]]; do
         shift
     done
-    exec "$@"
+    FAKE_AS_ROOT=1 exec "$@"
 }
 
 fake_pgrep() {
     [[ "${1:-}" == "-x" && -f "${S}/proc.${2:-}" ]]
 }
 
+# ps -ww -eo pid=,comm=,args=: the table in FAKE_STATE/ps.out, one process per line
+# (pid, command name, arguments); fails without it, as a missing ps would
+fake_ps() {
+    state_cat ps.out || exit 1
+}
+
+# vcgencmd reads /dev/vcio, which is root-only on the live Pi: a bare call by the audit's user
+# fails the way the real one does (nothing on stdout, status 1) and only a call made as root
+# answers. A call is made as root when FAKE_AS_ROOT=1 is set (the fake sudo sets it, and so does a
+# suite's stand-in for run_root). FAKE_STATE/vcgencmd.open makes the device readable by everyone, as
+# it is for a user in the video group.
 fake_vcgencmd() {
     local flags
+    if [[ "${FAKE_AS_ROOT:-}" != "1" && ! -f "${S}/vcgencmd.open" ]]; then
+        echo "fake vcgencmd: /dev/vcio is root-only: permission denied" >&2
+        exit 1
+    fi
     if [[ "${1:-}" == "get_throttled" ]]; then
         flags=$(state_val throttled 0x0)
         echo "throttled=${flags}"
@@ -421,6 +472,7 @@ case "${cmd}" in
     apt-get) fake_apt_get "$@" ;;
     sudo) fake_sudo "$@" ;;
     pgrep) fake_pgrep "$@" ;;
+    ps) fake_ps "$@" ;;
     vcgencmd) fake_vcgencmd "$@" ;;
     smartctl) fake_smartctl "$@" ;;
     nvme) fake_nvme "$@" ;;

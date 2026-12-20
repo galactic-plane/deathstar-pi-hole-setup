@@ -3,10 +3,10 @@
 # File: connect_to_pi.sh
 # Project: Death Star Pi-hole Setup
 # Description: SSH connection script for quick access to R2-D2's Death Star Core System
-#              Provides interactive SSH access with connection testing and failover
+#              Provides interactive SSH access with connection testing
 #
 # Development Environment:
-#   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
+#   Host: runs from your own computer, not the Pi (the owner's are Windows 11 and Omarchy/Arch)
 #   Shell: bash
 #   Dependencies: ssh, config_loader.sh
 #
@@ -108,7 +108,6 @@ get_pi_config() {
             print_error "❌ Pi IP address not configured!"
             print_error "Set DEATHSTAR_PI_HOST in .env (copy .env.example), or update config.json:"
             print_error "  \"network\" -> \"pi\" -> \"default_ip\""
-            print_error "Or provide it as a command line argument: $0 username ip-address"
             return 1
         fi
         
@@ -285,8 +284,8 @@ test_ssh() {
         
         echo
         print_warning "🔒 REQUIRED: SSH key authentication is mandatory for Death Star setup"
-        echo -e "${YELLOW}The Death Star Pi setup includes security hardening that disables SSH password authentication.${NC}"
-        echo -e "${YELLOW}SSH keys are required for secure access and automated deployment.${NC}"
+        echo -e "${YELLOW}These tools log in with an SSH key only (no password prompts), so a key has to be set up first.${NC}"
+        echo -e "${YELLOW}The Pi's hardening turns key login on; it leaves password login as you set it.${NC}"
         echo
         
         # Check if SSH keys exist
@@ -324,7 +323,7 @@ test_ssh() {
         else
             print_error "❌ Cannot proceed without SSH key authentication"
             echo -e "${RED}SSH keys are mandatory for Death Star Pi setup!${NC}"
-            echo -e "${YELLOW}The setup process configures security hardening that requires key-based authentication.${NC}"
+            echo -e "${YELLOW}Without a key these tools stop here: they do not fall back to a password login.${NC}"
             return 1
         fi
     fi
@@ -536,7 +535,7 @@ show_connection_info() {
     echo
     echo -e "${BLUE}💡 Useful Commands on Pi:${NC}"
     echo -e "  ${CYAN}Status check:${NC}   ./status.sh"
-    echo -e "  ${CYAN}Auto-fix:${NC}       ./status.sh --fix"
+    echo -e "  ${CYAN}Audit:${NC}          ./pi-audit.sh"
     echo -e "  ${CYAN}Setup services:${NC} ./setup.sh"
     echo -e "  ${CYAN}Update services:${NC} ./update.sh"
     echo -e "  ${CYAN}Remove services:${NC} ./remove.sh"

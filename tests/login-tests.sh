@@ -37,9 +37,10 @@ export FAKE_STATE="${T_TMP}/env/state"
 t_fake_commands ufw systemctl sshd journalctl crontab passwd loginctl getent dpkg-query apt-get
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
-# no terminal unless a test says there is one
+# no terminal unless a test says there is one (TTY_ON=1)
+TTY_ON=0
 # shellcheck disable=SC2317  # called by the library under test
-_dsy_have_tty() { return 1; }
+_dsy_have_tty() { [[ "${TTY_ON}" == 1 ]]; }
 
 new_env() {
     rm -rf "${T_TMP}/env"
@@ -251,8 +252,7 @@ t_ok "the fix is printed" out_has "enable-linger tester"
 #===============================================================================
 t_section "at a terminal"
 #===============================================================================
-# shellcheck disable=SC2317  # called by the library under test
-_dsy_have_tty() { return 0; }
+TTY_ON=1
 new_env
 mk_all_good
 ds_sys_autologin_offer <<<"n" >"${T_TMP}/out" 2>&1
@@ -287,7 +287,73 @@ mk_keys
 echo NP >"${FAKE_STATE}/passwd.status"
 ds_sys_autologin_offer <<<$'y\ny' >"${T_TMP}/out" 2>&1
 t_ok "no password: a terminal does not override it" test -f "${DROPIN}"
-_dsy_have_tty() { return 1; }
+
+# Any answer that starts with n declines the removal question, not only a bare n
+for answer in no No NO nope; do
+    new_env
+    mk_all_good
+    ds_sys_autologin_offer <<<"${answer}" >"${T_TMP}/out" 2>&1
+    t_ok "\"${answer}\" to the removal question keeps it" test -f "${DROPIN}"
+    t_not "\"${answer}\" leaves linger alone" test -f "${ORDER}"
+    t_ok "\"${answer}\" says how to be offered it again" out_has "Run ./setup.sh again"
+done
+for answer in y yes Yes YES ""; do
+    new_env
+    mk_all_good
+    ds_sys_autologin_offer <<<"${answer}" >"${T_TMP}/out" 2>&1
+    t_not "\"${answer}\" to the removal question removes it" test -f "${DROPIN}"
+done
+
+# The same for the confirmation that a key login worked: y and yes confirm, anything else does not
+for answer in y yes Yes YES; do
+    new_env
+    mk_autologin
+    mk_keys
+    printf '%s\ny\n' "${answer}" | ds_sys_autologin_offer >"${T_TMP}/out" 2>&1
+    t_not "\"${answer}\" confirms the key login: the autologin goes" test -f "${DROPIN}"
+    t_not "\"${answer}\" leaves no blocker" out_has "not confirmed"
+done
+for answer in n no "" maybe; do
+    new_env
+    mk_autologin
+    mk_keys
+    printf '%s\ny\n' "${answer}" | ds_sys_autologin_offer >"${T_TMP}/out" 2>&1
+    t_ok "\"${answer}\" does not confirm the key login: the autologin stays" test -f "${DROPIN}"
+    t_ok "\"${answer}\" says so" out_has "not confirmed"
+done
+TTY_ON=0
+
+#===============================================================================
+t_section "the offer can be made again after a decline or a blocker"
+#===============================================================================
+# setup.sh makes the offer on every run. Each run is independent: nothing a decline or a blocker leaves
+# behind may stop the next one from removing the autologin.
+new_env
+mk_autologin
+mk_keys
+echo NP >"${FAKE_STATE}/passwd.status"
+DS_REMOVE_AUTOLOGIN=yes offer
+t_ok "run 1: no password, so a blocker: kept" test -f "${DROPIN}"
+t_ok "run 1: tells the user to run setup again" out_has "remove it: sudo rm"
+echo P >"${FAKE_STATE}/passwd.status"
+: >"${FAKE_STATE}/keylogin"
+DS_REMOVE_AUTOLOGIN=yes offer
+t_eq "run 2: succeeds" "${rc}" 0
+t_not "run 2: DS_REMOVE_AUTOLOGIN=yes now removes it" test -f "${DROPIN}"
+new_env
+mk_all_good
+DS_REMOVE_AUTOLOGIN=no offer
+t_ok "run 1: declined by variable: kept" test -f "${DROPIN}"
+DS_REMOVE_AUTOLOGIN=yes offer
+t_not "run 2: DS_REMOVE_AUTOLOGIN=yes later removes it" test -f "${DROPIN}"
+new_env
+mk_all_good
+TTY_ON=1
+ds_sys_autologin_offer <<<"no" >"${T_TMP}/out" 2>&1
+t_ok "run 1: declined at the terminal: kept" test -f "${DROPIN}"
+ds_sys_autologin_offer <<<"yes" >"${T_TMP}/out" 2>&1
+t_not "run 2: accepted at the terminal: removed" test -f "${DROPIN}"
+TTY_ON=0
 
 #===============================================================================
 t_section "update.sh never touches login or Raspberry Pi Connect"

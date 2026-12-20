@@ -19,8 +19,9 @@
 #===============================================================================
 
 # T_NAME, T_TMP and T_PI belong to lib/harness.sh and DS_SYS_PROBLEMS to the library under
-# test; the command substitutions in the assertions are compared, never checked
-# shellcheck disable=SC2034,SC2154,SC2312
+# test; the command substitutions in the assertions are compared, never checked. The cp, cat and
+# mv functions that make a command fail inside a subshell are called by the library, not here
+# shellcheck disable=SC2034,SC2154,SC2312,SC2317
 
 T_NAME="system"
 # shellcheck disable=SC1091
@@ -81,6 +82,8 @@ t_ok "the drop-in says SystemMaxUse=500M" grep -qx 'SystemMaxUse=500M' "${JD}/99
 t_ok "the drop-in says MaxRetentionSec=30day" grep -qx 'MaxRetentionSec=30day' "${JD}/99-persistent.conf"
 t_not "the old clean.conf (it would win over the drop-in) is retired" test -f "${JD}/clean.conf"
 t_ok "the old clean.conf is kept as a backup" files_like "${JD}/clean.conf.bak.*"
+t_has "the way back to the old limits names the retired clean.conf" "${out}" "sudo mv ${JD}/clean.conf.bak."
+t_has "and the drop-in to remove" "${out}" "sudo rm /etc/systemd/journald.conf.d/99-persistent.conf"
 t_eq "the effective Storage after" "$(ds_sys_journal_effective Storage)" "persistent"
 t_eq "the effective SystemMaxUse after" "$(ds_sys_journal_effective SystemMaxUse)" "500M"
 t_eq "the effective MaxRetentionSec after" "$(ds_sys_journal_effective MaxRetentionSec)" "30day"
@@ -91,6 +94,22 @@ out="$(ds_sys_journal_apply 2>&1)"
 t_eq "a second run succeeds" "$?" 0
 t_eq "a second run restarts and flushes nothing" "$(events)" ""
 t_has "a second run says it is already persistent" "${out}" "already persistent"
+
+t_section "persistent journal: a clean.conf that cannot be retired is reported"
+# journald reads clean.conf after 99-persistent.conf, so its 100M / 7 day limits would win silently
+new_env
+JD="${DS_SYS_ROOT}/etc/systemd/journald.conf.d"
+printf '[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=50M\nMaxRetentionSec=7day\n' >"${JD}/clean.conf"
+(
+    mv() { return 1; }
+    ds_sys_journal_apply >"${T_TMP}/out" 2>&1
+    echo "rc=$?" >"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
+)
+t_ok "clean.conf is still there" test -f "${JD}/clean.conf"
+t_eq "the journal step still succeeds (the drop-in was written)" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 0
+t_eq "a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+t_has "and the user is told, with the command" "$(<"${T_TMP}/out")" "Could not retire the old"
 
 t_section "persistent journal: a clean.conf the user edited is only reported"
 new_env
@@ -156,6 +175,40 @@ rm -f "${DS_SYS_ROOT}/etc/ssh/sshd_config"
 ds_sys_ssh_hardening_apply >/dev/null 2>&1
 t_eq "apply succeeds" "$?" 0
 t_not "no drop-in is written" test -f "${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
+
+t_section "ssh: a drop-in that cannot be backed up is not replaced"
+# Without the backup there is nothing to put back when sshd rejects the new file, and the old
+# one would be deleted. cp fails here the way a full disk or a read-only directory makes it fail.
+new_env
+SSHD_DROPIN="${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
+printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+cp "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
+(
+    cp() { return 1; }
+    ds_sys_ssh_hardening_apply >"${T_TMP}/out" 2>&1
+    echo "rc=$?" >"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
+)
+t_eq "a failed backup: apply fails" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 1
+t_ok "the drop-in is exactly as it was" cmp -s "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
+t_eq "sshd was not asked to test or reload anything" "$(events)" ""
+t_eq "a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+t_has "and it says why" "$(<"${T_TMP}/out")" "Could not back up the existing"
+new_env
+printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+: >"${FAKE_STATE}/sshd.reject"
+(
+    cp() { return 1; }
+    ds_sys_ssh_hardening_apply >/dev/null 2>&1
+)
+t_ok "a failed backup and a rejection: the user's drop-in is not deleted" cmp -s "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
+# the same with a working backup: sshd rejects, the previous file is put back
+new_env
+printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+: >"${FAKE_STATE}/sshd.reject"
+ds_sys_ssh_hardening_apply >/dev/null 2>&1
+t_eq "a rejection with a backup: apply fails" "$?" 1
+t_ok "a rejection with a backup: the previous drop-in is back" cmp -s "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
 
 #===============================================================================
 t_section "daemon.json: the default log limits"
@@ -225,6 +278,51 @@ DJ="${DS_SYS_ROOT}/etc/docker/daemon.json"
 ds_sys_docker_defaults_merge >/dev/null 2>&1
 t_eq "an empty file: succeeds" "$?" 0
 t_eq "an empty file: filled in" "$(json_get "${DJ}" 'd["log-driver"]')" "json-file"
+
+t_section "daemon.json: a file that cannot be read or backed up is left alone"
+# An unreadable file is not an empty one: merged into "{}" it would be replaced by the two defaults and
+# lose every other setting (dns, data-root, mirrors). The read fails once, the way a sudo that is
+# refused for a moment does, and works afterwards.
+new_env
+DJ="${DS_SYS_ROOT}/etc/docker/daemon.json"
+printf '{\n  "dns": ["9.9.9.9"],\n  "data-root": "/srv/docker"\n}\n' >"${DJ}"
+cp "${DJ}" "${T_TMP}/daemon.orig"
+(
+    cat() {
+        if [[ ! -e "${T_TMP}/cat.failed" ]]; then
+            : >"${T_TMP}/cat.failed"
+            return 1
+        fi
+        command cat "$@"
+    }
+    ds_sys_docker_defaults_merge >"${T_TMP}/out" 2>&1
+    echo "rc=$?" >"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
+)
+rm -f "${T_TMP}/cat.failed"
+t_eq "a failed read: the merge fails" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 1
+t_ok "a failed read: the file is exactly as it was" cmp -s "${DJ}" "${T_TMP}/daemon.orig"
+t_eq "a failed read: a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+t_has "a failed read: it says it could not read it" "$(<"${T_TMP}/out")" "Could not read"
+t_not "a failed read: no backup is made of a file that was not read" files_like "${DJ}.bak.*"
+
+new_env
+DJ="${DS_SYS_ROOT}/etc/docker/daemon.json"
+printf '{\n  "dns": ["9.9.9.9"],\n  "data-root": "/srv/docker"\n}\n' >"${DJ}"
+cp "${DJ}" "${T_TMP}/daemon.orig"
+(
+    cp() { return 1; }
+    ds_sys_docker_defaults_merge >"${T_TMP}/out" 2>&1
+    echo "rc=$?" >"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
+)
+t_eq "a failed backup: the merge fails" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 1
+t_ok "a failed backup: the file is exactly as it was" cmp -s "${DJ}" "${T_TMP}/daemon.orig"
+t_eq "a failed backup: a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+t_has "a failed backup: it says why" "$(<"${T_TMP}/out")" "Could not back up"
+ds_sys_docker_defaults_merge >/dev/null 2>&1
+t_eq "and once the backup works the merge goes through" "$(json_get "${DJ}" 'd["log-opts"]["max-size"]')" "10m"
+t_eq "keeping the other settings" "$(json_get "${DJ}" 'd["data-root"]')" "/srv/docker"
 
 #===============================================================================
 t_section "ModemManager"

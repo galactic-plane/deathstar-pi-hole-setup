@@ -177,6 +177,74 @@ ds_sys_suricata_upkeep >/dev/null 2>&1
 t_eq "the rotation job is not duplicated" "$(count_in_crontab rotate-suricata-logs)" 1
 t_ok "the rules job is added" grep -q 'suricata-update' "${FAKE_STATE}/crontab"
 
+t_section "a rotation script already at the install path is made right before cron points at it"
+# Installed by an earlier setup, copied by hand, or the user's own: it is kept, but the job runs it directly
+# and 04:30 would otherwise do nothing (not executable) or leave stats.log to grow (not listed)
+new_env
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+printf '%s\n' '#!/bin/bash' 'for f in eve.json fast.log suricata.log; do echo "$f"; done' >"${ROT}"
+chmod 644 "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_eq "it succeeds" "$?" 0
+t_eq "and records no problem" "${#DS_SYS_PROBLEMS[@]}" 0
+t_ok "stats.log is added to the script's list" grep -q 'suricata.log stats.log; do' "${ROT}"
+t_ok "the user's script was backed up first" files_like "${ROT}.bak.*"
+t_ok "it is made executable" test -x "${ROT}"
+t_ok "it still parses" bash -n "${ROT}"
+t_ok "the rotation job is added for it" grep -qxF "30 4 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
+t_ok "the change is reported" grep -q 'Made .* executable' "${T_TMP}/out"
+rm -f "${ROT}".bak.*
+cp "${ROT}" "${T_TMP}/rot.after"
+: >"${FAKE_STATE}/calls.log"
+ds_sys_suricata_upkeep >/dev/null 2>&1
+t_ok "a second run leaves the script alone" cmp -s "${ROT}" "${T_TMP}/rot.after"
+t_not "and makes no new backup" files_like "${ROT}.bak.*"
+t_eq "and does not write the crontab" "$(cron_writes)" 0
+
+new_env
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+cp "${SHIPPED_ROTATION}" "${ROT}"
+chmod 644 "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_ok "a current script that is not executable is made executable" test -x "${ROT}"
+t_ok "and is otherwise untouched" cmp -s "${ROT}" "${SHIPPED_ROTATION}"
+t_not "with no backup" files_like "${ROT}.bak.*"
+t_ok "and the job is added" grep -qF "'${ROT}'" "${FAKE_STATE}/crontab"
+
+new_env
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+printf '%s\n' '#!/bin/bash' 'echo rotate' >"${ROT}"
+chmod 644 "${ROT}"
+(
+    chmod() { return 1; }
+    ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+    echo "rc=$?" >"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
+)
+t_eq "a script that cannot be made executable: the upkeep needs attention" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 1
+t_not "no job is added for a script cron could not run" grep -qF "rotate-suricata-logs" "${FAKE_STATE}/crontab"
+t_ok "and the by-hand fix is printed" grep -q "chmod +x" "${T_TMP}/out"
+t_eq "and a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+
+new_env
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+mkdir -p "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_eq "something that is not a file at the path: the upkeep needs attention" "$?" 1
+t_not "no job is added for it" grep -qF "rotate-suricata-logs" "${FAKE_STATE}/crontab"
+t_ok "the other job is still added" grep -q 'suricata-update' "${FAKE_STATE}/crontab"
+
+new_env
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+printf '%s\n' '#!/usr/bin/env python3' 'for f in ["eve.json", "fast.log", "suricata.log"]: pass' >"${ROT}"
+chmod 755 "${ROT}"
+cp "${ROT}" "${T_TMP}/rot.python"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_eq "a script that is not shell and misses stats.log: needs attention" "$?" 1
+t_ok "it is left as it was" cmp -s "${ROT}" "${T_TMP}/rot.python"
+t_ok "a problem is recorded" test "${#DS_SYS_PROBLEMS[@]}" -ge 1
+t_ok "and the job is still added, so the logs it does rotate are rotated" grep -qF "'${ROT}'" "${FAKE_STATE}/crontab"
+
 t_section "comments do not count"
 new_env
 printf '%s\n' '# 0 4 * * * suricata-update' '# 30 4 * * * rotate-suricata-logs.sh' >"${FAKE_STATE}/crontab"
@@ -212,6 +280,34 @@ printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
 printf 'services:\n  suricata:\n    image: jasonish/suricata:8.0.9\n' >"${MON}/docker-compose.override.yml"
 ds_sys_suricata_upkeep >/dev/null 2>&1
 t_eq "a Suricata in the override counts" "$(cron_jobs)" 2
+
+t_section "Suricata is found whatever the indentation of the compose file"
+# a hand-written file is not always indented by two spaces; the first service under services: sets the width
+for shape in "four spaces|services:\n    prometheus:\n        image: x\n    suricata:\n        image: y\n" \
+    "three spaces|services:\n   suricata:\n      image: y\n" \
+    "quoted key|services:\n  \"suricata\":\n    image: y\n" \
+    "a comment after services:|services:   # the stack\n  prometheus:\n    image: x\n  suricata:\n    image: y\n" \
+    "blank lines and a comment first|\n# stack\nservices:\n\n  # the monitor\n  prometheus:\n    image: x\n  suricata:\n    image: y\n" \
+    "windows line endings|services:\r\n  suricata:\r\n    image: y\r\n"; do
+    new_env
+    printf '%b' "${shape#*|}" >"${MON}/docker-compose.yml"
+    ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+    t_eq "${shape%%|*}: the two jobs are added" "$(cron_jobs)" 2
+done
+new_env
+printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
+printf 'services:\n    suricata:\n        image: y\n' >"${MON}/docker-compose.override.yml"
+ds_sys_suricata_upkeep >/dev/null 2>&1
+t_eq "an override indented by four spaces counts" "$(cron_jobs)" 2
+for shape in "a key of that name inside another service|services:\n  prometheus:\n    suricata:\n      image: y\n" \
+    "a top-level volume of that name|services:\n  prometheus:\n    image: x\nvolumes:\n  suricata:\n" \
+    "a longer name|services:\n  suricata-x:\n    image: y\n" \
+    "a commented-out service|services:\n  prometheus:\n    image: x\n  # suricata:\n"; do
+    new_env
+    printf '%b' "${shape#*|}" >"${MON}/docker-compose.yml"
+    ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+    t_not "${shape%%|*}: is not the Suricata service, so no crontab is written" test -f "${FAKE_STATE}/crontab"
+done
 
 t_section "a path with a % is refused (cron would read it as a newline)"
 new_env
@@ -418,5 +514,85 @@ t_ok "the by-hand fix is printed" grep -q 'by hand' "${T_TMP}/out"
     echo "rc=$?" >"${T_TMP}/res"
 )
 t_eq "the upkeep reports it as a step that needs attention" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 1
+
+#===============================================================================
+t_section "update.sh: an install that gets Suricata from the monitoring update is scheduled in the same run"
+#===============================================================================
+# The hardening pass runs before the update and, on an install from before the security stack, finds no
+# Suricata: the update is what adds it. update_monitoring_stack is cut out of update.sh (which runs main
+# unconditionally) and its collaborators are mocks; ds_update_monitoring_stack writes the override that
+# the real one renders. STACK_FAILS=yes makes the update report a failure after it added Suricata.
+update_stack() {
+    (
+        print_status() { echo "STATUS: $*"; }
+        print_success() { echo "OK: $*"; }
+        print_warning() { echo "WARN: $*"; }
+        check_directory() { [[ -d "$1" ]]; }
+        ds_security_problems_text() { echo "the update said so"; }
+        note_unbound_swap_outcome() { :; }
+        ds_unbound_recreated_hint() { return 1; }
+        ds_update_monitoring_stack() {
+            if [[ "${ADD_SURICATA:-yes}" == "yes" ]]; then
+                printf 'services:\n  suricata:\n    image: jasonish/suricata:8.0.9\n' >"${MON}/docker-compose.override.yml"
+            fi
+            [[ "${STACK_FAILS:-no}" != "yes" ]]
+        }
+        CONFIG_DIR="${HOME}"
+        UPDATE_ATTENTION=()
+        # shellcheck disable=SC1090
+        source <(sed -n '/^add_attention() {/,/^}/p;/^schedule_suricata_upkeep() {/,/^}/p;/^update_monitoring_stack() {/,/^}/p' "${T_PI}/update.sh")
+        update_monitoring_stack
+        echo "RC=$?"
+        printf 'ATTENTION: %s\n' "${UPDATE_ATTENTION[@]+"${UPDATE_ATTENTION[@]}"}"
+    ) 2>&1
+}
+
+new_env
+printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_has "the hardening pass finds no Suricata on the older install" "$(<"${T_TMP}/out")" "not part of this install"
+t_eq "and schedules nothing" "$(cron_jobs)" 0
+out="$(ADD_SURICATA=yes update_stack)"
+t_has "the update succeeds" "${out}" "RC=0"
+t_has "and says Suricata is new" "${out}" "Suricata is new on this install"
+t_eq "the same run adds both jobs" "$(cron_jobs)" 2
+t_ok "the rotation script is installed for them" test -x "${MON}/suricata/rotate-suricata-logs.sh"
+t_lacks "nothing is left for the next run" "${out}" "ATTENTION: System hardening"
+t_eq "and the crontab was written once" "$(cron_writes)" 1
+out="$(ADD_SURICATA=yes update_stack)"
+t_eq "a second update changes nothing" "$(cron_jobs)" 2
+t_lacks "and does not claim Suricata is new again" "${out}" "Suricata is new"
+t_eq "and writes no crontab" "$(cron_writes)" 1
+
+new_env
+ds_sys_suricata_upkeep >/dev/null 2>&1
+before="$(cron)"
+: >"${FAKE_STATE}/calls.log"
+out="$(ADD_SURICATA=no update_stack)"
+t_lacks "an install that already had Suricata is not scheduled again by the update" "${out}" "Suricata is new"
+t_eq "and its crontab is as it was" "$(cron)" "${before}"
+
+new_env
+printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
+out="$(ADD_SURICATA=no update_stack)"
+t_lacks "an update that adds no Suricata schedules nothing" "${out}" "Suricata is new"
+t_eq "so there is no crontab" "$(cron_jobs)" 0
+
+new_env
+printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
+: >"${FAKE_STATE}/crontab.readfail"
+out="$(ADD_SURICATA=yes update_stack)"
+t_has "a crontab that cannot be read is a follow-up item" "${out}" "ATTENTION: System hardening: Suricata upkeep: could not read the crontab"
+t_has "and the step says so" "${out}" "Suricata's cron jobs need attention"
+t_has "the update itself still succeeds" "${out}" "RC=0"
+t_eq "nothing was written over the crontab" "$(cron_writes)" 0
+
+new_env
+printf 'services:\n  prometheus:\n    image: x\n' >"${MON}/docker-compose.yml"
+out="$(ADD_SURICATA=yes STACK_FAILS=yes update_stack)"
+t_has "an update that failed after adding Suricata still schedules it" "${out}" "Suricata is new on this install"
+t_eq "with both jobs" "$(cron_jobs)" 2
+t_has "and reports the update's failure" "${out}" "ATTENTION: Internet Monitoring: the update said so"
+t_has "and returns its status" "${out}" "RC=1"
 
 t_finish

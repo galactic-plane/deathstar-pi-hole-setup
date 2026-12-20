@@ -1,6 +1,6 @@
 # Death Star Pi-hole Setup Documentation
 
-Comprehensive documentation for the Death Star Pi-hole Setup project, organized by environment and script functionality.
+Reference documentation for the Death Star Pi-hole Setup project, organized by environment and script. The [main README](../README.md) is the overview; this is where each script's steps, requirements, exit statuses and undo instructions live. Where a document and a script disagree, the script is right and the document has a bug.
 
 ---
 
@@ -95,11 +95,11 @@ Each script documentation includes:
 - **Pi Environment**: Installation, monitoring, and maintenance scripts
 - **Cross-Environment**: How scripts interact between environments
 
-### Comprehensive Coverage
+### Requirements
 - **Pre-installation requirements** that scripts don't install themselves
 - **Runtime dependencies** needed for execution
-- **Optional tools** for enhanced functionality
-- **Network and security requirements**
+- **Optional tools** the scripts use when they are present
+- **Network and security requirements**: the ports table and the notes on what the scripts never do (in [docs/pi](pi/README.md#common-system-requirements) and [docs/host](host/README.md))
 
 ---
 
@@ -123,26 +123,25 @@ Each script documentation includes:
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
 | Host | 5 scripts | ~5,000 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 9 lib | ~16,000 lines | [Detailed docs](pi/README.md) |
-| **Total** | **19 components** | **~21,100 lines** | **Complete coverage** |
+| Pi | 5 main + 9 lib | ~17,200 lines | [Detailed docs](pi/README.md) |
+| **Total** | **19 components** | **~22,200 lines** | |
 
-The unit tests in `tests/` (nine suites, a shared harness and compose fixtures) are not counted: they are documented under [integrity-check.sh](host/README.md#integrity-checksh).
+Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the nine code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The unit tests in `tests/` (ten suites, a shared harness and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
 
 ---
 
 ## Documentation Maintenance
 
 ### Keeping Docs Updated
-- Documentation reflects current script functionality
-- Examples tested with actual script versions
-- Requirements verified with target systems
-- Links validated and functional
+- The scripts are the source of truth: when a document and a script disagree, fix the document (or the script, if the script is the one that is wrong) in the same change
+- Image versions are written down once, in `deathstar-pi-hole-setup/lib/stack_versions.sh`; the [main README](../README.md#pinned-images) carries a generated copy that `./integrity-check.sh` fails on when it drifts, and these documents point at it instead of repeating tags
+- Links and anchors between the four Markdown files are **not** checked automatically; check them by hand when you rename a heading
 
 ### Contributing to Documentation
-- Follow existing format and structure
-- Include practical examples
-- Test all commands and procedures
-- Update index files when adding new docs
+- Follow the existing format and structure
+- Say what a command does and what it exits with; do not describe what a script is "meant" to do
+- Use placeholders (`<your-pi-ip>`, `<user>`) for addresses and names that are yours
+- Update this index when you add a document
 
 ---
 

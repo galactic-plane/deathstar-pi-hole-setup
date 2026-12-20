@@ -130,6 +130,55 @@ t_ok "a list with 3000 is told apart as mixed" _dsy_ufw_rule_mixes_stale_port "u
 t_not "a rule for 3000 alone is not mixed" _dsy_ufw_rule_mixes_stale_port "ufw allow 3000/tcp"
 
 #===============================================================================
+t_section "ranges: which ports a rule opens"
+#===============================================================================
+# ds_ufw_rule_ports prints a range as one item ("3000:3010"), so comparing items finds only a rule
+# that names the port; a rule that opens it through a range has to be found by the numbers.
+covers() {
+    ds_ufw_rule_covers "$1" "$2"
+}
+t_ok "an exact port" covers "ufw allow 3000/tcp" 3000
+t_ok "a range starting at the port" covers "ufw allow 3000:3010/tcp" 3000
+t_ok "a range ending at the port" covers "ufw allow 2000:3000/tcp" 3000
+t_ok "a range through the port" covers "ufw allow 2990:3010/tcp" 3000
+t_ok "a list with a range through the port" covers "ufw allow 8443,2990:3010/tcp" 3000
+t_ok "the same list opens 8443 too" covers "ufw allow 8443,2990:3010/tcp" 8443
+t_ok "a range with no protocol" covers "ufw allow 2990:3010" 3000
+t_ok "a range in the full syntax" covers "ufw allow in on eth0 to any port 2990:3010 proto tcp" 3000
+t_not "a range that stops short" covers "ufw allow 2000:2999/tcp" 3000
+t_not "a range that starts after" covers "ufw allow 3001:3010/tcp" 3000
+t_not "13000 is not 3000" covers "ufw allow 13000/tcp" 3000
+t_not "a range far above" covers "ufw allow 30000:30010/tcp" 3000
+t_not "a source port range is not the destination" covers "ufw allow from any port 2990:3010 to any port 22 proto tcp" 3000
+t_not "a range in a comment" covers "ufw allow 8080/tcp comment 'was 2990:3010'" 3000
+t_not "a rule with no port" covers "ufw allow in on tailscale0" 3000
+# bash reads 0800 as octal in arithmetic, and 0850 is not even a number there
+t_ok "a leading zero is decimal" covers "ufw allow 0800:0900/tcp" 850
+
+t_ok "a range that includes 3000 opens it" _dsy_ufw_rule_mixes_stale_port "ufw allow 3000:3010/tcp"
+t_ok "a range that ends at 3000" _dsy_ufw_rule_mixes_stale_port "ufw allow 2000:3000/tcp"
+t_ok "a range through 3000" _dsy_ufw_rule_mixes_stale_port "ufw allow 2990:3010/tcp"
+t_ok "a limit rule counts as opening it" _dsy_ufw_rule_mixes_stale_port "ufw limit 3000:3010/tcp"
+t_ok "a limit rule in a list" _dsy_ufw_rule_mixes_stale_port "ufw limit 3000,9050/tcp"
+t_not "a range that stops short does not" _dsy_ufw_rule_mixes_stale_port "ufw allow 2000:2999/tcp"
+t_not "a range that starts after does not" _dsy_ufw_rule_mixes_stale_port "ufw allow 3001:3010/tcp"
+t_not "a deny rule opens nothing" _dsy_ufw_rule_mixes_stale_port "ufw deny 3000:3010/tcp"
+t_not "an outbound range opens nothing here" _dsy_ufw_rule_mixes_stale_port "ufw allow out 3000:3010/tcp"
+t_not "a range is never the rule for 3000 alone" stale "ufw allow 3000:3010/tcp"
+
+covered() {
+    ds_ufw_rule_covered_preserved "$1"
+}
+t_eq "a range through the Bridge's 8443" "$(covered "ufw allow 8400:8500/tcp")" "8443 (the Death Star Bridge, HTTPS)"
+t_eq "a range through two kept ports, in the order kept" "$(covered "ufw allow 8000:9100/tcp")" \
+    "8443 (the Death Star Bridge, HTTPS), 8080 (the Death Star Bridge, plain HTTP), 9050 (Tor's SOCKS proxy)"
+t_eq "a list and a range" "$(covered "ufw allow 8443,9000:9100/tcp")" "8443 (the Death Star Bridge, HTTPS), 9050 (Tor's SOCKS proxy)"
+t_eq "a range through the Fing agent" "$(covered "ufw allow 40000:50000/udp")" "44444 (the Fing agent)"
+t_eq "a range through none of them" "$(covered "ufw allow 5000:5100/tcp")" ""
+t_eq "a rule with no port" "$(covered "ufw allow from 192.0.2.5")" ""
+t_eq "a rule that names the port outright" "$(covered "ufw allow 8443/tcp")" "8443 (the Death Star Bridge, HTTPS)"
+
+#===============================================================================
 t_section "setup: a reset keeps the live Pi's rules byte for byte"
 #===============================================================================
 new_env
@@ -188,6 +237,38 @@ out="$(ds_ufw_report_dropped 2>&1)"
 t_lacks "22 created again without its comment is not reported as dropped" "${out}" "allow 22/tcp"
 t_ok "a bare 44444 is kept" has_rule "ufw allow 44444"
 
+t_section "setup: a range is reported by name, never kept"
+new_env
+RANGES=(
+    "ufw allow 8400:8500/tcp comment 'lab range'"
+    "ufw allow 8443,9000:9100/tcp"
+    "ufw allow 3000:3010/tcp"
+    "ufw allow 5000:5100/tcp"
+    "ufw allow 40000:50000/udp"
+    "ufw allow 8443/tcp comment 'Death Star Bridge'"
+)
+seed "ufw allow 22/tcp" "${RANGES[@]}"
+ds_ufw_snapshot
+t_eq "only the rule that names 8443 outright is kept" "${#DS_UFW_KEPT_RULES[@]}" 1
+ufw --force reset
+ufw allow 22/tcp
+ds_ufw_replay >/dev/null
+ds_ufw_report_dropped >"${T_TMP}/out" 2>&1
+out="$(<"${T_TMP}/out")"
+for rule in "${RANGES[@]:0:5}"; do
+    t_not "a range is not replayed as written: ${rule}" has_rule "${rule}"
+done
+t_ok "the rule that names 8443 outright survived" has_rule "ufw allow 8443/tcp comment 'Death Star Bridge'"
+t_has "a range through 8443 names the Bridge" "${out}" "ufw allow 8400:8500/tcp comment 'lab range' (a range is not replayed as written); it opened 8443 (the Death Star Bridge, HTTPS)"
+t_has "a list with a range names 8443 and Tor" "${out}" "it opened 8443 (the Death Star Bridge, HTTPS), 9050 (Tor's SOCKS proxy)"
+t_has "a range through the Fing agent names it" "${out}" "it opened 44444 (the Fing agent)"
+t_has "a range through none of them gets the generic message" "${out}" "did not carry this firewall rule over: ufw allow 5000:5100/tcp"
+t_has "and its restore command" "${out}" "sudo ufw allow 5000:5100/tcp"
+t_lacks "which does not claim to know what it was for" "${out}" "5000:5100/tcp (a range"
+t_has "a range through 3000 says several ports or a range" "${out}" "ufw allow 3000:3010/tcp (it names several ports or a range"
+t_has "and keeps 3000 out of what to add back" "${out}" "not 3000: ntopng listens on 127.0.0.1 only"
+t_has "the way back for a range through a kept port" "${out}" "Put it back as it was (sudo ufw allow 8400:8500/tcp comment 'lab range') or open only what you need"
+
 #===============================================================================
 t_section "setup: a fresh install creates none of them"
 #===============================================================================
@@ -213,13 +294,241 @@ for cmd in systemctl sshd journalctl crontab passwd loginctl getent dpkg-query a
 done
 (
     PATH="${T_TMP}/nobin:/usr/bin:/bin"
-    ds_ufw_snapshot
-    echo "kept=${#DS_UFW_KEPT_RULES[@]}" >"${T_TMP}/res"
+    ds_ufw_snapshot >"${T_TMP}/snap.out" 2>&1
+    echo "snapshot=$?" >"${T_TMP}/res"
+    echo "kept=${#DS_UFW_KEPT_RULES[@]}" >>"${T_TMP}/res"
+    echo "problems=${#DS_SYS_PROBLEMS[@]}" >>"${T_TMP}/res"
     ds_ufw_remove_stale
     echo "rc=$?" >>"${T_TMP}/res"
 )
 t_eq "nothing is kept" "$(sed -n 's/^kept=//p' "${T_TMP}/res")" 0
 t_eq "removing the stale rule succeeds" "$(sed -n 's/^rc=//p' "${T_TMP}/res")" 0
+t_eq "the snapshot says the rules could not be read: the caller must not reset" "$(sed -n 's/^snapshot=//p' "${T_TMP}/res")" 1
+t_has "and says why" "$(<"${T_TMP}/snap.out")" "Could not read the firewall rules"
+t_eq "and records a problem" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
+
+#===============================================================================
+t_section "setup: a ufw failure never leaves the firewall off or reset blind"
+#===============================================================================
+# setup.sh runs under "set -e" and "ufw --force reset" switches the firewall off, so a ufw command that
+# failed between the reset and "ufw enable" ended the run right there: firewall off, the remaining rules
+# never tried. The rest of this suite has no set -e and its fake ufw never fails, which is how that went
+# unseen. So each case below runs in a subshell with set -e and pipefail on, calls the function as a
+# bare statement the way setup.sh does, and has the fake ufw refuse chosen commands (FAKE_STATE/ufw.fail:
+# one glob per line, matched against the arguments without --force).
+fail_ufw() {
+    printf '%s\n' "$@" >"${FAKE_STATE}/ufw.fail"
+}
+
+# run_reconfigure [args]: ds_ufw_reconfigure as setup.sh calls it. The "reached" line is only there when
+# set -e did not end the shell inside the call.
+run_reconfigure() {
+    (
+        set -e
+        set -o pipefail
+        ds_ufw_reconfigure "$@"
+        echo "reached result=${DS_UFW_RESULT} problems=${#DS_SYS_PROBLEMS[@]} replay_failed=${#DS_UFW_REPLAY_FAILED_RULES[@]}"
+        for p in "${DS_SYS_PROBLEMS[@]+"${DS_SYS_PROBLEMS[@]}"}"; do
+            echo "problem: ${p}"
+        done
+    ) >"${T_TMP}/out" 2>&1
+    RECON_RC=$?
+    RECON_OUT="$(<"${T_TMP}/out")"
+}
+
+# the position of a ufw call in the order the fake saw them (0 when it never was called)
+ufw_call() {
+    local n
+    n="$(grep -nF -m1 -- "ufw $1" "${FAKE_STATE}/calls.log" | cut -d: -f1)"
+    echo "${n:-0}"
+}
+
+ufw_event() {
+    grep -qx -- "$1" "${FAKE_STATE}/ufw.events" 2>/dev/null
+}
+
+# every ufw call that changes something, in order
+ufw_changes() {
+    grep '^ufw ' "${FAKE_STATE}/calls.log" | grep -v '^ufw show added$\|^ufw status$'
+}
+
+t_section "reconfigure: when nothing fails"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 8443/tcp comment 'Death Star Bridge'" "ufw allow 3000/tcp"
+run_reconfigure --grafana-port 3030 --tailscale
+t_eq "it returns 0" "${RECON_RC}" 0
+t_has "the firewall is reported active, with no problem" "${RECON_OUT}" "reached result=active problems=0"
+t_eq "the rules are the managed ones, the kept one and Tailscale's, in that order" "$(<"$(rules_file)")" "ufw allow 22/tcp
+ufw allow 80/tcp
+ufw allow 53
+ufw allow 3030/tcp
+ufw allow 8443/tcp comment 'Death Star Bridge'
+ufw allow in on tailscale0
+ufw allow 41641/udp"
+t_eq "the stale rule is not carried over" "$(grep -c 3000/tcp "$(rules_file)")" 0
+t_eq "the last change is the enable" "$(ufw_changes | tail -n 1)" "ufw --force enable"
+t_eq "and the first is the reset" "$(ufw_changes | head -n 1)" "ufw --force reset"
+t_ok "the rules were read before the reset" test "$(ufw_call "show added")" -lt "$(ufw_call "--force reset")"
+t_ok "the rules were backed up first" backup_has "ufw allow 3000/tcp"
+t_has "the Bridge rule is reported as kept" "${RECON_OUT}" "Kept the firewall rule: ufw allow 8443/tcp comment 'Death Star Bridge'"
+t_has "the stale rule is reported as removed" "${RECON_OUT}" "Removed the firewall rule for port 3000"
+
+new_env
+seed
+run_reconfigure
+t_has "a fresh install with neither option: SSH, web, DNS only" "$(<"$(rules_file)")" "ufw allow 22/tcp"
+t_eq "three rules" "$(wc -l <"$(rules_file)" | tr -d ' ')" 3
+t_has "and active" "${RECON_OUT}" "reached result=active problems=0"
+
+t_section "reconfigure: one rule ufw refuses in the replay"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 8443/tcp comment 'Death Star Bridge'" \
+    "ufw allow in on tailscale0 to any port 9050 proto tcp comment 'Tor SOCKS tailnet'" "ufw allow 44444/udp"
+fail_ufw "allow 8443/tcp*"
+run_reconfigure --grafana-port 3030 --tailscale
+t_has "set -e does not end the run on the refused rule" "${RECON_OUT}" "reached result=active"
+t_eq "the function returns 0" "${RECON_RC}" 0
+t_not "the refused rule is not there" has_rule "ufw allow 8443/tcp comment 'Death Star Bridge'"
+t_ok "the rule after it was still put back" has_rule "ufw allow in on tailscale0 to any port 9050 proto tcp comment 'Tor SOCKS tailnet'"
+t_ok "and the one after that" has_rule "ufw allow 44444/udp"
+t_ok "the Tailscale rules after the replay were still added" has_rule "ufw allow 41641/udp"
+t_ok "ufw was enabled" ufw_event enable
+t_has "the refused rule is reported with the command that adds it" "${RECON_OUT}" "Add it by hand: sudo ufw allow 8443/tcp comment 'Death Star Bridge'"
+t_has "and recorded as a problem" "${RECON_OUT}" "problem: UFW: could not put back the rule 'ufw allow 8443/tcp comment 'Death Star Bridge''"
+t_has "and counted" "${RECON_OUT}" "replay_failed=1"
+t_has "the user is told the firewall is on but a step failed" "${RECON_OUT}" "1 firewall step(s) above failed"
+
+new_env
+seed "ufw allow 8443/tcp" "ufw allow 44444/udp"
+ds_ufw_snapshot
+ufw --force reset
+fail_ufw "allow 8443/tcp"
+rm -f "${T_TMP}/replay.reached"
+(
+    set -e
+    set -o pipefail
+    ds_ufw_replay >/dev/null 2>&1
+    echo reached >"${T_TMP}/replay.reached"
+)
+t_ok "ds_ufw_replay alone: a refused rule does not end a run under set -e" test -s "${T_TMP}/replay.reached"
+t_ok "and the rule after it is put back" has_rule "ufw allow 44444/udp"
+
+t_section "reconfigure: the rules cannot be read"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 8443/tcp comment 'Death Star Bridge'"
+cp "$(rules_file)" "${T_TMP}/rules.before"
+fail_ufw "show added"
+run_reconfigure --grafana-port 3030 --tailscale
+t_has "the run goes on and says the firewall was left alone" "${RECON_OUT}" "reached result=untouched"
+t_eq "it returns 0" "${RECON_RC}" 0
+t_not "ufw was never reset" grep -q 'ufw --force reset' "${FAKE_STATE}/calls.log"
+t_eq "no ufw command changed anything" "$(ufw_changes | wc -l | tr -d ' ')" 0
+t_ok "the rules are exactly as they were" diff "${T_TMP}/rules.before" "$(rules_file)"
+t_has "it says why" "${RECON_OUT}" "Could not read the firewall rules"
+t_has "it says how to look" "${RECON_OUT}" "sudo ufw show added"
+t_has "and records a problem" "${RECON_OUT}" "problem: UFW: the rules could not be read, so the firewall was not reset"
+new_env
+seed
+ds_ufw_snapshot >/dev/null 2>&1
+t_eq "an empty rule list is not an error" "$?" 0
+
+t_section "reconfigure: ufw refuses to reset"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 8443/tcp"
+echo "Status: active" >"${FAKE_STATE}/ufw.status"
+fail_ufw "reset"
+run_reconfigure --grafana-port 3030
+t_has "a firewall that is still on is untouched" "${RECON_OUT}" "reached result=untouched"
+t_not "no rule is added on top of the old ones" grep -q '^ufw allow' "${FAKE_STATE}/calls.log"
+t_has "the failure is reported" "${RECON_OUT}" "'ufw --force reset' failed"
+t_has "and recorded" "${RECON_OUT}" "problem: UFW: the reset failed"
+new_env
+seed "ufw allow 22/tcp"
+fail_ufw "reset"
+run_reconfigure
+t_has "a refused reset on a firewall that is off leaves it off" "${RECON_OUT}" "reached result=off"
+
+t_section "reconfigure: ufw refuses to enable"
+new_env
+seed "ufw allow 8443/tcp"
+fail_ufw "enable"
+run_reconfigure --grafana-port 3030
+t_has "the run goes on and says the firewall is off" "${RECON_OUT}" "reached result=off"
+t_eq "it returns 0" "${RECON_RC}" 0
+t_has "it says so" "${RECON_OUT}" "the firewall is OFF"
+t_has "it prints the command" "${RECON_OUT}" "Fix: sudo ufw --force enable"
+t_has "and records a problem" "${RECON_OUT}" "problem: UFW: the firewall could not be switched on"
+t_ok "every rule was still added" has_rule "ufw allow 3030/tcp"
+
+new_env
+seed
+: >"${FAKE_STATE}/ufw.stayoff"
+run_reconfigure
+t_has "an enable that succeeds without turning ufw on is caught by asking ufw" "${RECON_OUT}" "reached result=off"
+t_has "and said" "${RECON_OUT}" "does not say the firewall is active"
+
+t_section "reconfigure: SSH or DNS cannot be allowed"
+# A deny-by-default firewall without them cuts off SSH and every DNS client: that is worse than the
+# firewall staying off, so it is not enabled, and the rest of the rules are still added.
+new_env
+seed "ufw allow 8443/tcp"
+fail_ufw "allow 22/tcp"
+run_reconfigure --grafana-port 3030
+t_has "SSH refused: the run goes on and the firewall is left off" "${RECON_OUT}" "reached result=off"
+t_not "ufw was not enabled" ufw_event enable
+t_has "it says it was held back and why" "${RECON_OUT}" "was NOT switched on: ufw could not allow SSH (22/tcp)"
+t_has "it prints the failed command" "${RECON_OUT}" "Fix: sudo ufw allow 22/tcp"
+t_ok "DNS was still allowed" has_rule "ufw allow 53"
+t_ok "Grafana was still allowed" has_rule "ufw allow 3030/tcp"
+t_ok "the Bridge rule was still put back" has_rule "ufw allow 8443/tcp"
+
+new_env
+seed
+fail_ufw "allow 53"
+run_reconfigure
+t_has "DNS refused: the firewall is left off" "${RECON_OUT}" "reached result=off"
+t_not "ufw was not enabled" ufw_event enable
+t_has "and it names DNS" "${RECON_OUT}" "could not allow DNS (53)"
+
+new_env
+seed
+fail_ufw "allow 22/tcp" "allow 53"
+run_reconfigure
+t_has "both refused: both are named" "${RECON_OUT}" "could not allow SSH (22/tcp), allow DNS (53)"
+
+new_env
+seed "ufw allow 8443/tcp"
+fail_ufw "allow 80/tcp"
+run_reconfigure --grafana-port 3030
+t_has "the Pi-hole web port refused: the firewall is still enabled" "${RECON_OUT}" "reached result=active problems=1"
+t_ok "ufw was enabled" ufw_event enable
+t_has "and the failed step is named" "${RECON_OUT}" "Could not allow the Pi-hole web interface (80/tcp)"
+t_ok "SSH and DNS are in" has_rule "ufw allow 53"
+
+new_env
+seed
+fail_ufw "--force default*" "default*"
+run_reconfigure
+t_has "refused defaults do not stop the rules or the enable" "${RECON_OUT}" "reached result=active problems=2"
+
+t_section "reconfigure: the ufw service cannot be enabled"
+new_env
+seed
+: >"${FAKE_STATE}/fail.enable.ufw"
+run_reconfigure
+t_has "the firewall is still configured and enabled" "${RECON_OUT}" "reached result=active problems=1"
+t_has "the user is warned it may not come back after a reboot" "${RECON_OUT}" "may not come back after a reboot"
+t_has "with the command" "${RECON_OUT}" "Fix: sudo systemctl enable ufw"
+
+t_section "the report of what the reset dropped, when the rules cannot be read back"
+new_env
+seed
+DS_UFW_BEFORE=("ufw allow 18080/tcp")
+fail_ufw "show added"
+out="$(ds_ufw_report_dropped 2>&1)"
+t_has "it says it could not look" "${out}" "Could not read the firewall rules back"
+t_lacks "and does not report every rule as lost" "${out}" "did not carry this firewall rule over"
+DS_UFW_BEFORE=()
 
 #===============================================================================
 t_section "ufw only on sudo's PATH (/usr/sbin is not in a user's PATH on Debian)"
@@ -280,6 +589,39 @@ rm -rf "${DS_BACKUP_DIR}"
 ds_ufw_remove_stale >/dev/null 2>&1
 t_not "a second run deletes nothing" grep -q 'ufw --force delete\|ufw delete' "${FAKE_STATE}/calls.log"
 t_not "a second run makes no new backup" test -d "${DS_BACKUP_DIR}"
+
+t_section "update: a range that includes 3000 is reported and left alone"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 3000:3010/tcp" "ufw allow 2000:2999/tcp" "ufw allow 3001:3010/tcp" "ufw limit 2000:3000/tcp" \
+    "ufw allow 8443,2990:3010/tcp" "ufw deny 3000:3010/udp"
+: >"${FAKE_STATE}/calls.log"
+ds_ufw_remove_stale >"${T_TMP}/out" 2>&1
+out="$(<"${T_TMP}/out")"
+t_ok "a range through 3000 is left alone" has_rule "ufw allow 3000:3010/tcp"
+t_ok "a limit range ending at 3000 is left alone" has_rule "ufw limit 2000:3000/tcp"
+t_ok "a list with a range is left alone" has_rule "ufw allow 8443,2990:3010/tcp"
+t_ok "a range that stops short is left alone" has_rule "ufw allow 2000:2999/tcp"
+t_ok "a range that starts after is left alone" has_rule "ufw allow 3001:3010/tcp"
+t_ok "a deny rule is left alone" has_rule "ufw deny 3000:3010/udp"
+t_not "nothing was deleted" grep -q 'ufw --force delete\|ufw delete' "${FAKE_STATE}/calls.log"
+t_has "a range is named in a warning" "${out}" "opens port 3000 as part of a range, so it was left alone: ufw allow 3000:3010/tcp"
+t_has "a range that ends at 3000 is named" "${out}" "left alone: ufw limit 2000:3000/tcp"
+t_has "a list with a range is named" "${out}" "left alone: ufw allow 8443,2990:3010/tcp"
+t_has "the warning says how to narrow it" "${out}" "narrow that range by hand so it no longer includes port 3000"
+t_lacks "a range that stops short is not mentioned" "${out}" "2000:2999"
+t_lacks "a range that starts after is not mentioned" "${out}" "3001:3010"
+t_lacks "a deny rule is not mentioned" "${out}" "3000:3010/udp"
+t_not "nothing was deleted, so nothing was backed up" test -d "${DS_BACKUP_DIR}"
+t_eq "a warning is not a failure" "${#DS_SYS_PROBLEMS[@]}" 0
+
+new_env
+seed "ufw allow 3000/tcp" "ufw allow 3000:3010/tcp"
+ds_ufw_remove_stale >"${T_TMP}/out" 2>&1
+t_not "the rule for 3000 alone goes next to a range" has_rule "ufw allow 3000/tcp"
+t_ok "and the range stays" has_rule "ufw allow 3000:3010/tcp"
+t_has "and is still reported" "$(<"${T_TMP}/out")" "as part of a range, so it was left alone"
+t_ok "the rules were backed up before the delete" backups
+t_ok "the backup holds the range too" backup_has "ufw allow 3000:3010/tcp"
 
 t_section "update: a delete that fails is a problem, not a crash"
 new_env

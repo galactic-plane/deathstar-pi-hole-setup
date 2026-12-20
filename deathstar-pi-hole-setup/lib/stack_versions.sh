@@ -12,14 +12,18 @@
 #                lib/security_stack.sh    the ntopng and Unbound image names
 #                integrity-check.sh       fails when the compose template (static
 #                                         YAML, it cannot source this file)
-#                                         disagrees with the list
+#                                         disagrees with the list, or when the
+#                                         pinned-image table in README.md does
 #
 #              Changing a version:
 #                1. edit its line in DS_STACK_IMAGES
 #                2. for the five security services, edit the same tag in
 #                   stack/internet-monitoring/docker-compose.security.yml
 #                   (integrity-check.sh names the line it finds out of step)
-#                3. optional: add the tag being replaced to DS_RETIRED_IMAGES if
+#                3. paste the output of ds_stack_markdown_table between the
+#                   stack-versions markers of README.md:
+#                     source deathstar-pi-hole-setup/lib/stack_versions.sh && ds_stack_markdown_table
+#                4. optional: add the tag being replaced to DS_RETIRED_IMAGES if
 #                   update.sh should also move base compose files off it
 #
 #              Should be sourced by other scripts. Prints nothing by itself.
@@ -77,6 +81,12 @@ DS_RETIRED_IMAGES=(
 # is the digest-pinned speedtest exporter above).
 DS_FING_IMAGE="${DS_FING_IMAGE:-fing/fing-agent:latest}"
 
+# Services that are built on the Pi from a local Dockerfile and have no registry
+# image: they are never pulled, whatever the compose file says about them (a
+# pull of ntopng-arm64 fails, and a "build:" section is not the only way a file
+# can describe it).
+DS_LOCAL_BUILD_SERVICES=(ntopng)
+
 #-------------------------------------------------------------------------------
 # Lookups
 #-------------------------------------------------------------------------------
@@ -111,12 +121,38 @@ ds_image_repo() {
     printf '%s\n' "${image}"
 }
 
+# True when a compose service is built on the Pi and must never be pulled
+ds_is_local_build() {
+    local svc
+    for svc in "${DS_LOCAL_BUILD_SERVICES[@]}"; do
+        [[ "${svc}" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 # The tag of an image, empty when it has none: "grafana/grafana:13.4.0" -> "13.4.0"
 ds_image_tag() {
     local image="${1%%@*}"
     if [[ "${image##*/}" == *:* ]]; then
         printf '%s\n' "${image##*:}"
     fi
+}
+
+#-------------------------------------------------------------------------------
+# Function: ds_stack_markdown_table
+# Prints the list as the Markdown table of README.md ("Pinned images"), in the
+# order of DS_STACK_IMAGES. integrity-check.sh compares the table between the
+# stack-versions markers of README.md with this output, line by line.
+#-------------------------------------------------------------------------------
+ds_stack_markdown_table() {
+    local entry
+    printf '| Compose service | Pinned image |\n'
+    printf '|---|---|\n'
+    for entry in "${DS_STACK_IMAGES[@]}"; do
+        # The backticks are Markdown code spans, not command substitution
+        # shellcheck disable=SC2016
+        printf '| `%s` | `%s` |\n' "${entry%%=*}" "${entry#*=}"
+    done
 }
 
 #-------------------------------------------------------------------------------

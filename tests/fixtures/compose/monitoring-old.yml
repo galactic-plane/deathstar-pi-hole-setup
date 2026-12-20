@@ -3,7 +3,9 @@
 # existed. All ten monitoring services are defined here, floating tags, no log
 # limits, exporters published on every interface and the abandoned mvance
 # Unbound image. The migration must bring every one of them to the current
-# state (monitoring-current.yml) and keep the volume names as they are.
+# state (monitoring-current.yml, minus its audit shim and with a block-style
+# anchor, which are the live Pi's own spelling) and keep the volume names as
+# they are.
 ---
 volumes:
   prometheus_data: {}
@@ -139,15 +141,12 @@ services:
       - ./suricata/etc:/etc/suricata
       - ./suricata/lib:/var/lib/suricata
       - ./suricata/log:/var/log/suricata
-    tmpfs:
-      - /var/run/suricata
 
   ntopng:
     build:
       context: ./ntopng
       dockerfile: Dockerfile
     image: ntopng-arm64:7.1
-    pull_policy: never
     restart: always
     network_mode: host
     cap_add:
@@ -164,12 +163,6 @@ services:
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ntopng_data:/var/lib/ntopng
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000' || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
 
   alertmanager:
     image: prom/alertmanager:latest
@@ -183,11 +176,6 @@ services:
       - alertmanager_data:/alertmanager
     ports:
       - "127.0.0.1:9093:9093"
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
     networks:
       - back-tier
 
@@ -201,10 +189,5 @@ services:
       - ntfy_data:/var/cache/ntfy
     ports:
       - "${NTFY_BIND_ADDRESS:-127.0.0.1}:8085:80"
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
-      interval: 60s
-      timeout: 10s
-      retries: 3
     networks:
       - back-tier

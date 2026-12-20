@@ -144,7 +144,7 @@
     },
     "shellcheck": {
       "enabled": true,
-      "auto_install": true,
+      "auto_install": false,
       "severity_levels": ["error", "warning", "info", "style"]
     },
     "expected_file_count": 6,

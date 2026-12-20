@@ -146,6 +146,12 @@ DS_UNBOUND_WHERE=""
 # fails verification: the files it rewrote, with the copy it took first
 DS_UNBOUND_UNDO=()
 
+# The image reference the last checked move replaced (mvance, or a floating tag of the new image), set by
+# ds_unbound_migrate once its definition is rewritten and recorded in <monitoring dir>/unbound/replaced-image.
+# After the move no container uses it and no file declares it, yet it is what a rollback needs with DNS down:
+# ds_rollback_images keeps it.
+DS_UNBOUND_REPLACED_IMAGE=""
+
 # The copy of docker-compose.override.yml that ds_security_ensure_override
 # replaced last (empty when it replaced nothing)
 DS_OVERRIDE_LAST_BACKUP=""
@@ -428,13 +434,27 @@ ds_security_ensure_suricata_dirs() {
 }
 
 #-------------------------------------------------------------------------------
-# Function: ds_security_ensure_override
+# Function: ds_security_ensure_override [--move-unbound]
 # Makes docker-compose.override.yml define exactly the security services the
 # base file lacks. Does nothing on a Pi whose base file already has all five.
+#
+# The template names the pinned Unbound image, and the next "docker compose up"
+# - anybody's, any time - would replace the running resolver with whatever this
+# file declares. So the template's Unbound is only ever written where nothing is
+# standing in the way of the checked move (ds_unbound_migrate):
+#   - an override that already declares Unbound is left exactly as it is while
+#     that Unbound is blocked, rolled back, the owner's own, or still a retired
+#     image that has not been moved yet;
+#   - an override that does not declare Unbound, while the move is blocked,
+#     rolled back or the owner's own, is rendered without it (the other four are
+#     still written).
+# --move-unbound is the checked move itself rewriting the override (the step
+# after its pull and its config check): it writes the template's Unbound.
 #-------------------------------------------------------------------------------
 ds_security_ensure_override() {
-    local dir base override tmp svc backup=""
+    local dir base override tmp svc backup="" held="" declares=false moving=false
     local -a base_services=() missing=()
+    [[ "${1:-}" == "--move-unbound" ]] && moving=true
     dir="$(ds_monitoring_dir)"
     base="${dir}/docker-compose.yml"
     override="$(ds_security_override_file)"
@@ -442,21 +462,34 @@ ds_security_ensure_override() {
 
     [[ -f "${base}" ]] || return 0
 
-    # Regenerating the file would put the new image back behind the back of the
-    # checked swap that was just blocked or rolled back: the old definition is
-    # kept, and the swap is tried again by the next run
-    if [[ "${DS_UNBOUND_WHERE}" == "override" ]]; then
+    if [[ "${moving}" == false ]]; then
         case "${DS_UNBOUND_SWAP}" in
-            blocked)
-                _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} is blocked (see above)"
-                return 0
-                ;;
-            rolled-back)
-                _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} was rolled back (the next update.sh tries it again)"
-                return 0
-                ;;
+            blocked | rolled-back | custom) held="${DS_UNBOUND_SWAP}" ;;
             *) ;;
         esac
+        if [[ -f "${override}" ]] && grep -qE '^  unbound:' "${override}"; then
+            declares=true
+            # The checked move has not run in this process (setup.sh's playbook step, for one): what is declared decides
+            if [[ -z "${held}" ]]; then
+                case "$(ds_unbound_declared_state)" in
+                    old) held="waiting" ;;
+                    custom) held="custom" ;;
+                    *) ;;
+                esac
+            fi
+        fi
+    fi
+
+    # Regenerating the file would put the template's image back behind the back of the checked move that was
+    # just blocked or rolled back, or has yet to happen, or over an image that is the owner's own
+    if [[ -n "${held}" && "${declares}" == true ]]; then
+        case "${held}" in
+            blocked) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} is blocked (see above)" ;;
+            rolled-back) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} was rolled back (the next update.sh tries it again)" ;;
+            waiting) _dsh_info "Leaving ${override} as it is: its Unbound is a retired image that the checked move to ${DS_UNBOUND_IMAGE} replaces first" ;;
+            *) _dsh_info "Leaving ${override} as it is: its definition of Unbound is not one this repo knows, so it is yours" ;;
+        esac
+        return 0
     fi
 
     if [[ -f "${override}" ]] && ! grep -qF "${DS_OVERRIDE_MARKER}" "${override}"; then
@@ -471,15 +504,20 @@ ds_security_ensure_override() {
     fi
 
     for svc in "${DS_SECURITY_SERVICES[@]}"; do
-        if ! printf '%s\n' "${base_services[@]}" | grep -qx "${svc}"; then
-            missing+=("${svc}")
+        if printf '%s\n' "${base_services[@]}" | grep -qx "${svc}"; then
+            continue
         fi
+        if [[ "${svc}" == "unbound" && -n "${held}" ]]; then
+            _dsh_warn "Unbound is not declared in ${override}: the move to ${DS_UNBOUND_IMAGE} is ${held}, and the declaration would replace the running resolver on the next 'docker compose up'"
+            continue
+        fi
+        missing+=("${svc}")
     done
 
     if [[ ${#missing[@]} -eq 0 ]]; then
         if [[ -f "${override}" ]]; then
             rm -f "${override}"
-            _dsh_info "Removed the generated ${override}: docker-compose.yml now defines all five security services"
+            _dsh_info "Removed the generated ${override}: docker-compose.yml defines every security service that belongs in it"
         fi
         return 0
     fi
@@ -515,6 +553,58 @@ ds_security_ensure_override() {
     rm -f "${tmp}"
     _dsh_ok "Security services defined in ${override}: ${missing[*]}${backup:+ (previous file: ${backup})}"
     return 0
+}
+
+#-------------------------------------------------------------------------------
+# Function: ds_monitoring_hand_defined
+# Prints, one per line, the security services the BASE docker-compose.yml
+# defines itself. internet-pi's template has none of the five and the override
+# renderer never writes to the base file, so a base that has one was written by
+# hand (the live Pi's has all five).
+#-------------------------------------------------------------------------------
+ds_monitoring_hand_defined() {
+    local svc
+    local -a base_services=()
+    mapfile -t base_services < <(ds_monitoring_base_services)
+    for svc in "${DS_SECURITY_SERVICES[@]}"; do
+        if printf '%s\n' "${base_services[@]+"${base_services[@]}"}" | grep -qx "${svc}"; then
+            printf '%s\n' "${svc}"
+        fi
+    done
+    return 0
+}
+
+#-------------------------------------------------------------------------------
+# Function: ds_playbook_guard
+# Says whether the internet-pi playbook may run over the monitoring stack. It may
+# not when the base docker-compose.yml defines security services by hand: returns
+# 0 to go ahead, and 1 - after saying why - to refuse. update.sh (menu and
+# update_via_playbook) and setup.sh (run_ansible_playbook) both ask.
+#
+# The playbook replaces docker-compose.yml with the file it renders from its own
+# template, which has none of the five services. Every definition written by
+# hand goes with the old file, and the override renderer then writes the
+# services again from THIS repo's template - with its volume names and ports,
+# not the ones the Pi's data and clients use. On the live Pi that is ntfy_cache
+# for ntfy_data: ntfy comes back on an empty volume. Carrying the hand-written
+# blocks across into the override was considered and rejected: they use a YAML
+# anchor (logging: *logging) that cannot cross into another file, they would
+# have to be cut out of the old file by a line parser, and a mistake would put
+# a service nobody verified next to the house DNS. The Docker Compose method of
+# update.sh updates the same stacks in place, so nothing is lost by refusing.
+#-------------------------------------------------------------------------------
+ds_playbook_guard() {
+    local file
+    local -a hand=()
+    file="$(ds_monitoring_dir)/docker-compose.yml"
+    mapfile -t hand < <(ds_monitoring_hand_defined)
+    [[ ${#hand[@]} -gt 0 ]] || return 0
+    _dsh_warn "The Ansible playbook is NOT run: ${file} defines ${hand[*]} by hand"
+    _dsh_info "The playbook replaces that file with its own template, which has none of these services. Your definitions would be gone"
+    _dsh_info "and written again from this repo's template, with its volume names (ntfy_cache is not ntfy_data): ntfy would start on an empty volume"
+    _dsh_fix "Use the Docker Compose update method (./update.sh, option 1): it updates the same stack in place and keeps your definitions"
+    _dsh_fix "To run the playbook anyway, copy ${file} and the volumes first, by hand, and expect to put the definitions back yourself"
+    return 1
 }
 
 # The playbook runs docker compose with "build: never", which cannot start a
@@ -1077,7 +1167,9 @@ ds_unbound_recreated_hint() {
 #   5  verify: Unbound answers, dnssec-failed.org is SERVFAIL (DNSSEC fails
 #      closed) and Pi-hole answers
 #   6  a failure in 3-5 puts the copies back and recreates the old resolver.
-#      Its image is kept (update.sh does not prune it): with DNS down the Pi
+#      The image it replaced is kept for that (update.sh's cleanup does not
+#      prune it, whichever image it is, and the file unbound/replaced-image
+#      remembers its name for the runs after this one): with DNS down the Pi
 #      could not pull it again. unbound/unbound.conf is never deleted either.
 #
 # Pi-hole's blocking is the owner's own switch: it is neither tested nor changed.
@@ -1273,7 +1365,7 @@ _dss_unbound_swap_rewrite() {
             DS_UNBOUND_UNDO+=("${DSH_LAST_BACKUP}|${dir}/docker-compose.yml")
         fi
     else
-        ds_security_ensure_override || return 1
+        ds_security_ensure_override --move-unbound || return 1
         if [[ -n "${DS_OVERRIDE_LAST_BACKUP}" ]]; then
             DS_UNBOUND_UNDO+=("${DS_OVERRIDE_LAST_BACKUP}|$(ds_security_override_file)")
         fi
@@ -1331,16 +1423,32 @@ _dss_unbound_swap_rollback() {
 
 # After a verified move: what was kept and the exact way back
 _dss_unbound_swap_report() {
-    local old_image="$1" dir pair backup target
+    local old_image="$1" dir pair backup target kept
     dir="$(ds_monitoring_dir)"
     _dsh_ok "Unbound runs ${DS_UNBOUND_IMAGE}: it answers, DNSSEC fails closed and Pi-hole answers"
     ds_unbound_refresh_rollback_notes
-    _dsh_info "Kept for a rollback: the old image (${old_image}; update.sh does not prune it), ${dir}/unbound/unbound.conf and the previous definition"
+    kept="the old image (${old_image}; update.sh's cleanup keeps it, its name is in ${dir}/unbound/replaced-image)"
+    if [[ -f "${dir}/unbound/unbound.conf" ]]; then
+        kept+=", ${dir}/unbound/unbound.conf"
+    fi
+    _dsh_info "Kept for a rollback: ${kept} and the previous definition"
     for pair in "${DS_UNBOUND_UNDO[@]}"; do
         backup="${pair%%|*}"
         target="${pair#*|}"
         _dsh_fix "To go back: cp -p ${backup} ${target} && cd ${dir} && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole"
     done
+}
+
+# Records the image the move replaced, for this run (DS_UNBOUND_REPLACED_IMAGE) and for the runs after it (a file next
+# to the settings): the cleanup update.sh does at the end of every run keeps it, whichever image it is
+_dss_unbound_record_replaced() {
+    local file
+    DS_UNBOUND_REPLACED_IMAGE="$1"
+    file="$(ds_monitoring_dir)/unbound/replaced-image"
+    if ! printf '%s\n' "$1" >"${file}" 2>/dev/null; then
+        _dsh_warn "Could not write ${file}: ${1} is kept during this run only, and a later cleanup may remove it"
+        _dsh_fix "Keep it for a rollback: echo '${1}' > ${file}"
+    fi
 }
 
 #-------------------------------------------------------------------------------
@@ -1353,7 +1461,8 @@ _dss_unbound_swap_report() {
 #
 # It does nothing - and says so - when there is no saved definition to roll back
 # to: Unbound still runs an old image although no compose file declares it any
-# more (the playbook replaced the file, or it was edited by hand).
+# more (the playbook replaced the file, or it was edited by hand). The override
+# renderer then leaves Unbound out too, so that nothing recreates it unchecked.
 #-------------------------------------------------------------------------------
 ds_unbound_migrate() {
     local declared old_image dir
@@ -1376,8 +1485,17 @@ ds_unbound_migrate() {
             if [[ -n "${old_image}" && "$(ds_image_state unbound "${old_image}")" == "old" ]]; then
                 DS_UNBOUND_SWAP="blocked"
                 DS_SECURITY_PROBLEMS+=("unbound runs ${old_image}")
-                _dsh_warn "Unbound still runs ${old_image}, but no compose file declares that image, so there is no saved definition to roll back to - it was left running"
-                _dsh_fix "When DNS can spare a few seconds: cd ${dir} && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole (undo: ${dir}/unbound/ROLLBACK.txt)"
+                if [[ "${declared}" == "absent" ]]; then
+                    # ds_security_ensure_override does not write the template's definition while the move is blocked,
+                    # so there is nothing for a recreate to use until the owner declares Unbound
+                    _dsh_warn "Unbound still runs ${old_image}, but no compose file declares Unbound, so there is no saved definition to roll back to - it was left running"
+                    _dsh_warn "The new definition was not written either: on the next 'docker compose up' it would replace the running resolver, unchecked"
+                    _dsh_fix "To move it: add the unbound: service of $(ds_security_assets_dir)/docker-compose.security.yml to ${dir}/docker-compose.override.yml, then"
+                    _dsh_fix "when DNS can spare a few seconds: cd ${dir} && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole (undo: ${dir}/unbound/ROLLBACK.txt)"
+                else
+                    _dsh_warn "Unbound still runs ${old_image}, but no compose file declares that image, so there is no saved definition to roll back to - it was left running"
+                    _dsh_fix "When DNS can spare a few seconds: cd ${dir} && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole (undo: ${dir}/unbound/ROLLBACK.txt)"
+                fi
                 return 1
             fi
             return 0
@@ -1406,6 +1524,7 @@ ds_unbound_migrate() {
         return 1
     fi
 
+    _dss_unbound_record_replaced "${old_image}"
     if _dss_unbound_swap_start "${DS_UNBOUND_IMAGE}" full; then
         DS_UNBOUND_SWAP="done"
         _dss_unbound_swap_report "${old_image}"
@@ -1427,20 +1546,45 @@ _dss_unbound_swap_handled() {
 
 #-------------------------------------------------------------------------------
 # Function: ds_rollback_images
-# Prints the local images a rollback of Unbound needs (the retired Unbound
-# images in DS_RETIRED_IMAGES): with DNS down they cannot be pulled again.
+# Prints the local images a rollback of Unbound needs, each once: the image the
+# last checked move replaced (this run's, or the one an earlier run recorded in
+# unbound/replaced-image - the mvance image, or a floating tag of the new one)
+# and any image in DS_RETIRED_IMAGES for Unbound. With DNS down they cannot be
+# pulled again.
 #-------------------------------------------------------------------------------
 ds_rollback_images() {
-    local entry glob ref
+    local entry glob ref want recorded file
+    local -a wanted=() globs=()
+    if [[ -n "${DS_UNBOUND_REPLACED_IMAGE}" ]]; then
+        wanted+=("${DS_UNBOUND_REPLACED_IMAGE}")
+    fi
+    file="$(ds_monitoring_dir)/unbound/replaced-image"
+    if [[ -r "${file}" ]]; then
+        # Only images Docker lists are printed: what the file says is compared with them, never passed on
+        IFS= read -r recorded <"${file}" || true
+        if [[ -n "${recorded}" ]]; then
+            wanted+=("${recorded}")
+        fi
+    fi
     for entry in "${DS_RETIRED_IMAGES[@]}"; do
-        [[ "${entry%%=*}" == "unbound" ]] || continue
-        glob="${entry#*=}"
-        while IFS= read -r ref; do
+        [[ "${entry%%=*}" == "unbound" ]] && globs+=("${entry#*=}")
+    done
+    while IFS= read -r ref; do
+        for want in "${wanted[@]}"; do
+            if [[ "${ref}" == "${want}" ]]; then
+                printf '%s\n' "${ref}"
+                continue 2
+            fi
+        done
+        for glob in "${globs[@]}"; do
             # The right-hand side is a glob
             # shellcheck disable=SC2053
-            [[ "${ref}" == ${glob} ]] && printf '%s\n' "${ref}"
-        done < <(_dsh_docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
-    done
+            if [[ "${ref}" == ${glob} ]]; then
+                printf '%s\n' "${ref}"
+                continue 2
+            fi
+        done
+    done < <(_dsh_docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
     return 0
 }
 
@@ -1600,8 +1744,10 @@ _dss_up_services() {
 # Function: ds_update_monitoring_stack
 # Updates every service of ~/internet-monitoring. An old Unbound goes first, by
 # the checked move in ds_unbound_migrate (pulled and checked before anything
-# stops, verified after, rolled back on a failure). Services with a build:
-# section (ntopng) are built locally and never pulled; the others are pulled
+# stops, verified after, rolled back on a failure). ntopng is built locally and
+# never pulled - by name (DS_LOCAL_BUILD_SERVICES), and so is any other service
+# with a build: section; a service the migration holds back (its definition
+# cannot take the newer image yet) is not pulled either. The others are pulled
 # one at a time. A failed build or pull never stops the rest, the stack is
 # always started, and Unbound is only restarted with a config that passes
 # unbound-checkconf - and is recreated when that config changed, so an edit is
@@ -1610,7 +1756,7 @@ _dss_up_services() {
 #-------------------------------------------------------------------------------
 ds_update_monitoring_stack() {
     local dir svc out skip_unbound=false check_unbound=true unbound_before unbound_after
-    local -a services=() buildable=() to_pull=() to_start=()
+    local -a services=() buildable=() held=() to_pull=() to_start=()
     dir="$(ds_monitoring_dir)"
     DS_SECURITY_PROBLEMS=()
     DS_UNBOUND_RECREATED=false
@@ -1639,6 +1785,7 @@ ds_update_monitoring_stack() {
 
     mapfile -t services < <(ds_monitoring_services)
     mapfile -t buildable < <(ds_monitoring_buildable_services)
+    mapfile -t held < <(ds_migration_held_services "${dir}")
     if [[ ${#services[@]} -eq 0 ]]; then
         _dsh_err "Docker Compose could not read ${dir}/docker-compose.yml"
         DS_SECURITY_PROBLEMS+=("compose file")
@@ -1659,6 +1806,16 @@ ds_update_monitoring_stack() {
 
     for svc in "${services[@]}"; do
         [[ "${svc}" == "unbound" && "${skip_unbound}" == "true" ]] && continue
+        if printf '%s\n' "${held[@]}" | grep -qx "${svc}"; then
+            _dsh_warn "Not pulling ${svc}: its definition cannot take a newer image yet (see the compose check above) - it keeps the image it has"
+            continue
+        fi
+        if ds_is_local_build "${svc}"; then
+            # Named, not guessed from a build: section: a definition without one is neither built nor pulled
+            printf '%s\n' "${buildable[@]}" | grep -qx "${svc}" \
+                || _dsh_warn "${svc} has no build: section in the compose files, so it is neither built nor pulled - its image is left as it is"
+            continue
+        fi
         printf '%s\n' "${buildable[@]}" | grep -qx "${svc}" || to_pull+=("${svc}")
     done
     _dsh_info "Pulling images: ${to_pull[*]}"

@@ -6,12 +6,21 @@
 #              for consistency, syntax, and completeness. Ensures setup,
 #              status, update, and remove scripts are properly synchronized.
 #
-# ✨ ENHANCED SHELLCHECK INTEGRATION ✨
-# Now includes comprehensive ShellCheck validation that matches VS Code extension:
-# • Uses same options: --check-sourced --enable=all --severity=style
+# ✨ SHELLCHECK INTEGRATION ✨
+# Runs ShellCheck with the options the VS Code extension uses:
+# • --check-sourced --enable=all --severity=style
 # • Catches ALL issues including style suggestions (SC2250, SC2312, etc.)
 # • Provides detailed breakdown by issue type (errors, warnings, info, style)
 # • Shows exact issue counts and examples for each script
+# • ShellCheck is only looked for, never installed (that would need sudo): when it is
+#   missing, the three ShellCheck categories say so, are skipped and end as a warning
+#
+# 🚦 EXIT STATUS 🚦
+# 0   no check failed (warnings are listed in the report and do not fail the run)
+# 1   at least one check failed, or the script was run as root or from the wrong directory
+# 64  unknown option
+# Every category reports its own result as it ends, and the summary is built from those
+# results, so a failure cannot be missed because its name did not match a pattern.
 #
 # 🧩 STACK, DEPLOY SET AND DRIFT CHECKS 🧩
 # Also validates what the Pi setup installs and what push_to_pi.sh deploys:
@@ -19,7 +28,8 @@
 #   milliseconds, unbound-checkconf) and the security compose file (docker compose
 #   config); ntopng is built locally and never pulled
 # • The container versions: the compose template's tags against the one list in
-#   lib/stack_versions.sh, no floating :latest tag for a pinned image, the
+#   lib/stack_versions.sh, the pinned-image table of README.md against the same list,
+#   no floating :latest tag for a pinned image, the
 #   abandoned Unbound image only in the rollback and migration code, a CMD (never
 #   CMD-SHELL) Unbound healthcheck, log limits on every template service
 # • No private key, key file, token, personal email or real network address
@@ -31,9 +41,9 @@
 #   and --drift (the scripts on the Pi against this repository). See --help.
 # 
 # Development Environment:
-#   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
 #   Shell: bash
-#   Dependencies: bash, config_loader.sh, drift_check.sh, shellcheck, various linting tools
+#   Dependencies: bash, config_loader.sh, drift_check.sh, shellcheck (optional, see above),
+#   docker compose (optional: the compose checks are skipped without it)
 # 
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -279,6 +289,31 @@ print_section() {
     rich_section "$1"
 }
 
+# Results of the category being run: begin_category resets them, print_check
+# counts every result into them (whoever printed it) and end_category turns them
+# into the category's outcome. A category's outcome is therefore what its own
+# checks said, never a guess from the names of the checks.
+CATEGORY_FAILURES=0
+CATEGORY_WARNINGS=0
+
+begin_category() {
+    CATEGORY_FAILURES=0
+    CATEGORY_WARNINGS=0
+}
+
+end_category() {
+    local category_name="$1"
+
+    if [[ ${CATEGORY_FAILURES} -gt 0 ]]; then
+        track_category_completion "${category_name}" "true"
+    elif [[ ${CATEGORY_WARNINGS} -gt 0 ]]; then
+        track_category_completion "${category_name}" "warn"
+    else
+        track_category_completion "${category_name}" "false"
+    fi
+    echo
+}
+
 print_check() {
     local check_name="$1"
     local status="$2"
@@ -316,10 +351,12 @@ print_check() {
         "FAIL")
             FAILED_CHECKS=$((FAILED_CHECKS + 1))
             FAILED_ITEMS+=("${check_name}")
+            CATEGORY_FAILURES=$((CATEGORY_FAILURES + 1))
             ;;
         "WARN")
             WARNING_CHECKS=$((WARNING_CHECKS + 1))
             WARNING_ITEMS+=("${check_name}")
+            CATEGORY_WARNINGS=$((CATEGORY_WARNINGS + 1))
             ;;
         *)
             echo "Error: Unknown status for tracking: ${status}" >&2
@@ -384,9 +421,7 @@ track_script_status() {
 # NEW: Enhanced trap statement validation
 check_trap_statements() {
     print_section "TRAP STATEMENT VALIDATION"
-    
-    local category_failures=0
-    local category_warnings=0
+    begin_category
     
     # Use configuration-driven script list
     
@@ -453,7 +488,6 @@ check_trap_statements() {
                     print_check "${script} trap statements" "PASS" "All trap statements properly formatted"
                 else
                     print_check "${script} trap statements" "FAIL" "${trap_details}"
-                    category_failures=$((category_failures + 1))
                 fi
             else
                 print_check "${script} trap statements" "PASS" "No trap statements found"
@@ -461,21 +495,13 @@ check_trap_statements() {
         fi
     done < <(get_scripts_for_check "executable" || true)
     
-    # Track category completion
-    if [[ ${category_failures} -gt 0 ]]; then
-        track_category_completion "Trap Statement Validation" "true"
-    elif [[ ${category_warnings} -gt 0 ]]; then
-        track_category_completion "Trap Statement Validation" "warn"
-    else
-        track_category_completion "Trap Statement Validation" "false"
-    fi
-    
-    echo
+    end_category "Trap Statement Validation"
 }
 
 # NEW: Check for unmatched delimiters
 check_unmatched_delimiters() {
     print_section "DELIMITER MATCHING VALIDATION"
+    begin_category
     
     # Use configuration-driven script list
     
@@ -552,12 +578,13 @@ check_unmatched_delimiters() {
             fi
         fi
     done < <(get_scripts_for_check "executable" || true)
-    echo
+    end_category "Delimiter Matching"
 }
 
 # NEW: Check for function boundary integrity
 check_function_boundaries() {
-    print_section "FUNCTION BOUNDARY VALIDATION"    
+    print_section "FUNCTION BOUNDARY VALIDATION"
+    begin_category
 
     while IFS= read -r script; do
         if [[ -n "${script}" ]] && check_file_exists "${script}"; then
@@ -628,12 +655,21 @@ check_function_boundaries() {
         fi
 
     done < <(get_scripts_for_check "executable" || true)
-    echo
+    end_category "Function Boundary"
+}
+
+# The lines of a script that are over 200 characters, as "line: characters". The length is in
+# characters, whatever the awk and the locale: awk counts bytes in the C locale (and mawk
+# always does), the box-drawing banners are three bytes a character, and a byte that
+# continues a UTF-8 character (0x80 to 0xBF) is not one more character.
+long_lines_in() {
+    LC_ALL=C awk '{ extra = gsub(/[\200-\277]/, "&"); chars = length($0) - extra; if (chars > 200) print NR ": " chars }' "$1"
 }
 
 # NEW: Check for string/quote integrity within specific statements
 check_statement_integrity() {
     print_section "STATEMENT INTEGRITY VALIDATION"
+    begin_category
     
     # Use configuration-driven script list
     
@@ -665,7 +701,7 @@ check_statement_integrity() {
             
             # Check for lines that are unusually long (might indicate merged content)
             local long_lines
-            long_lines=$(awk 'length($0) > 200 {print NR ": " length($0)}' "${script}" | head -3 || true)
+            long_lines=$({ long_lines_in "${script}" | head -3; } || true)
             if [[ -n "${long_lines}" ]]; then
                 while IFS= read -r long_line; do
                         integrity_issues=$((integrity_issues + 1))
@@ -683,15 +719,13 @@ check_statement_integrity() {
         fi
 
     done < <(get_scripts_for_check "executable" || true)
-    echo
+    end_category "Statement Integrity"
 }
 
 # Enhanced syntax check with more detailed error reporting
 check_syntax() {
     print_section "ENHANCED SYNTAX VALIDATION"
-    
-    local category_failures=0
-    local category_warnings=0
+    begin_category
 
     while IFS= read -r script; do
         if [[ -n "${script}" ]] && check_file_exists "${script}"; then
@@ -711,68 +745,61 @@ check_syntax() {
                     context="(around line ${line_num})"
                 fi
                 print_check "${script} syntax" "FAIL" "Syntax error ${context}: ${error_msg}"
-                category_failures=$((category_failures + 1))
             fi
         else
             print_check "${script} existence" "FAIL" "File not found"
-            category_failures=$((category_failures + 1))
         fi
     done < <(get_scripts_for_check "executable" || true)
     
-    # Track category completion
-    if [[ ${category_failures} -gt 0 ]]; then
-        track_category_completion "Enhanced Syntax Validation" "true"
-    elif [[ ${category_warnings} -gt 0 ]]; then
-        track_category_completion "Enhanced Syntax Validation" "warn"
-    else
-        track_category_completion "Enhanced Syntax Validation" "false"
-    fi
-    
-    echo
+    end_category "Enhanced Syntax Validation"
 }
 
-# Function to check ShellCheck installation and install if needed
-install_shellcheck() {
+# ShellCheck is looked for and never installed: an install needs sudo, and this
+# script changes nothing outside its own temporary directories (see --help).
+# Without it the ShellCheck categories say so and are skipped. Returns 0 when
+# ShellCheck is missing (the category has been reported and should end).
+shellcheck_missing() {
+    local category_label="$1"
+    local hint="Install it yourself (sudo apt install shellcheck, sudo dnf install ShellCheck or sudo pacman -S shellcheck) and run this again"
+
     if command -v shellcheck >/dev/null 2>&1; then
-        return 0
-    fi
-    
-    echo -e "${BLUE}📦 ShellCheck not found. Installing...${NC}"
-    
-    # Detect package manager and install ShellCheck
-    if command -v dnf >/dev/null 2>&1; then
-        sudo dnf install -y ShellCheck
-    elif command -v apt >/dev/null 2>&1; then
-        sudo apt update && sudo apt install -y shellcheck
-    elif command -v yum >/dev/null 2>&1; then
-        sudo yum install -y ShellCheck
-    elif command -v pacman >/dev/null 2>&1; then
-        sudo pacman -S --noconfirm shellcheck
-    elif command -v zypper >/dev/null 2>&1; then
-        sudo zypper install -y ShellCheck
-    else
-        echo -e "${RED}Unable to install ShellCheck: No supported package manager found${NC}"
         return 1
     fi
-    
-    # Verify installation
-    if command -v shellcheck >/dev/null 2>&1; then
-        echo -e "${GREEN}✅ ShellCheck installed successfully${NC}"
-        return 0
-    else
-        echo -e "${RED}❌ ShellCheck installation failed${NC}"
-        return 1
-    fi
+    print_check "${category_label}: skipped" "WARN" "ShellCheck is not installed here, so nothing was checked. ${hint}"
+    return 0
+}
+
+# Counts the findings of one level ("SC2086 (info): ...") in ShellCheck's output. The pattern
+# is a fixed string: the old ones, "\(error\):", were regex groups, so they never matched the
+# parenthesised level, every count was zero and a script with findings was reported as clean.
+shellcheck_level_count() {
+    local output="$1"
+    local level="$2"
+    local count
+
+    count=$(printf '%s\n' "${output}" | grep -cF "(${level}):" || true)
+    echo "${count}"
+}
+
+# The first lines of one level in ShellCheck's output, indented, for a sample under a result
+shellcheck_level_sample() {
+    local output="$1"
+    local lines="$2"
+    shift 2
+    local level
+
+    for level in "$@"; do
+        printf '%s\n' "${output}" | grep -F "(${level}):" || true
+    done | { head -n "${lines}" || true; } | sed 's/^/     /'
 }
 
 # Function to run ShellCheck validation
 check_shellcheck() {
     print_section "SHELLCHECK VALIDATION"
+    begin_category
     
-    # Install ShellCheck if not available
-    if ! install_shellcheck; then
-        print_check "ShellCheck installation" "FAIL" "Could not install ShellCheck"
-        echo
+    if shellcheck_missing "ShellCheck"; then
+        end_category "ShellCheck"
         return
     fi
     
@@ -804,29 +831,30 @@ check_shellcheck() {
             if [[ ${shellcheck_exit_code} -eq 0 ]]; then
                 print_check "${script} ShellCheck" "PASS" "No issues found"
             else
-                # Count different types of issues with more precise matching
+                # Count different types of issues
                 local error_count warning_count info_count style_count
-                error_count=$(echo "${shellcheck_output}" | grep -c "\(error\):" || true)
-                warning_count=$(echo "${shellcheck_output}" | grep -c "\(warning\):" || true)
-                info_count=$(echo "${shellcheck_output}" | grep -c "\(info\):" || true)
-                style_count=$(echo "${shellcheck_output}" | grep -c "\(style\):" || true)
+                error_count=$(shellcheck_level_count "${shellcheck_output}" "error")
+                warning_count=$(shellcheck_level_count "${shellcheck_output}" "warning")
+                info_count=$(shellcheck_level_count "${shellcheck_output}" "info")
+                style_count=$(shellcheck_level_count "${shellcheck_output}" "style")
                 
                 local total_issues=$((error_count + warning_count + info_count + style_count))
                 
                 if [[ ${error_count} -gt 0 ]]; then
                     print_check "${script} ShellCheck" "FAIL" "${total_issues} issues (${error_count} errors, ${warning_count} warnings, ${info_count} info, ${style_count} style)"
                     echo -e "${RED}   Sample errors:${NC}"
-                    { echo "${shellcheck_output}" | grep "\(error\):" | head -2 | sed 's/^/     /' || true; }
+                    shellcheck_level_sample "${shellcheck_output}" 2 "error"
                 elif [[ ${warning_count} -gt 0 ]]; then
                     print_check "${script} ShellCheck" "WARN" "${total_issues} issues (${warning_count} warnings, ${info_count} info, ${style_count} style)"
                     echo -e "${YELLOW}   Sample warnings:${NC}"
-                    { echo "${shellcheck_output}" | grep "\(warning\):" | head -2 | sed 's/^/     /' || true; }
+                    shellcheck_level_sample "${shellcheck_output}" 2 "warning"
                 elif [[ $((info_count + style_count)) -gt 0 ]]; then
                     print_check "${script} ShellCheck" "WARN" "${total_issues} issues (${info_count} info, ${style_count} style)"
                     echo -e "${YELLOW}   Sample style/info issues:${NC}"
-                    { echo "${shellcheck_output}" | grep -E "\(info\):|\ (style\):" | head -2 | sed 's/^/     /' || true; }
+                    shellcheck_level_sample "${shellcheck_output}" 2 "info" "style"
                 else
-                    print_check "${script} ShellCheck" "PASS" "No issues found"
+                    # A nonzero status with nothing to count: ShellCheck could not read or parse the script
+                    print_check "${script} ShellCheck" "FAIL" "ShellCheck exited with status ${shellcheck_exit_code} and reported nothing it could count: ${shellcheck_output//$'\n'/ }"
                 fi
                 
                 # Show detailed breakdown if there are many issues
@@ -839,17 +867,16 @@ check_shellcheck() {
         fi
 
     done < <(get_scripts_for_check "executable" || true)
-    echo
+    end_category "ShellCheck"
 }
 
 # Function to run ShellCheck on all shell scripts
 check_all_shell_scripts() {
     print_section "COMPREHENSIVE SHELLCHECK VALIDATION"
+    begin_category
     
-    # Install ShellCheck if not available
-    if ! install_shellcheck; then
-        print_check "ShellCheck installation" "FAIL" "Could not install ShellCheck"
-        echo
+    if shellcheck_missing "All Shell Scripts ShellCheck"; then
+        end_category "All Shell Scripts"
         return
     fi
     
@@ -859,30 +886,29 @@ check_all_shell_scripts() {
     
     # Run shellcheck on all shell scripts found recursively
     local shellcheck_output
-    local shellcheck_exit_code
+    local shellcheck_exit_code=0
     local script_count
+    local -a script_files=()
     
     # Count total shell scripts
-    script_count=$(find . -type f -name "*.sh" | wc -l || true)
+    mapfile -d '' -t script_files < <(find . -type f -name "*.sh" -print0 || true)
+    script_count=${#script_files[@]}
     echo -e "${CYAN}Found ${script_count} shell script(s) to check${NC}"
     
-    # Run the comprehensive shellcheck with VS Code extension options
-    shellcheck_output=$(find . -type f -name "*.sh" -print0 | xargs -0 shellcheck --check-sourced --enable=all --color=never --severity=style 2>&1 || true)
-    shellcheck_exit_code=$?
+    # Run the comprehensive shellcheck with VS Code extension options. The exit status is kept: it
+    # is 1 when ShellCheck reported anything, and this check used to throw it away (a trailing
+    # "|| true" inside the command substitution), so it could only ever pass.
+    shellcheck_output=$(shellcheck --check-sourced --enable=all --color=never --severity=style "${script_files[@]}" 2>&1) || shellcheck_exit_code=$?
     
     if [[ ${shellcheck_exit_code} -eq 0 ]]; then
         print_check "All Shell Scripts ShellCheck" "PASS" "All ${script_count} scripts passed comprehensive validation"
     else
-        # Count different types of issues with more accurate matching
+        # Count different types of issues
         local error_count warning_count info_count style_count
-        error_count=$(echo "${shellcheck_output}" | grep -c "\(error\):" 2>/dev/null || true)
-        error_count=$(echo "${error_count}" | tr -d '\n\r ' || true)
-        warning_count=$(echo "${shellcheck_output}" | grep -c "\(warning\):" 2>/dev/null || true)
-        warning_count=$(echo "${warning_count}" | tr -d '\n\r ' || true)
-        info_count=$(echo "${shellcheck_output}" | grep -c "\(info\):" 2>/dev/null || true)
-        info_count=$(echo "${info_count}" | tr -d '\n\r ' || true)
-        style_count=$(echo "${shellcheck_output}" | grep -c "\(style\):" 2>/dev/null || true)
-        style_count=$(echo "${style_count}" | tr -d '\n\r ' || true)
+        error_count=$(shellcheck_level_count "${shellcheck_output}" "error")
+        warning_count=$(shellcheck_level_count "${shellcheck_output}" "warning")
+        info_count=$(shellcheck_level_count "${shellcheck_output}" "info")
+        style_count=$(shellcheck_level_count "${shellcheck_output}" "style")
 
         local total_issues=$((error_count + warning_count + info_count + style_count))
 
@@ -890,19 +916,20 @@ check_all_shell_scripts() {
             print_check "All Shell Scripts ShellCheck" "FAIL" \
                 "${total_issues} issues across ${script_count} scripts (${error_count} errors, ${warning_count} warnings, ${info_count} info, ${style_count} style)"
             echo -e "${RED}   Sample issues:${NC}"
-            echo "${shellcheck_output}" | { head -5 || true; } | sed 's/^/     /'
+            shellcheck_level_sample "${shellcheck_output}" 5 "error"
         elif [[ ${warning_count} -gt 0 ]]; then
             print_check "All Shell Scripts ShellCheck" "WARN" \
                 "${total_issues} issues across ${script_count} scripts (${warning_count} warnings, ${info_count} info, ${style_count} style)"
             echo -e "${YELLOW}   Sample issues:${NC}"
-            echo "${shellcheck_output}" | { head -3 || true; } | sed 's/^/     /'
+            shellcheck_level_sample "${shellcheck_output}" 3 "warning"
         elif [[ $((info_count + style_count)) -gt 0 ]]; then
             print_check "All Shell Scripts ShellCheck" "WARN" \
                 "${total_issues} issues across ${script_count} scripts (${info_count} info, ${style_count} style)"
             echo -e "${YELLOW}   Sample style/info issues:${NC}"
-            echo "${shellcheck_output}" | { head -3 || true; } | sed 's/^/     /'
+            shellcheck_level_sample "${shellcheck_output}" 3 "info" "style"
         else
-            print_check "All Shell Scripts ShellCheck" "PASS" "No issues found across ${script_count} scripts"
+            # A nonzero status and nothing to count: ShellCheck could not read or parse something
+            print_check "All Shell Scripts ShellCheck" "FAIL" "ShellCheck exited with status ${shellcheck_exit_code} and no finding to count: ${shellcheck_output//$'\n'/ }"
         fi
         
         # Provide command for detailed analysis
@@ -910,17 +937,16 @@ check_all_shell_scripts() {
             echo -e "${CYAN}   For detailed analysis, run: find . -name '*.sh' -exec shellcheck --check-sourced --enable=all {} +${NC}"
         fi
     fi
-    echo
+    end_category "All Shell Scripts"
 }
 
 # Function to run VS Code extension compatible ShellCheck
 check_vscode_shellcheck() {
     print_section "VS CODE EXTENSION COMPATIBLE SHELLCHECK"
+    begin_category
     
-    # Install ShellCheck if not available
-    if ! install_shellcheck; then
-        print_check "ShellCheck installation" "FAIL" "Could not install ShellCheck"
-        echo
+    if shellcheck_missing "VS Code ShellCheck Compatibility"; then
+        end_category "VS Code ShellCheck"
         return
     fi
     
@@ -1018,7 +1044,7 @@ check_vscode_shellcheck() {
         echo -e "${CYAN}💡 To see issues in VS Code format, run:${NC}"
         echo -e "   ${YELLOW}shellcheck --check-sourced --enable=all --format=gcc script.sh${NC}"
     fi
-    echo
+    end_category "VS Code ShellCheck"
 }
 
 # [Include all other existing functions: check_permissions, check_duplicate_functions, etc.]
@@ -1108,54 +1134,10 @@ console.print(table)
 # Stack, deploy-set, package URL and drift checks
 #===============================================================================
 
-# Categories added to the original eight. generate_report counts them with
-# those. Each entry is "<name>|<true|warn|false>", the outcome words that
-# track_category_completion takes.
-declare -a EXTRA_CATEGORIES=()
-
-track_extra_category() {
-    local category_name="$1"
-    local has_failures="$2"
-
-    EXTRA_CATEGORIES+=("${category_name}|${has_failures}")
-    track_category_completion "${category_name}" "${has_failures}"
-}
-
-# Results of the category being run: begin_category resets them, category_check
-# fills them and end_category turns them into the category's outcome
-CATEGORY_FAILURES=0
-CATEGORY_WARNINGS=0
-
-begin_category() {
-    CATEGORY_FAILURES=0
-    CATEGORY_WARNINGS=0
-}
-
-# print_check that also counts the result for the category being run
+# print_check, named for the checks that report through a category: print_check
+# counts the result for the category being run (begin_category .. end_category)
 category_check() {
-    local check_name="$1"
-    local status="$2"
-    local details="${3:-}"
-
-    print_check "${check_name}" "${status}" "${details}"
-    case "${status}" in
-        "FAIL") CATEGORY_FAILURES=$((CATEGORY_FAILURES + 1)) ;;
-        "WARN") CATEGORY_WARNINGS=$((CATEGORY_WARNINGS + 1)) ;;
-        *) ;;
-    esac
-}
-
-end_category() {
-    local category_name="$1"
-
-    if [[ ${CATEGORY_FAILURES} -gt 0 ]]; then
-        track_extra_category "${category_name}" "true"
-    elif [[ ${CATEGORY_WARNINGS} -gt 0 ]]; then
-        track_extra_category "${category_name}" "warn"
-    else
-        track_extra_category "${category_name}" "false"
-    fi
-    echo
+    print_check "$@"
 }
 
 SECURITY_STACK_DIR="deathstar-pi-hole-setup/stack/internet-monitoring"
@@ -1234,12 +1216,15 @@ compose_service_names() {
     ' "$1"
 }
 
-# One service of a compose file: from its key to the next service key
+# One service of a compose file: from its key to the next service key. Whole-line comments are
+# left out, so a setting that is only mentioned in a comment (a commented-out max-size, a
+# CMD-SHELL kept as a note) is not read as set
 compose_service_block() {
     awk -v wanted="$2" '
         /^[^[:space:]#]/ { in_service = 0 }
         $0 ~ "^  " wanted ":[[:space:]]*(#.*)?$" { in_service = 1; next }
         in_service && /^  [^ #]/ { exit }
+        in_service && /^[[:space:]]*#/ { next }
         in_service { print }
     ' "$1"
 }
@@ -1733,6 +1718,59 @@ check_image_references_agree() {
     fi
 }
 
+# The pinned-image table of README.md is generated from the list (ds_stack_markdown_table in
+# lib/stack_versions.sh) and sits between two marker lines. check_image_references_agree only
+# catches a tag that is stale; this one also catches a row nobody added, removed or reordered
+check_readme_version_table() {
+    local name="README pinned-image table matches the version list"
+    local readme="README.md"
+    local begin='<!-- stack-versions:begin -->' end='<!-- stack-versions:end -->'
+    local want content have found="" shown=0 i rows
+    local -a want_rows=() have_rows=()
+
+    if [[ ! -f "${readme}" ]]; then
+        category_check "${name}" "FAIL" "${readme} not found"
+        return
+    fi
+    if ! want=$(
+        # shellcheck disable=SC1091
+        source "deathstar-pi-hole-setup/lib/stack_versions.sh" || exit 1
+        ds_stack_markdown_table
+    ); then
+        category_check "${name}" "FAIL" "Could not read the list in deathstar-pi-hole-setup/lib/stack_versions.sh"
+        return
+    fi
+    # Without carriage returns, so a Windows checkout compares the same
+    content=$(tr -d '\r' <"${readme}")
+    if [[ "$(grep -cxF -- "${begin}" <<<"${content}" || true)" != "1" || "$(grep -cxF -- "${end}" <<<"${content}" || true)" != "1" ]]; then
+        category_check "${name}" "FAIL" "${readme} must have the lines ${begin} and ${end} once each, around the table"
+        return
+    fi
+    have=$(awk -v b="${begin}" -v e="${end}" '$0 == b { on = 1; next } $0 == e { on = 0 } on' <<<"${content}")
+    # Blank lines around the table (a Markdown table needs them) are not part of it
+    have="${have#"${have%%[!$'\n']*}"}"
+    mapfile -t want_rows <<<"${want}"
+    mapfile -t have_rows <<<"${have}"
+    rows=${#want_rows[@]}
+    if [[ ${#have_rows[@]} -gt ${rows} ]]; then
+        rows=${#have_rows[@]}
+    fi
+    for ((i = 0; i < rows; i++)); do
+        if [[ "${want_rows[i]:-}" != "${have_rows[i]:-}" ]]; then
+            shown=$((shown + 1))
+            if [[ ${shown} -le 3 ]]; then
+                found+=" line $((i + 1)) of the table has \"${have_rows[i]:-nothing}\" but the list gives \"${want_rows[i]:-nothing}\";"
+            fi
+        fi
+    done
+
+    if [[ ${shown} -eq 0 ]]; then
+        category_check "${name}" "PASS" "${#want_rows[@]} lines, the same as ds_stack_markdown_table prints"
+    else
+        category_check "${name}" "FAIL" "Regenerate it (source deathstar-pi-hole-setup/lib/stack_versions.sh && ds_stack_markdown_table):${found}"
+    fi
+}
+
 # The abandoned mvance Unbound image appears only where the migration and rollback need to name
 # it: the code that recognises and swaps it, the audit's old-image notice and the notes
 check_no_mvance() {
@@ -1779,7 +1817,7 @@ check_unbound_healthcheck() {
     local test_re='test:[[:space:]]*\["CMD",[[:space:]]*"drill",[[:space:]]*"-p",[[:space:]]*"5335",[[:space:]]*"@127\.0\.0\.1"'
     local block
 
-    block=$(compose_service_block "${compose}" unbound | grep -vE '^[[:space:]]*#' || true)
+    block=$(compose_service_block "${compose}" unbound || true)
     if [[ -z "${block}" ]]; then
         category_check "${name}" "FAIL" "The unbound service was not found in ${compose}"
     elif [[ "${block}" == *CMD-SHELL* ]]; then
@@ -1845,6 +1883,7 @@ check_stack_versions() {
     check_template_versions
     check_no_floating_tags
     check_image_references_agree
+    check_readme_version_table
     check_no_mvance
     check_unbound_healthcheck
     check_drill_argument_order
@@ -2216,96 +2255,25 @@ check_pi_drift() {
 generate_report() {
     print_section "INTEGRITY CHECK REPORT"
     
-    # Calculate total validation categories
-    # We have 6 main validation categories: Enhanced Syntax, Trap Statement, Delimiter Matching, 
-    # Function Boundary, Statement Integrity, ShellCheck, plus 2 comprehensive checks,
-    # plus one category for every stack, deploy-set, URL or drift check that ran
-    local total_categories=$((8 + ${#EXTRA_CATEGORIES[@]}))
+    # Every category reported its own outcome (end_category), from the results of its own
+    # checks. There is no matching of check names to categories to get wrong: a failure that
+    # no name pattern knew used to be counted nowhere, and the summary said EXCELLENT over it.
+    local total_categories=${TOTAL_CATEGORIES}
+    local failed_categories=${FAILED_CATEGORIES}
+    local warning_categories=${WARNING_CATEGORIES}
+    local passed_categories=${PASSED_CATEGORIES}
     
-    # Count categories with issues
-    local failed_categories=0
-    local warning_categories=0
-    local passed_categories=0
-    
-    # Analyze results by category based on individual check results
-    # Enhanced Syntax Validation
-    local syntax_failures=0
-    for item in "${FAILED_ITEMS[@]}"; do
-        if [[ "${item}" =~ syntax ]]; then
-            syntax_failures=$((syntax_failures + 1))
-        fi
-    done
-    
-    # Count categories based on whether they have any failures
-    local categories=("Enhanced Syntax" "Trap Statement" "Delimiter Matching" "Function Boundary" "Statement Integrity" "ShellCheck" "All Shell Scripts" "VS Code ShellCheck")
-    
-    for category in "${categories[@]}"; do
-        local has_failures=false
-        local has_warnings=false
-        
-        for item in "${FAILED_ITEMS[@]}"; do
-            if [[ "${item}" =~ ${category,,} ]] || [[ "${item}" =~ syntax|trap|delimiter|function|statement|shellcheck ]]; then
-                case "${category}" in
-                    "Enhanced Syntax")
-                        if [[ "${item}" =~ syntax ]]; then has_failures=true; fi
-                        ;;
-                    "Trap Statement")
-                        if [[ "${item}" =~ trap ]]; then has_failures=true; fi
-                        ;;
-                    "Delimiter Matching")
-                        if [[ "${item}" =~ delimiter ]]; then has_failures=true; fi
-                        ;;
-                    "Function Boundary")
-                        if [[ "${item}" =~ function ]]; then has_failures=true; fi
-                        ;;
-                    "Statement Integrity")
-                        if [[ "${item}" =~ statement ]]; then has_failures=true; fi
-                        ;;
-                    "ShellCheck"|"All Shell Scripts")
-                        if [[ "${item}" =~ [Ss]hell[Cc]heck ]]; then has_failures=true; fi
-                        ;;
-                    "VS Code ShellCheck")
-                        if [[ "${item}" =~ "VS Code ShellCheck" ]]; then has_failures=true; fi
-                        ;;
-                    *)
-                        # Default case - check for generic patterns
-                        ;;
-                esac
-            fi
-        done
-        
-        if [[ "${has_failures}" == "false" ]]; then
-            for item in "${WARNING_ITEMS[@]}"; do
-                case "${category}" in
-                    "VS Code ShellCheck")
-                        if [[ "${item}" =~ "VS Code ShellCheck" ]]; then has_warnings=true; fi
-                        ;;
-                    *)
-                        # Default case for warnings
-                        ;;
-                esac
-            done
-        fi
-        
-        if [[ "${has_failures}" == "true" ]]; then
-            failed_categories=$((failed_categories + 1))
-        elif [[ "${has_warnings}" == "true" ]]; then
-            warning_categories=$((warning_categories + 1))
-        else
-            passed_categories=$((passed_categories + 1))
-        fi
-    done
-    
-    local extra
-    for extra in "${EXTRA_CATEGORIES[@]}"; do
-        case "${extra##*|}" in
-            "true") failed_categories=$((failed_categories + 1)) ;;
-            "warn") warning_categories=$((warning_categories + 1)) ;;
-            *) passed_categories=$((passed_categories + 1)) ;;
-        esac
-    done
+    # A result is counted even if it was reported outside any category: FAILED_CHECKS goes up
+    # for every FAIL, so such a failure still fails the run and is never called EXCELLENT
+    if [[ ${FAILED_CHECKS} -gt 0 && ${failed_categories} -eq 0 ]]; then
+        failed_categories=1
+        total_categories=$((total_categories + 1))
+    fi
 
-    local success_rate=$((passed_categories * 100 / total_categories))
+    local success_rate=0
+    if [[ ${total_categories} -gt 0 ]]; then
+        success_rate=$((passed_categories * 100 / total_categories))
+    fi
     local overall_status
     if [[ ${failed_categories} -eq 0 ]]; then
         overall_status="EXCELLENT"
@@ -2341,6 +2309,11 @@ generate_report() {
     
     print_script_status_table
     
+    if [[ ${FAILED_CHECKS} -gt 0 || ${failed_categories} -gt 0 ]]; then
+        echo -e "${RED}❌ Integrity check FAILED: ${FAILED_CHECKS} check(s) failed (exit status 1)${NC}"
+        return 1
+    fi
+    
     echo -e "${GREEN}✨ Enhanced integrity check completed!${NC}"
 }
 
@@ -2350,7 +2323,9 @@ Usage: ./integrity-check.sh [--urls] [--drift] [--online] [--skip-tests] [-h | -
 
 Validates the scripts, the shipped security stack, the container versions, the deploy
 set and the unit tests in tests/. It runs offline by default and never changes
-anything outside its own temporary directories.
+anything outside its own temporary directories: it does not install anything
+either. Three categories need ShellCheck; when it is missing they say so and are
+skipped (a warning).
 
   --urls        also check that the pinned ntopng packages can still be downloaded
   --drift       also compare the scripts on the Pi with this repository (read-only
@@ -2358,6 +2333,10 @@ anything outside its own temporary directories.
   --online      both of the above
   --skip-tests  leave out the unit tests in tests/ (about half a minute)
   -h, --help    show this help
+
+Exit status: 0 when no check failed (warnings are listed and do not fail the run),
+1 when at least one check failed, or when it is run as root or from the wrong
+directory, 64 for an unknown option.
 
 For a drift check with exit codes, use ./push_to_pi.sh --check-drift.
 EOF
@@ -2430,15 +2409,19 @@ main() {
     # check_duplicate_functions
     # etc.
     
-    # Generate final report
+    # Generate final report: its status is the exit status of the run
+    # (1 when any check failed, 0 otherwise)
     generate_report
 }
 
-# Check if running as root
-if [[ ${EUID} -eq 0 ]]; then
-   echo -e "${RED}❌ This script should not be run as root${NC}"
-   exit 1
-fi
+# Run only when executed, so the unit tests can source the functions
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    # Check if running as root
+    if [[ ${EUID} -eq 0 ]]; then
+        echo -e "${RED}❌ This script should not be run as root${NC}"
+        exit 1
+    fi
 
-# Run main function
-main "$@"
+    main "$@"
+    exit $?
+fi

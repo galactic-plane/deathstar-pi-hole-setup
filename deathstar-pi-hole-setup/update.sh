@@ -459,17 +459,43 @@ update_service() {
     fi
 }
 
+# Function to add Suricata's cron jobs when the monitoring update has just brought Suricata in.
+# The hardening pass runs before the update; on an install from before Suricata was part of the
+# stack it had nothing to schedule, and without this the jobs would wait for the next update.sh.
+schedule_suricata_upkeep() {
+    local problem
+    print_status "🛡️  Suricata is new on this install - scheduling its rule updates and log rotation..."
+    DS_SYS_PROBLEMS=()
+    # shellcheck disable=SC2310  # a failure is reported below, not fatal
+    if ds_sys_suricata_upkeep; then
+        return 0
+    fi
+    # shellcheck disable=SC2154  # DS_SYS_PROBLEMS is defined in lib/system_hardening.sh
+    for problem in "${DS_SYS_PROBLEMS[@]}"; do
+        add_attention "System hardening: ${problem}"
+    done
+    if [[ ${#DS_SYS_PROBLEMS[@]} -eq 0 ]]; then
+        add_attention "System hardening: Suricata's cron jobs could not be added (see above)"
+    fi
+    print_warning "⚠️ Suricata's cron jobs need attention (see above)"
+}
+
 # Function to update the internet-monitoring stack: Grafana, Prometheus, the
 # exporters and the security services. update_service cannot do this: it pulls
 # every image (ntopng is built locally and has no registry image) and skips
 # the restart as soon as one pull fails.
 update_monitoring_stack() {
     local dir="${CONFIG_DIR}/internet-monitoring"
-    local problems status=0
+    local problems status=0 had_suricata="false"
 
     if ! check_directory "${dir}" "Internet Monitoring"; then
         print_warning "⚠️ Skipping Internet Monitoring (not installed or directory not found)"
         return 1
+    fi
+
+    # shellcheck disable=SC2310  # the answer is only recorded
+    if ds_sys_suricata_present; then
+        had_suricata="true"
     fi
 
     print_status "🔄 Updating Internet Monitoring (including Unbound, Suricata, ntopng, Alertmanager and ntfy)..."
@@ -479,6 +505,11 @@ update_monitoring_stack() {
         status=1
         problems=$(ds_security_problems_text)
         UPDATE_ATTENTION+=("Internet Monitoring: ${problems:-could not be updated} (check: cd ${dir} && docker compose ps)")
+    fi
+
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if [[ "${had_suricata}" != "true" ]] && ds_sys_suricata_present; then
+        schedule_suricata_upkeep
     fi
 
     # The old resolver is never stopped before the new one is checked; when the
@@ -604,8 +635,10 @@ cleanup_docker() {
     # registry, so it cannot be pulled back, but it can be rebuilt from its
     # Dockerfile (docker compose build ntopng in ~/internet-monitoring, which
     # the monitoring update above does on every run). The image a rollback of
-    # Unbound needs is kept as well (ds_prune_unused_images): with DNS down the
-    # Pi could not pull it again. (docker system prune would also delete any
+    # Unbound needs is kept as well (ds_prune_unused_images): the one the last
+    # checked move replaced - the retired image, or a floating klutchell tag
+    # - and any other retired Unbound image. With DNS down the Pi could not pull it
+    # again. (docker system prune would also delete any
     # stopped containers and unused networks, including ones you stopped on
     # purpose.)
     if ds_prune_unused_images; then
@@ -717,6 +750,9 @@ restore_security_override() {
 # Function to update internet-pi repository and re-run playbook
 update_via_playbook() {
     print_status "🔄 Updating via Ansible playbook method..."
+
+    # The menu refuses this already; asking again keeps a hand-written base file safe from any other caller
+    ds_playbook_guard || return 1
     
     if [[ -d "${INTERNET_PI_DIR}" ]]; then
         cd "${INTERNET_PI_DIR}" || return 1
@@ -868,6 +904,44 @@ check_non_docker_updates() {
     return "${exit_code}"
 }
 
+# Asks which update method to use and sets UPDATE_METHOD (Cancel exits). The playbook is not accepted over
+# security services that were written into docker-compose.yml by hand: ds_playbook_guard says why, and the
+# question is asked again.
+choose_update_method() {
+    local choice
+    echo -e "${YELLOW}Choose update method:${NC}"
+    echo "1. 🐳 Docker Compose method (faster, component-by-component)"
+    echo "2. 📦 Ansible Playbook method (complete refresh)"
+    echo "3. ❌ Cancel"
+    echo
+
+    while true; do
+        read -r -p "Enter your choice (1-3): " choice
+        case ${choice} in
+            1)
+                UPDATE_METHOD="docker"
+                break
+            ;;
+            2)
+                # shellcheck disable=SC2310  # the guard says why it refuses
+                if ! ds_playbook_guard; then
+                    print_status "The playbook was refused - choose 1 or 3"
+                    continue
+                fi
+                UPDATE_METHOD="playbook"
+                break
+            ;;
+            3)
+                print_status "Update cancelled by user"
+                exit 0
+            ;;
+            *)
+                print_error "Invalid choice. Please enter 1, 2, or 3."
+            ;;
+        esac
+    done
+}
+
 # Main update function
 main() {
     local attention_item ntfy_url ntfy_note
@@ -965,32 +1039,7 @@ main() {
     fi
     
     # Ask user for update method
-    echo -e "${YELLOW}Choose update method:${NC}"
-    echo "1. 🐳 Docker Compose method (faster, component-by-component)"
-    echo "2. 📦 Ansible Playbook method (complete refresh)"
-    echo "3. ❌ Cancel"
-    echo
-    
-    while true; do
-        read -r -p "Enter your choice (1-3): " choice
-        case ${choice} in
-            1)
-                UPDATE_METHOD="docker"
-                break
-            ;;
-            2)
-                UPDATE_METHOD="playbook"
-                break
-            ;;
-            3)
-                print_status "Update cancelled by user"
-                exit 0
-            ;;
-            *)
-                print_error "Invalid choice. Please enter 1, 2, or 3."
-            ;;
-        esac
-    done
+    choose_update_method
     
     echo
     

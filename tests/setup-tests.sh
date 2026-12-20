@@ -67,13 +67,17 @@ log_info() { :; }
 is_state_complete() { return 1; }
 command_exists() { [[ -n "${HAVE_TAILSCALE:-}" ]]; }
 pgrep() { [[ -f "${FAKE_STATE}/rpi-connectd" ]]; }
-# The commands the fakes know run; everything else is only logged
+# The commands the fakes know run; everything else is only logged (and its input read, as the real one would)
 sudo() {
     echo "sudo $*" >>"${FAKE_STATE}/sudo.log"
     case "$1" in
         ufw | systemctl | apt-get | loginctl | journalctl | sshd) "$@" ;;
         apt) echo "apt $*" >>"${FAKE_STATE}/apt.log" ;;
-        *) cat >/dev/null 2>&1 </dev/null || true ;;
+        *)
+            if [[ ! -t 0 ]]; then
+                cat >/dev/null 2>&1 || true
+            fi
+            ;;
     esac
     return 0
 }
@@ -87,8 +91,8 @@ _dsh_warn() { echo "WARN: $*" >>"${OUT}"; }
 _dsh_err() { echo "ERR: $*" >>"${OUT}"; }
 _dsh_fix() { echo "FIX: $*" >>"${OUT}"; }
 
-for fn in set_state record_state_fact get_current_state rpi_connect_pkg_installed rpi_connect_opted_in \
-    configure_rpi_connect_for_console configure_docker_log_defaults harden_pi_security; do
+for fn in set_state record_state_fact state_fact record_state_fact_once get_current_state rpi_connect_pkg_installed rpi_connect_opted_in \
+    configure_rpi_connect_for_console configure_docker_log_defaults harden_pi_security offer_autologin_removal; do
     # shellcheck disable=SC1090
     source <(cut_fn "${fn}")
 done
@@ -131,6 +135,23 @@ t_ok "and keeps the fact" state_has "X_FACT=1"
 rm -f "${STATE_FILE}"
 set_state "SYSTEM_UPDATE"
 t_eq "no facts: one line" "$(wc -l <"${STATE_FILE}" | tr -d ' ')" 1
+
+new_env
+printf 'HOSTNAME_CHANGE\nRPI_CONNECT_OPT_IN=true\nRPI_CONNECT_OPT_IN_EXTRA=x\n' >"${STATE_FILE}"
+t_eq "state_fact reads a recorded value" "$(state_fact RPI_CONNECT_OPT_IN)" "true"
+t_eq "state_fact is exact: a longer key is not a match" "$(state_fact RPI_CONNECT)" ""
+t_eq "state_fact of a key never recorded is empty" "$(state_fact NOT_THERE)" ""
+rm -f "${STATE_FILE}"
+t_eq "state_fact with no state file is empty" "$(state_fact RPI_CONNECT_OPT_IN)" ""
+record_state_fact_once "ONCE_FACT" "first"
+record_state_fact_once "ONCE_FACT" "second"
+t_ok "a fact recorded once keeps its first value" state_has "ONCE_FACT=first"
+t_eq "and has one line" "$(grep -c '^ONCE_FACT=' "${STATE_FILE}")" 1
+record_state_fact_once "ONCE_FACT" "false"
+t_ok "a first value of false is kept too" state_has "ONCE_FACT=first"
+record_state_fact_once "FALSE_FACT" "false"
+record_state_fact_once "FALSE_FACT" "true"
+t_ok "a false is a recorded value that a later true does not replace" state_has "FALSE_FACT=false"
 
 #===============================================================================
 t_section "Raspberry Pi Connect is opt-in"
@@ -218,6 +239,48 @@ echo "PI5_OPTIMIZATIONS" >"${STATE_FILE}"
 DS_ENABLE_RPI_CONNECT=yes connect_run
 t_not "opted in with lite already there: no second install" grep -q 'install -y rpi-connect-lite' "${FAKE_STATE}/apt.log"
 t_ok "lite is remembered" state_has "RPI_CONNECT_LITE_ORIGINALLY_INSTALLED=true"
+
+t_section "Raspberry Pi Connect: a run that resumes keeps what the first run recorded"
+# A run that stops after the swap and is started again finds rpi-connect gone and rpi-connect-lite
+# there. Recording that would tell remove.sh the full package was never installed.
+new_env
+: >"${FAKE_STATE}/pkg.rpi-connect"
+echo "PI5_OPTIMIZATIONS" >"${STATE_FILE}"
+(
+    set_state() { return 1; }
+    set -e
+    DS_ENABLE_RPI_CONNECT=yes configure_rpi_connect_for_console
+) >/dev/null 2>&1 </dev/null
+t_eq "the first run stopped before the step was marked complete" "$(head -n1 "${STATE_FILE}")" "PI5_OPTIMIZATIONS"
+t_ok "the first run recorded the full package as there before" state_has "RPI_CONNECT_ORIGINALLY_INSTALLED=true"
+t_ok "the first run recorded that lite was not" state_has "RPI_CONNECT_LITE_ORIGINALLY_INSTALLED=false"
+t_ok "the first run recorded the opt-in" state_has "RPI_CONNECT_OPT_IN=true"
+rm -f "${FAKE_STATE}/pkg.rpi-connect"
+: >"${FAKE_STATE}/pkg.rpi-connect-lite"
+DS_ENABLE_RPI_CONNECT=yes connect_run
+t_ok "the resumed run: the full package is still recorded as there before" state_has "RPI_CONNECT_ORIGINALLY_INSTALLED=true"
+t_ok "the resumed run: lite is still recorded as not there before" state_has "RPI_CONNECT_LITE_ORIGINALLY_INSTALLED=false"
+t_eq "the resumed run: one line for each fact" "$(grep -c '^RPI_CONNECT_ORIGINALLY_INSTALLED=' "${STATE_FILE}")" 1
+t_eq "the resumed run completes the step" "$(head -n1 "${STATE_FILE}")" "RPI_CONNECT_CONSOLE"
+
+# the same, when the resumed run no longer says yes: the swap already happened
+new_env
+: >"${FAKE_STATE}/pkg.rpi-connect"
+echo "PI5_OPTIMIZATIONS" >"${STATE_FILE}"
+(
+    set_state() { return 1; }
+    set -e
+    DS_ENABLE_RPI_CONNECT=yes configure_rpi_connect_for_console
+) >/dev/null 2>&1 </dev/null
+rm -f "${FAKE_STATE}/pkg.rpi-connect"
+: >"${FAKE_STATE}/pkg.rpi-connect-lite"
+unset DS_ENABLE_RPI_CONNECT
+connect_run
+out="$(out_text)"
+t_ok "no longer a yes: the opt-in stays recorded, remove.sh must put the packages back" state_has "RPI_CONNECT_OPT_IN=true"
+t_ok "no longer a yes: the full package is still recorded as there before" state_has "RPI_CONNECT_ORIGINALLY_INSTALLED=true"
+t_has "no longer a yes: it says the earlier run's setup stays recorded" "${out}" "An earlier run of this step set Connect up"
+t_eq "no longer a yes: the step completes" "$(head -n1 "${STATE_FILE}")" "RPI_CONNECT_CONSOLE"
 
 t_section "Raspberry Pi Connect: the prompt needs a terminal and defaults to no"
 # prompt_case <answer> [DS_ENABLE_RPI_CONNECT]: runs the step under a pseudo-terminal, types the
@@ -358,7 +421,7 @@ t_not "avahi is not disabled (the printer and the Cast devices need mDNS)" grep 
 t_not "cups is not disabled" grep -qi 'cups' "${FAKE_STATE}/calls.log"
 t_not "wpa_supplicant is not disabled" grep -q 'wpa_supplicant' "${FAKE_STATE}/calls.log"
 t_not "exim4 is not disabled" grep -q 'exim4' "${FAKE_STATE}/calls.log"
-t_has "the autologin was checked" "${out}" "No console autologin on tty1"
+t_lacks "the autologin question is not part of the hardening state" "${out}" "console autologin"
 t_not "no sudoers command" grep -q 'sudoers\|visudo\|NOPASSWD' "${FAKE_STATE}/sudo.log"
 
 #===============================================================================
@@ -414,7 +477,186 @@ HAVE_TAILSCALE=1 harden_pi_security >>"${OUT}" 2>&1
 t_ok "a second run keeps the same rules" diff "${T_TMP}/rules.after1" "${FAKE_STATE}/ufw.rules"
 
 #===============================================================================
-t_section "harden_pi_security: the autologin is guarded"
+t_section "harden_pi_security: a ufw failure never leaves the firewall off or reset blind"
+#===============================================================================
+# setup.sh runs under set -e and "ufw --force reset" switches the firewall off, so one rule ufw refused
+# between the reset and the enable ended setup right there: firewall off, the later rules never tried. The
+# cases above have no set -e and a ufw that never fails. These run the function the way main does (a plain
+# statement under set -e) against a fake ufw that refuses chosen commands: FAKE_STATE/ufw.fail holds one
+# glob per line, matched against the arguments without --force.
+harden_env() {
+    new_env
+    CONFIG_FILE="${T_TMP}/env/config"
+    echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+    DS_GRAFANA_PORT=3030
+    printf '%s\n' "ufw allow 22/tcp" "ufw allow 8443/tcp comment 'Bridge UI'" "ufw allow 44444/tcp" "ufw allow 3000/tcp" \
+        >"${FAKE_STATE}/ufw.rules"
+}
+
+run_hardening() {
+    rm -f "${T_TMP}/reached"
+    (
+        set -e
+        harden_pi_security
+        echo reached >"${T_TMP}/reached"
+    ) >>"${OUT}" 2>&1
+    HARDEN_RC=$?
+}
+
+ufw_ran() {
+    grep -qx -- "$1" "${FAKE_STATE}/ufw.events" 2>/dev/null
+}
+
+# one rule ufw refuses: the firewall is still switched on and the rule after it is still tried
+harden_env
+echo 'allow 8443/tcp*' >"${FAKE_STATE}/ufw.fail"
+run_hardening
+out="$(out_text)"
+t_eq "the step returns 0" "${HARDEN_RC}" 0
+t_ok "set -e did not end the run at the refused rule" test -f "${T_TMP}/reached"
+t_ok "ufw was enabled" ufw_ran enable
+t_has "ufw reports itself active" "$(<"${FAKE_STATE}/ufw.status")" "Status: active"
+t_ok "the rule after the refused one was put back" grep -qx 'ufw allow 44444/tcp' "${FAKE_STATE}/ufw.rules"
+t_ok "the managed rules are in" grep -qx 'ufw allow 3030/tcp' "${FAKE_STATE}/ufw.rules"
+t_has "the refused rule is reported" "${out}" "Could not put back the firewall rule: ufw allow 8443/tcp comment 'Bridge UI'"
+t_has "with the command that adds it" "${out}" "sudo ufw allow 8443/tcp comment 'Bridge UI'"
+t_ok "a Bridge rule that would not go back does not hold setup at the firewall" state_has "HARDENING"
+t_ok "the rest of the hardening ran: ssh" test -f "${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
+t_has "sysctl" "$(<"${FAKE_STATE}/sudo.log")" "sudo tee /etc/sysctl.d/99-custom-hardening.conf"
+t_has "fail2ban" "$(<"${FAKE_STATE}/sudo.log")" "sudo systemctl restart fail2ban"
+t_lacks "the firewall is not reported off" "${out}" "The firewall is OFF"
+
+# the rules cannot be read: nothing is reset, and setup says so instead of resetting blind
+harden_env
+echo 'show added' >"${FAKE_STATE}/ufw.fail"
+cp "${FAKE_STATE}/ufw.rules" "${T_TMP}/rules.before"
+run_hardening
+out="$(out_text)"
+t_ok "the run is not ended by set -e" test -f "${T_TMP}/reached"
+t_not "ufw was never reset" ufw_ran reset
+t_ok "the rules are exactly as they were" diff "${T_TMP}/rules.before" "${FAKE_STATE}/ufw.rules"
+t_has "it says the rules could not be read" "${out}" "Could not read the firewall rules"
+t_has "and that the firewall was not changed" "${out}" "The firewall was not changed"
+t_not "the state is not advanced, so a second run tries again" state_has "HARDENING"
+t_has "the user is told to run setup again" "${out}" "Run ./setup.sh again"
+t_ok "the rest of the hardening still ran" test -f "${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
+t_has "fail2ban" "$(<"${FAKE_STATE}/sudo.log")" "sudo systemctl restart fail2ban"
+
+# ufw refuses to switch on: the firewall is off and setup says so, loudly, with the command
+harden_env
+echo 'enable' >"${FAKE_STATE}/ufw.fail"
+run_hardening
+out="$(out_text)"
+t_ok "the run is not ended by set -e" test -f "${T_TMP}/reached"
+t_has "ufw is off" "$(<"${FAKE_STATE}/ufw.status")" "Status: inactive"
+t_has "setup says so" "${out}" "The firewall is OFF"
+t_has "with the command that finishes it" "${out}" "sudo ufw --force enable"
+t_not "the state is not advanced" state_has "HARDENING"
+t_ok "every rule was still added" grep -qx 'ufw allow 3030/tcp' "${FAKE_STATE}/ufw.rules"
+t_ok "and the kept rules were put back" grep -qx 'ufw allow 44444/tcp' "${FAKE_STATE}/ufw.rules"
+
+# SSH cannot be allowed: a deny-by-default firewall would cut the Pi off, so it is not switched on
+harden_env
+echo 'allow 22/tcp' >"${FAKE_STATE}/ufw.fail"
+run_hardening
+out="$(out_text)"
+t_ok "the run is not ended by set -e" test -f "${T_TMP}/reached"
+t_not "ufw was not enabled" ufw_ran enable
+t_has "setup says it was held back, and why" "${out}" "was NOT switched on: ufw could not allow SSH (22/tcp)"
+t_has "the firewall is reported off" "${out}" "The firewall is OFF"
+t_not "the state is not advanced" state_has "HARDENING"
+t_ok "the other rules were still added" grep -qx 'ufw allow 53' "${FAKE_STATE}/ufw.rules"
+
+# a firewall that is on and complete advances the state, as before
+harden_env
+run_hardening
+t_ok "no failure: the state is advanced" state_has "HARDENING"
+t_has "and ufw is active" "$(<"${FAKE_STATE}/ufw.status")" "Status: active"
+t_not "nothing was reset twice or left disabled" ufw_ran disable
+
+# DRY_RUN calls nothing
+harden_env
+DRY_RUN=1 run_hardening
+t_not "dry run: ufw was not reset" ufw_ran reset
+t_not "dry run: ufw was not enabled" ufw_ran enable
+t_has "dry run: the plan is printed" "$(out_text)" "[DRY-RUN] Would save the firewall rules, reset ufw"
+DRY_RUN=0
+
+#===============================================================================
+t_section "main: stops at the firewall step, and still runs it with set -e"
+#===============================================================================
+# main must run harden_pi_security as a plain statement: a function called from an "if" or an "||" list
+# runs without set -e, which would quietly relax every step in it. When the firewall is not active the
+# state is not advanced (the state is linear) and main must stop, or Tailscale and the steps after it would
+# move the state past the firewall. Each step is a stub; the hardening stub decides what the state says.
+# The autologin offer is a step of its own: the modes that start with the hardening already done
+# (already-hardened, offer-*) are how a run after the one that applied it looks.
+main_case() {
+    local mode="$1"
+    rm -f "${T_TMP}/hardened" "${T_TMP}/main.steps"
+    : >"${OUT}"
+    case "${mode}" in
+        already-hardened | offer-*) : >"${T_TMP}/hardened" ;;
+        *) ;;
+    esac
+    (
+        set -e
+        is_state_complete() {
+            [[ "$1" != "HARDENING" && "$1" != "TAILSCALE_SETUP" ]] || [[ "$1" == "HARDENING" && -f "${T_TMP}/hardened" ]] ||
+                [[ "$1" == "TAILSCALE_SETUP" && -f "${T_TMP}/tailscale" ]]
+        }
+        for fn in init_logging print_header get_current_state configure_docker_log_defaults install_security_stack; do
+            eval "${fn}() { :; }"
+        done
+        setup_tailscale() { echo tailscale >>"${T_TMP}/main.steps"; }
+        if [[ "${mode}" != offer-* ]]; then
+            offer_autologin_removal() { echo autologin >>"${T_TMP}/main.steps"; }
+        fi
+        harden_pi_security() {
+            echo hardening >>"${T_TMP}/main.steps"
+            case "${mode}" in
+                completed) : >"${T_TMP}/hardened" ;;
+                firewall-off) ;;
+                step-fails)
+                    false
+                    echo "ran past a failing step" >>"${T_TMP}/main.steps"
+                    ;;
+                *) ;;
+            esac
+        }
+        # shellcheck disable=SC1090
+        source <(cut_fn main)
+        main
+    ) >"${T_TMP}/main.out" 2>&1
+    MAIN_RC=$?
+    MAIN_OUT="$(<"${OUT}")"
+    MAIN_STEPS="$(cat "${T_TMP}/main.steps" 2>/dev/null)"
+}
+
+main_case completed
+t_eq "hardening done: main goes on" "${MAIN_RC}" 0
+t_has "Tailscale runs after the hardening" "${MAIN_STEPS}" "tailscale"
+t_eq "the autologin is offered after the hardening, before Tailscale" "$(tr '\n' ' ' <<<"${MAIN_STEPS}")" "hardening autologin tailscale "
+main_case firewall-off
+t_eq "the firewall is not active: main stops with 1" "${MAIN_RC}" 1
+t_has "and says why" "${MAIN_OUT}" "Setup stopped at the firewall step"
+t_has "and what to do" "${MAIN_OUT}" "run ./setup.sh again"
+t_lacks "Tailscale did not run" "${MAIN_STEPS}" "tailscale"
+t_lacks "nor the autologin offer, which comes after" "${MAIN_STEPS}" "autologin"
+main_case step-fails
+t_eq "a failing command in the hardening step still ends main under set -e" "${MAIN_RC}" 1
+t_lacks "it did not run on past it" "${MAIN_STEPS}" "ran past a failing step"
+
+# The hardening state is set once, but the offer has to be reachable again: a run that finds the
+# hardening done must still make it
+main_case already-hardened
+t_eq "a later run, hardening already done: main goes on" "${MAIN_RC}" 0
+t_lacks "the hardening is not run again" "${MAIN_STEPS}" "hardening"
+t_has "but the autologin is offered again" "${MAIN_STEPS}" "autologin"
+t_eq "in the same place" "$(tr '\n' ' ' <<<"${MAIN_STEPS}")" "autologin tailscale "
+
+#===============================================================================
+t_section "the autologin offer: made on every run, and not by harden_pi_security"
 #===============================================================================
 new_env
 CONFIG_FILE="${T_TMP}/env/config"
@@ -422,11 +664,44 @@ echo 'ENABLE_MONITORING=N' >"${CONFIG_FILE}"
 DROPIN="${DS_SYS_ROOT}/etc/systemd/system/getty@tty1.service.d/autologin.conf"
 mkdir -p "${DROPIN%/*}"
 printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin tester --noclear %%I $TERM\n' >"${DROPIN}"
-DS_REMOVE_AUTOLOGIN=no harden_pi_security >>"${OUT}" 2>&1
+# the hardening is the state-guarded step: it must not make the offer, or a decline would use it up
+DS_REMOVE_AUTOLOGIN=yes harden_pi_security >>"${OUT}" 2>&1
+t_ok "harden_pi_security does not remove the autologin, even when told to" test -f "${DROPIN}"
+t_lacks "and does not mention it" "$(out_text)" "autologin"
+
+: >"${OUT}"
+DS_REMOVE_AUTOLOGIN=no offer_autologin_removal >>"${OUT}" 2>&1
 t_ok "DS_REMOVE_AUTOLOGIN=no keeps the drop-in" test -f "${DROPIN}"
 t_has "and says so" "$(out_text)" "keeping the autologin"
 : >"${OUT}"
-harden_pi_security >>"${OUT}" 2>&1 </dev/null
+offer_autologin_removal >>"${OUT}" 2>&1 </dev/null
 t_ok "no terminal and no variable: the drop-in stays" test -f "${DROPIN}"
+t_has "and the command to remove it is printed" "$(out_text)" "sudo rm"
+: >"${OUT}"
+DRY_RUN=1 DS_REMOVE_AUTOLOGIN=yes offer_autologin_removal >>"${OUT}" 2>&1
+t_ok "a dry run keeps the drop-in" test -f "${DROPIN}"
+t_has "and prints the plan" "$(out_text)" "[DRY-RUN] Would offer to remove the tty1 autologin"
+DRY_RUN=0
+
+# A blocker is a warning, never an error that ends setup, and the next run may remove it. Nothing a
+# decline or a blocker leaves behind (and no state) may use the offer up.
+new_env
+echo 'ENABLE_MONITORING=N' >"${CONFIG_FILE}"
+DROPIN="${DS_SYS_ROOT}/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+mkdir -p "${DROPIN%/*}" "${HOME}/.ssh"
+printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin tester --noclear %%I $TERM\n' >"${DROPIN}"
+echo NP >"${FAKE_STATE}/passwd.status"
+DS_REMOVE_AUTOLOGIN=yes offer_autologin_removal >>"${OUT}" 2>&1
+rc=$?
+t_eq "a blocker does not fail the step" "${rc}" 0
+t_ok "the drop-in is kept" test -f "${DROPIN}"
+t_has "and the blocker is named" "$(out_text)" "no usable password"
+echo "HARDENING" >"${STATE_FILE}"
+echo P >"${FAKE_STATE}/passwd.status"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA%s lab@example.invalid\n' "$(head -c 33 /dev/urandom | base64 | tr -d '\n=+/')" >"${HOME}/.ssh/authorized_keys"
+: >"${FAKE_STATE}/keylogin"
+: >"${OUT}"
+DS_REMOVE_AUTOLOGIN=yes offer_autologin_removal >>"${OUT}" 2>&1
+t_not "a later run, with the hardening state complete: DS_REMOVE_AUTOLOGIN=yes removes it" test -f "${DROPIN}"
 
 t_finish

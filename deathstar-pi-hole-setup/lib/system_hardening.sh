@@ -264,6 +264,11 @@ ds_sys_journal_apply() {
             if _dsy_sudo mv "${legacy}" "${backup}"; then
                 changed="true"
                 _dsh_ok "Retired the old ${DS_JOURNAL_LEGACY} (100M / 7 days, it would override the new limits); kept as ${backup}"
+                _dsh_info "Undo all of it: sudo rm ${DS_JOURNAL_DROPIN} && sudo mv ${backup} ${DS_JOURNAL_LEGACY} && sudo systemctl restart systemd-journald"
+            else
+                _dsh_warn "Could not retire the old ${DS_JOURNAL_LEGACY}: journald reads it after 99-persistent.conf, so its 100M / 7 day limits win"
+                _dsh_fix "sudo mv ${DS_JOURNAL_LEGACY} ${backup} && sudo systemctl restart systemd-journald"
+                _dsy_problem "Persistent journal: could not retire the old ${DS_JOURNAL_LEGACY}"
             fi
         elif _dsy_sudo grep -Eq '^[[:space:]]*(Storage|SystemMaxUse|MaxRetentionSec)=' "${legacy}"; then
             _dsh_warn "${DS_JOURNAL_LEGACY} also sets journald limits and, read after 99-persistent.conf, wins over it"
@@ -349,8 +354,15 @@ ds_sys_ssh_hardening_apply() {
         rm -f "${tmp}"
     else
         if _dsy_sudo test -f "${real}"; then
+            # A drop-in that is there and cannot be kept is not replaced: if sshd then rejected the new one,
+            # there would be nothing to put back and the old one would be gone
             backup="$(_dsy_unique_backup "${real}")"
-            _dsy_sudo cp -p "${real}" "${backup}" || backup=""
+            if ! _dsy_sudo cp -p "${real}" "${backup}"; then
+                rm -f "${tmp}"
+                _dsh_err "Could not back up the existing ${DS_SSH_DROPIN}, so it was left as it is"
+                _dsy_problem "SSH: could not back up ${DS_SSH_DROPIN}, so it was not changed"
+                return 1
+            fi
         fi
         _dsy_install 644 "${tmp}" "${real}" || rc=1
         rm -f "${tmp}"
@@ -402,7 +414,9 @@ ds_sys_ssh_hardening_apply() {
 #   the Fing agent    44444 (tcp and udp)
 # A fresh install has no such rules, so it gets none. The port list is the whole
 # policy: a rule is kept when EVERY destination port it names is on the list;
-# anything else the reset drops is reported with the command to add it back.
+# anything else the reset drops is reported with the command to add it back. A
+# range (8000:9000) is never kept - it may open far more than the ports kept
+# here - and one that reaches a kept port is reported with that port by name.
 ds_ufw_preserve_ports() {
     printf '%s\n' "${DS_BRIDGE_PORT:-8443}" "${DS_BRIDGE_HTTP_PORT:-8080}" "${DS_TOR_SOCKS_PORT:-9050}" "${DS_FING_AGENT_PORT:-44444}"
 }
@@ -442,6 +456,63 @@ ds_ufw_rule_action() {
     awk '{ for (k = 2; k <= NF; k++) if ($k == "allow" || $k == "deny" || $k == "reject" || $k == "limit") { print $k; exit } }' <<<"$1"
 }
 
+# True when a destination port of the rule is this port itself (not part of a range)
+_dsy_ufw_rule_names() {
+    local spec
+    while IFS= read -r spec; do
+        [[ "${spec}" == "$2" ]] && return 0
+    done < <(ds_ufw_rule_ports "$1")
+    return 1
+}
+
+# True when the rule opens this port: it names it, or names a range ("3000:3010") that includes it.
+# ds_ufw_rule_ports prints a range as one item, so a plain comparison would miss it.
+ds_ufw_rule_covers() {
+    local spec lo hi
+    while IFS= read -r spec; do
+        [[ -n "${spec}" ]] || continue
+        if [[ "${spec}" == "$2" ]]; then
+            return 0
+        fi
+        if [[ "${spec}" =~ ^([0-9]+):([0-9]+)$ ]]; then
+            lo="${BASH_REMATCH[1]}"
+            hi="${BASH_REMATCH[2]}"
+            # 10# so that a leading zero is not read as octal
+            if ((10#${lo} <= 10#$2 && 10#$2 <= 10#${hi})); then
+                return 0
+            fi
+        fi
+    done < <(ds_ufw_rule_ports "$1")
+    return 1
+}
+
+# What a preserved port is for, in the words the reports use
+ds_ufw_preserve_name() {
+    case "$1" in
+        "${DS_BRIDGE_PORT:-8443}") printf '%s' "the Death Star Bridge, HTTPS" ;;
+        "${DS_BRIDGE_HTTP_PORT:-8080}") printf '%s' "the Death Star Bridge, plain HTTP" ;;
+        "${DS_TOR_SOCKS_PORT:-9050}") printf '%s' "Tor's SOCKS proxy" ;;
+        "${DS_FING_AGENT_PORT:-44444}") printf '%s' "the Fing agent" ;;
+        *) printf '%s' "a port that is kept" ;;
+    esac
+}
+
+# The preserved ports a rule opens, by name: "8443 (the Death Star Bridge, HTTPS), 9050 (Tor's SOCKS
+# proxy)", or nothing. A rule that names only preserved ports is kept (ds_ufw_rule_verdict); one that
+# reaches them through a range, or next to other ports, is not replayed as written, and this is how
+# the report says what it was for.
+ds_ufw_rule_covered_preserved() {
+    local rule="$1" port name out=""
+    while IFS= read -r port; do
+        [[ -n "${port}" ]] || continue
+        if ds_ufw_rule_covers "${rule}" "${port}"; then
+            name="$(ds_ufw_preserve_name "${port}")"
+            out+="${out:+, }${port} (${name})"
+        fi
+    done < <(ds_ufw_preserve_ports)
+    printf '%s' "${out}"
+}
+
 # keep   every destination port is on the preserve list
 # mixed  some are, some are not (not kept: it cannot be replayed as written
 #        without also carrying the others)
@@ -476,8 +547,9 @@ _dsy_ufw_rule_inbound() {
 }
 
 # True for an inbound allow rule whose destination ports are all the stale port.
-# A rule that mixes in another port (3000,9050) or a range is not stale: it is
-# reported, never deleted. Forwarding ("route") and outbound rules are about
+# A rule that mixes in another port (3000,9050) or opens it through a range
+# (3000:3010) is not stale: it is reported, never deleted, because deleting it
+# would close more than the stale port. Forwarding ("route") and outbound rules are about
 # other traffic than a listener on this Pi, so they are never stale either.
 ds_ufw_rule_is_stale() {
     local rule="$1" action port total=0 hit=0
@@ -523,18 +595,35 @@ _dsy_ufw_split() {
 # Rules read by ds_ufw_snapshot
 DS_UFW_BEFORE=()
 DS_UFW_KEPT_RULES=()
+# Rules ds_ufw_replay could not put back (reported with their fix as they fail)
+DS_UFW_REPLAY_FAILED_RULES=()
+# What ds_ufw_reconfigure left the firewall as: untouched | active | off
+DS_UFW_RESULT=""
+# shellcheck disable=SC2034  # read by setup.sh
+_dsy_ufw_result() { DS_UFW_RESULT="$1"; }
 
 # Save the rules before they are reset: a copy of "ufw show added" and of the
 # two rule files in ~/.deathstar-backups, and the list of rules to replay.
 # Sets DS_UFW_BEFORE and DS_UFW_KEPT_RULES. Nothing is created: a Pi without a
 # rule for one of the ports gets none.
+# Returns 1, after saying why, when ufw cannot be asked for its rules (not
+# installed, sudo refuses): an unreadable list is not an empty one, and a
+# firewall whose rules were never seen must not be reset.
 ds_ufw_snapshot() {
     local added rule verdict
     DS_UFW_BEFORE=()
     DS_UFW_KEPT_RULES=()
-    added="$(_dsy_ufw_added)" || added=""
+    if ! added="$(_dsy_ufw_added)"; then
+        _dsh_err "Could not read the firewall rules ('sudo ufw show added' failed), so they cannot be saved"
+        _dsh_fix "Run 'sudo ufw show added' to see why (is ufw installed, does sudo work?), then run setup.sh again"
+        _dsy_problem "UFW: the rules could not be read, so the firewall was not reset"
+        return 1
+    fi
     [[ -n "${added}" ]] || return 0
-    _dsy_ufw_backup "${added}" >/dev/null || true
+    if ! _dsy_ufw_backup "${added}" >/dev/null; then
+        _dsh_warn "Could not copy the firewall rules to $(_dsy_backup_dir); whatever the reset drops is listed at the end"
+        _dsy_problem "UFW: the rules could not be copied to $(_dsy_backup_dir)"
+    fi
     while IFS= read -r rule; do
         [[ -n "${rule}" ]] || continue
         DS_UFW_BEFORE+=("${rule}")
@@ -563,21 +652,32 @@ _dsy_ufw_backup() {
 }
 
 # Put the kept rules back exactly as they were written (comment included), after
-# the managed rules and before ufw is enabled
+# the managed rules and before ufw is enabled. It runs between "ufw reset" and
+# "ufw enable", and setup.sh has "set -e" on: one rule ufw refuses must not end
+# the run there with the firewall off and the other rules never tried. So each
+# failure is reported with the command that adds the rule, recorded as a
+# problem and listed in DS_UFW_REPLAY_FAILED_RULES, and the rest are still
+# tried. Always returns 0.
 ds_ufw_replay() {
-    local rule parts main comment
+    local rule parts main comment out
     local -a args=()
+    DS_UFW_REPLAY_FAILED_RULES=()
     for rule in "${DS_UFW_KEPT_RULES[@]+"${DS_UFW_KEPT_RULES[@]}"}"; do
         parts="$(_dsy_ufw_split "${rule}")"
         main="${parts%%$'\t'*}"
         comment="${parts#*$'\t'}"
         read -r -a args <<<"${main}"
         if [[ -n "${comment}" ]]; then
-            _dsy_sudo ufw "${args[@]}" comment "${comment}"
-        else
-            _dsy_sudo ufw "${args[@]}"
+            args+=(comment "${comment}")
         fi
-        _dsh_info "Kept the firewall rule: ${rule}"
+        if out="$(_dsy_sudo ufw "${args[@]}" 2>&1)"; then
+            _dsh_info "Kept the firewall rule: ${rule}"
+        else
+            DS_UFW_REPLAY_FAILED_RULES+=("${rule}")
+            _dsh_warn "Could not put back the firewall rule: ${rule}${out:+ (${out##*$'\n'})}"
+            _dsh_fix "Add it by hand: sudo ${rule}"
+            _dsy_problem "UFW: could not put back the rule '${rule}'"
+        fi
     done
     return 0
 }
@@ -586,8 +686,12 @@ ds_ufw_replay() {
 # as removed; everything else comes with the command that adds it back. A rule
 # that setup recreated (the same rule, whatever its comment) is not gone.
 ds_ufw_report_dropped() {
-    local after rule bare_after="" line
-    after="$(_dsy_ufw_added)" || after=""
+    local after rule bare_after="" line covered
+    if ! after="$(_dsy_ufw_added)"; then
+        _dsh_warn "Could not read the firewall rules back, so what the reset dropped is not listed here"
+        _dsh_fix "Compare 'sudo ufw show added' with the copy in $(_dsy_backup_dir)"
+        return 0
+    fi
     while IFS= read -r line; do
         bare_after+="${line%% comment \'*}"$'\n'
     done <<<"${after}"
@@ -595,11 +699,17 @@ ds_ufw_report_dropped() {
         if grep -qxF -- "${rule%% comment \'*}" <<<"${bare_after}"; then
             continue
         fi
+        covered="$(ds_ufw_rule_covered_preserved "${rule}")"
         if ds_ufw_rule_is_stale "${rule}"; then
             _dsh_info "Removed the firewall rule for port ${DS_UFW_STALE_PORT} (${rule#ufw }): ntopng listens on 127.0.0.1 only"
         elif [[ "$(ds_ufw_rule_verdict "${rule}")" == "mixed" ]] || _dsy_ufw_rule_mixes_stale_port "${rule}"; then
-            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (it names several ports, so it cannot be replayed as written)"
+            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (it names several ports or a range, so it cannot be replayed as written)${covered:+; it opened ${covered}}"
             _dsh_fix "Add back the ports you still need one by one: sudo ufw allow <port>/tcp (not ${DS_UFW_STALE_PORT}: ntopng listens on 127.0.0.1 only)"
+        elif [[ -n "${covered}" ]]; then
+            # a range that reaches a preserved port: kept ports must be named in the rule, a range
+            # may open far more than the ones this repo knows, so it is reported by name instead
+            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (a range is not replayed as written); it opened ${covered}"
+            _dsh_fix "Put it back as it was (sudo ${rule}) or open only what you need: sudo ufw allow <port>/tcp"
         else
             _dsh_warn "The reset did not carry this firewall rule over: ${rule}"
             _dsh_fix "Add it back if you still need it: sudo ${rule}"
@@ -608,20 +718,178 @@ ds_ufw_report_dropped() {
     return 0
 }
 
-# True for an inbound allow rule that names the stale port together with others
-# (a rule for the stale port alone is ds_ufw_rule_is_stale, not this)
+# True for an inbound allow rule that opens the stale port without being a rule
+# for it alone: it names it next to other ports (3000,9050), or reaches it through
+# a range (3000:3010). ds_ufw_rule_is_stale is the rule for the port alone.
 _dsy_ufw_rule_mixes_stale_port() {
+    local action
     _dsy_ufw_rule_inbound "$1" || return 1
-    [[ "$(ds_ufw_rule_action "$1")" == "allow" ]] || return 1
+    action="$(ds_ufw_rule_action "$1")"
+    [[ "${action}" == "allow" || "${action}" == "limit" ]] || return 1
     ! ds_ufw_rule_is_stale "$1" || return 1
-    ds_ufw_rule_ports "$1" | grep -qxF -- "${DS_UFW_STALE_PORT}"
+    ds_ufw_rule_covers "$1" "${DS_UFW_STALE_PORT}"
+}
+
+# True when "ufw status" says the firewall is on. The answer is compared as text,
+# not piped into grep -q: with pipefail, grep closing the pipe early can make a
+# true answer look like a failure.
+_dsy_ufw_active() {
+    local out
+    out="$(_dsy_sudo ufw status 2>/dev/null)" || return 1
+    [[ "${out}" == *"Status: active"* ]]
+}
+
+# What a firewall that is switched on must allow, or it cuts the Pi off: SSH and
+# DNS. _dsy_ufw_step lists the ones that could not be added.
+DS_UFW_MISSING_ESSENTIAL=()
+
+# One ufw command of the reconfiguration. $1 is "must" when the firewall cannot
+# be switched on without the rule (SSH, DNS) and "may" otherwise, $2 says what
+# the command does ("allow SSH (22/tcp)"), the rest is the ufw command. A failure
+# is reported with the command that does it and recorded as a problem. Returns 0
+# either way, so nothing here ends a caller that runs under "set -e".
+_dsy_ufw_step() {
+    local need="$1" what="$2" out
+    shift 2
+    if out="$(_dsy_sudo ufw "$@" 2>&1)"; then
+        _dsh_info "Firewall: ${what}"
+        return 0
+    fi
+    _dsh_warn "Could not ${what}${out:+ (${out##*$'\n'})}"
+    _dsh_fix "sudo ufw $*"
+    _dsy_problem "UFW: could not ${what}"
+    if [[ "${need}" == "must" ]]; then
+        DS_UFW_MISSING_ESSENTIAL+=("${what}")
+    fi
+    return 0
+}
+
+#-------------------------------------------------------------------------------
+# Function: ds_ufw_reconfigure [--grafana-port <port>] [--tailscale]
+# setup.sh: the whole firewall step. It saves the rules (ds_ufw_snapshot), resets
+# ufw, adds the rules setup manages (SSH 22/tcp, Pi-hole's web interface 80/tcp,
+# DNS 53, Grafana, Tailscale), puts the kept rules back (ds_ufw_replay), enables
+# ufw and lists what the reset dropped (ds_ufw_report_dropped).
+#
+# It is written for "set -e", which setup.sh runs under, and for ufw failing.
+# "ufw --force reset" also switches the firewall OFF, so an abort anywhere
+# between the reset and "ufw enable" used to leave the Pi with no firewall and
+# the remaining rules never tried. Nothing in here ends the caller: each ufw
+# command is checked by hand, a failure is reported with the command that does
+# it and recorded in DS_SYS_PROBLEMS, and the rest still runs. The function
+# always returns 0; DS_UFW_RESULT says what happened:
+#   untouched  ufw was left as it was: its rules could not be read (a list that
+#              cannot be read is not an empty one, so nothing is reset blind),
+#              or the reset itself was refused and the firewall is still on
+#   active     the new rules are in and ufw is on
+#   off        ufw is not on: the reset was refused while it was off, enable
+#              failed, or enable was held back (next paragraph)
+#
+# "ufw --force enable" is the last step and always runs, with one exception: SSH
+# (22/tcp) or DNS (53) could not be allowed. A deny-by-default firewall without
+# them cuts off the only way into a headless Pi and every DNS client in the
+# house, which is worse than a firewall that stays off while the exact commands
+# to finish the job are printed.
+#-------------------------------------------------------------------------------
+ds_ufw_reconfigure() {
+    local grafana_port="" tailscale=0 reset_out enable_out what missing="" enabled=0 problems_before failed
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --grafana-port)
+                if [[ $# -ge 2 ]]; then
+                    grafana_port="$2"
+                    shift
+                fi
+                ;;
+            --tailscale) tailscale=1 ;;
+            *) ;;
+        esac
+        shift
+    done
+    _dsy_ufw_result untouched
+    DS_UFW_MISSING_ESSENTIAL=()
+    DS_UFW_REPLAY_FAILED_RULES=()
+    problems_before=${#DS_SYS_PROBLEMS[@]}
+
+    # shellcheck disable=SC2310  # ds_ufw_snapshot says why; a failure ends this step, not the caller
+    if ! ds_ufw_snapshot; then
+        return 0
+    fi
+
+    if ! _dsy_sudo systemctl enable ufw >/dev/null 2>&1; then
+        _dsh_warn "Could not enable the ufw service, so the firewall may not come back after a reboot"
+        _dsh_fix "sudo systemctl enable ufw"
+        _dsy_problem "UFW: 'sudo systemctl enable ufw' failed"
+    fi
+
+    if ! reset_out="$(_dsy_sudo ufw --force reset 2>&1)"; then
+        _dsh_err "'ufw --force reset' failed${reset_out:+ (${reset_out##*$'\n'})}, so the firewall rules were not replaced"
+        _dsh_fix "Run it by hand to see why: sudo ufw --force reset"
+        _dsy_problem "UFW: the reset failed"
+        # shellcheck disable=SC2310  # the answer is the result; failing to read it counts as off
+        if ! _dsy_ufw_active; then
+            _dsy_ufw_result off
+        fi
+        return 0
+    fi
+
+    _dsy_ufw_step may "set the default for incoming traffic to deny" --force default deny incoming
+    _dsy_ufw_step may "set the default for outgoing traffic to allow" --force default allow outgoing
+    _dsy_ufw_step must "allow SSH (22/tcp)" allow 22/tcp
+    _dsy_ufw_step may "allow the Pi-hole web interface (80/tcp)" allow 80/tcp
+    _dsy_ufw_step must "allow DNS (53)" allow 53
+    if [[ -n "${grafana_port}" ]]; then
+        _dsy_ufw_step may "allow Grafana (${grafana_port}/tcp)" allow "${grafana_port}/tcp"
+    fi
+    # The rules for the Bridge, Tor and the Fing agent, exactly as they were
+    ds_ufw_replay
+    # The reset removed the Tailscale rules too
+    if [[ "${tailscale}" -eq 1 ]]; then
+        _dsy_ufw_step may "allow the tailnet (traffic in on tailscale0)" allow in on tailscale0
+        _dsy_ufw_step may "allow Tailscale's own port (41641/udp)" allow 41641/udp
+    fi
+
+    if [[ ${#DS_UFW_MISSING_ESSENTIAL[@]} -gt 0 ]]; then
+        for what in "${DS_UFW_MISSING_ESSENTIAL[@]}"; do
+            missing+="${missing:+, }${what}"
+        done
+        _dsh_err "The firewall was NOT switched on: ufw could not ${missing}, and a firewall without them would cut off SSH and DNS"
+        _dsh_fix "Run the failed commands above, then: sudo ufw --force enable"
+        _dsy_problem "UFW: not switched on, could not ${missing}"
+    elif enable_out="$(_dsy_sudo ufw --force enable <<<"y" 2>&1)"; then
+        enabled=1
+    else
+        _dsh_err "'ufw --force enable' failed${enable_out:+ (${enable_out##*$'\n'})}: the firewall is OFF"
+        _dsh_fix "sudo ufw --force enable"
+        _dsy_problem "UFW: the firewall could not be switched on"
+    fi
+
+    ds_ufw_report_dropped
+
+    # shellcheck disable=SC2310  # the answer is the result
+    if _dsy_ufw_active; then
+        _dsy_ufw_result active
+        _dsh_ok "The firewall is active"
+        failed=$((${#DS_SYS_PROBLEMS[@]} - problems_before))
+        if [[ "${failed}" -gt 0 ]]; then
+            _dsh_warn "${failed} firewall step(s) above failed; the command that does each one is printed with it"
+        fi
+    else
+        _dsy_ufw_result off
+        if [[ "${enabled}" -eq 1 ]]; then
+            _dsh_err "'ufw --force enable' ran, but 'sudo ufw status' does not say the firewall is active"
+            _dsh_fix "sudo ufw status verbose"
+        fi
+    fi
+    return 0
 }
 
 #-------------------------------------------------------------------------------
 # Function: ds_ufw_remove_stale
 # update.sh: delete the allow rules for the stale port (v4 and v6 go together:
 # "ufw delete" removes both), after saving the rules. Rules that only mention
-# the stale port among others are left alone and reported. Safe to repeat.
+# the stale port among others, or reach it through a range, are left alone and
+# reported. Safe to repeat.
 #-------------------------------------------------------------------------------
 ds_ufw_remove_stale() {
     local added rule parts main backup="" removed=0
@@ -634,8 +902,13 @@ ds_ufw_remove_stale() {
         if ds_ufw_rule_is_stale "${rule}"; then
             stale+=("${rule}")
         elif _dsy_ufw_rule_mixes_stale_port "${rule}"; then
-            _dsh_warn "Firewall rule mixes port ${DS_UFW_STALE_PORT} with others, so it was left alone: ${rule}"
-            _dsh_fix "ntopng listens on 127.0.0.1 only - take port ${DS_UFW_STALE_PORT} out of that rule by hand"
+            if _dsy_ufw_rule_names "${rule}" "${DS_UFW_STALE_PORT}"; then
+                _dsh_warn "Firewall rule mixes port ${DS_UFW_STALE_PORT} with others, so it was left alone: ${rule}"
+                _dsh_fix "ntopng listens on 127.0.0.1 only - take port ${DS_UFW_STALE_PORT} out of that rule by hand"
+            else
+                _dsh_warn "Firewall rule opens port ${DS_UFW_STALE_PORT} as part of a range, so it was left alone: ${rule}"
+                _dsh_fix "ntopng listens on 127.0.0.1 only - narrow that range by hand so it no longer includes port ${DS_UFW_STALE_PORT}"
+            fi
         fi
     done <<<"${added}"
 
@@ -765,13 +1038,39 @@ _dsy_scheduled() {
     return 1
 }
 
+# True when the base file or the override defines a suricata service. The indentation of the services
+# is whatever the file uses (two spaces, four, a tab-free odd width): the first line under the
+# top-level "services:" sets it, and a key of that width named suricata (quoted or not) is the service.
 _dsy_suricata_defined() {
-    local dir
+    local dir file
     dir="$(ds_monitoring_dir)"
-    grep -Eqs '^[[:space:]]{2}suricata:' "${dir}/docker-compose.yml" "${dir}/docker-compose.override.yml"
+    for file in "${dir}/docker-compose.yml" "${dir}/docker-compose.override.yml"; do
+        [[ -f "${file}" ]] || continue
+        if awk '
+            /^[[:space:]]*(#.*)?$/ { next }
+            /^services:[[:space:]]*(#.*)?$/ { in_services = 1; width = 0; next }
+            in_services {
+                match($0, /^[[:space:]]*/)
+                if (RLENGTH == 0) { in_services = 0; next }
+                if (width == 0) width = RLENGTH
+                if (RLENGTH == width && $0 ~ /^[[:space:]]*["\047]?suricata["\047]?[[:space:]]*:/) { found = 1; exit }
+            }
+            END { exit(found ? 0 : 1) }
+        ' "${file}"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 _dsy_assets_dir() { printf '%s' "${DS_STACK_ASSETS_DIR:-${DSY_DEFAULT_ASSETS_DIR}}"; }
+
+# True when this install has Suricata: the monitoring directory has a compose file that defines it.
+# update.sh asks before and after the monitoring update, which is what adds Suricata to an install
+# from before it was part of the stack.
+ds_sys_suricata_present() {
+    [[ -f "$(ds_monitoring_dir)/docker-compose.yml" ]] && _dsy_suricata_defined
+}
 
 # The rotation script the user's crontab runs: the first script of the crontab
 # whose code (or whose cron line) is a Suricata log rotation
@@ -982,7 +1281,12 @@ _dsy_suricata_cron_rotation() {
 }
 
 # Install the shipped rotation script next to the Suricata data when it is
-# missing. A copy that differs is the user's and is kept.
+# missing. A copy that differs is the user's and is kept - but cron runs it
+# directly (not through a shell), so it has to be executable: a job that points at a
+# script without the executable bit fails every night without a word. Returns 1
+# when the script cannot be used, so no job is added for it. ds_sys_suricata_upkeep
+# then adds stats.log to a script that leaves it out (a copy this repo shipped
+# before it rotated that log, or the user's own).
 _dsy_install_rotation_script() {
     local src dst
     src="$(_dsy_assets_dir)/suricata/rotate-suricata-logs.sh"
@@ -992,8 +1296,21 @@ _dsy_install_rotation_script() {
         return 1
     fi
     if [[ -e "${dst}" ]]; then
+        if [[ ! -f "${dst}" ]]; then
+            _dsh_warn "${dst} exists but is not a file, so no Suricata log rotation job was added"
+            _dsh_fix "Move it away, then re-run ./update.sh"
+            return 1
+        fi
         if ! cmp -s "${src}" "${dst}"; then
             _dsh_info "Kept your existing ${dst} (it differs from the copy in ${src})"
+        fi
+        if [[ ! -x "${dst}" ]]; then
+            if ! chmod u+x "${dst}"; then
+                _dsh_warn "${dst} is not executable and could not be made executable, so no Suricata log rotation job was added (cron would fail every night)"
+                _dsh_fix "chmod +x '${dst}'   (then re-run ./update.sh)"
+                return 1
+            fi
+            _dsh_ok "Made ${dst} executable (the cron job runs it directly)"
         fi
         return 0
     fi
@@ -1014,7 +1331,7 @@ _dsy_install_rotation_script() {
 ds_sys_suricata_upkeep() {
     local dir existing script backup new="" rc=0
     dir="$(ds_monitoring_dir)"
-    if [[ ! -f "${dir}/docker-compose.yml" ]] || ! _dsy_suricata_defined; then
+    if ! ds_sys_suricata_present; then
         _dsh_info "Suricata is not part of this install - no cron jobs for it"
         return 0
     fi
@@ -1058,6 +1375,13 @@ ds_sys_suricata_upkeep() {
     else
         if _dsy_install_rotation_script; then
             new+="$(_dsy_suricata_cron_rotation "${dir}")"$'\n'
+            # The job is added below, after the script is right: a copy that was already there is
+            # not necessarily one that rotates stats.log
+            script="${dir}/suricata/rotate-suricata-logs.sh"
+            if ! ds_sys_suricata_fix_rotation "${script}"; then
+                rc=1
+                _dsy_problem "Suricata upkeep: ${script} does not rotate stats.log"
+            fi
         else
             rc=1
             _dsy_problem "Suricata upkeep: could not install the rotation script"
@@ -1257,8 +1581,14 @@ ds_sys_docker_defaults_merge() {
     fi
     cur="$(mktemp)"
     new="$(mktemp)"
-    if _dsy_sudo test -f "${real}"; then
-        _dsy_sudo cat "${real}" >"${cur}" 2>/dev/null || true
+    # A file that cannot be read is not an empty one: merged into "{}" it would be replaced by the
+    # two defaults alone and every other setting in it (data-root, dns, mirrors) would be gone
+    if _dsy_sudo test -f "${real}" && ! _dsy_sudo cat "${real}" >"${cur}" 2>/dev/null; then
+        rm -f "${cur}" "${new}"
+        _dsh_err "Could not read ${DS_DOCKER_DAEMON_JSON}, so it was left untouched"
+        _dsh_fix "Check that 'sudo cat ${DS_DOCKER_DAEMON_JSON}' prints it, then re-run"
+        _dsy_problem "Docker log defaults: could not read ${DS_DOCKER_DAEMON_JSON} (left untouched)"
+        return 1
     fi
     out="$(_dsy_daemon_json_merge "${cur}" "${new}")" || out="status=invalid"
     status="$(sed -n 's/^status=//p' <<<"${out}")"
@@ -1294,7 +1624,12 @@ ds_sys_docker_defaults_merge() {
     backup=""
     if _dsy_sudo test -f "${real}"; then
         backup="$(_dsy_unique_backup "${real}")"
-        _dsy_sudo cp -p "${real}" "${backup}" || backup=""
+        if ! _dsy_sudo cp -p "${real}" "${backup}"; then
+            rm -f "${cur}" "${new}"
+            _dsh_err "Could not back up ${DS_DOCKER_DAEMON_JSON}, so it was left untouched"
+            _dsy_problem "Docker log defaults: could not back up ${DS_DOCKER_DAEMON_JSON} (left untouched)"
+            return 1
+        fi
     fi
     if _dsy_install 644 "${new}" "${real}.new" && _dsy_sudo mv -f "${real}.new" "${real}"; then
         if ! _dsy_sudo cat "${real}" >"${cur}" 2>/dev/null || ! _dsy_json_valid "${cur}"; then
@@ -1396,9 +1731,10 @@ ds_sys_autologin_verify() {
     if [[ ${#DS_AUTOLOGIN_BLOCKERS[@]} -eq 0 ]] && ! _dsy_key_login_seen "${user}"; then
         if [[ "${mode}" == "ask" ]] && _dsy_have_tty; then
             read -r -p "No SSH key login of ${user} is in the log. Have you logged in to this Pi over SSH with your key from another computer, and did it work? (y/N): " answer
-            if [[ "${answer^^}" != "Y" ]]; then
-                DS_AUTOLOGIN_BLOCKERS+=("SSH key login was not confirmed - log in once from your computer with your key, then run setup again")
-            fi
+            case "${answer,,}" in
+                y | yes) ;;
+                *) DS_AUTOLOGIN_BLOCKERS+=("SSH key login was not confirmed - log in once from your computer with your key, then run setup again") ;;
+            esac
         else
             DS_AUTOLOGIN_BLOCKERS+=("the log shows no accepted SSH key login of ${user} yet - log in once from your computer with your key first")
         fi
@@ -1446,7 +1782,9 @@ ds_sys_autologin_remove() {
 # setup.sh: offer to remove the tty1 autologin. DS_REMOVE_AUTOLOGIN=yes removes
 # it without asking (the safety checks still apply, with no confirmation
 # question), =no keeps it. Without a terminal and without the variable nothing
-# changes and the command is printed.
+# changes and the command is printed. setup.sh makes the offer on every run,
+# not only the one that applied the hardening: a decline, or a blocker whose
+# message says to run setup again, must not use the offer up.
 #-------------------------------------------------------------------------------
 ds_sys_autologin_offer() {
     local user answer blocker choice="${DS_REMOVE_AUTOLOGIN:-}"
@@ -1481,10 +1819,14 @@ ds_sys_autologin_offer() {
             return 0
         fi
         read -r -p "Remove the console autologin now? ${user} keeps a password and SSH key login; it lands at the next reboot (Y/n): " answer
-        if [[ "${answer^^}" == "N" ]]; then
-            _dsh_info "Keeping the autologin"
-            return 0
-        fi
+        # Enter means yes; any answer that starts with n (n, N, no, No, nope) declines
+        case "${answer,,}" in
+            n*)
+                _dsh_info "Keeping the autologin. Run ./setup.sh again to be offered it once more (or set DS_REMOVE_AUTOLOGIN=yes)"
+                return 0
+                ;;
+            *) ;;
+        esac
     fi
     ds_sys_autologin_remove "${user}" || return 1
     return 0

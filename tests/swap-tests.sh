@@ -4,7 +4,13 @@
 # Project: Death Star Pi-hole Setup
 # Description: Tests of the checked Unbound swap and of the update around it
 #              (lib/security_stack.sh): ds_unbound_migrate, ds_update_monitoring_stack
-#              and ds_prune_unused_images.
+#              and ds_prune_unused_images, and of what the playbook path may do to
+#              the compose files: ds_playbook_guard (the playbook is refused over
+#              security services written into docker-compose.yml by hand, in
+#              update.sh and in setup.sh) and the rules by which the override
+#              renderer never declares a resolver the checked move did not verify.
+#              A playbook run is simulated by replacing docker-compose.yml with
+#              the file internet-pi renders from its own template.
 #
 #              The Pi is the house DNS server, so the order of events is what is
 #              tested. A fake Docker records every call and answers as a
@@ -100,6 +106,13 @@ fake_up() {
         cur="$(cat "${ST}/cid" 2>/dev/null || echo cid-0)"
         echo "cid-$((${cur#cid-} + 1))" >"${ST}/cid"
         ds_monitoring_service_image unbound >"${ST}/image"
+        # A container has the healthcheck of the definition it was recreated from: the distroless image has no
+        # shell, so a CMD-SHELL one never passes there (the mvance image has a shell)
+        if awk '/^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { on = ($1 == "unbound:") } on && !/^[[:space:]]*#/ && /CMD-SHELL/ { found = 1 } END { exit !found }' "${DIR}/docker-compose.yml"; then
+            : >"${ST}/shell_healthcheck"
+        else
+            rm -f "${ST}/shell_healthcheck"
+        fi
     fi
     return 0
 }
@@ -156,7 +169,7 @@ fake_inspect() {
             for c in "${target}" "$@"; do grep "^${c} " "${ST}/cimg" 2>/dev/null | cut -d' ' -f2; done
             ;;
         *Health*)
-            if [[ "$(cat "${ST}/image" 2>/dev/null)" == klutchell* && -n "${HEALTH_NEW_BAD:-}" ]]; then
+            if [[ "$(cat "${ST}/image" 2>/dev/null)" == klutchell* && ( -n "${HEALTH_NEW_BAD:-}" || -f "${ST}/shell_healthcheck" ) ]]; then
                 echo starting
             else
                 echo healthy
@@ -168,16 +181,19 @@ fake_inspect() {
 }
 
 # Without Compose installed, "docker compose config" is answered from the base file alone:
-# its services, their images and ntopng's build section (the one service built on the Pi)
+# its services, their images and ntopng's build section (when the base file has one)
 fake_compose_config() {
     case "$*" in
         *" -q"*) return 0 ;;
         *"--services"*) _dsm_list_images docker-compose.yml | cut -f1 ;;
         *)
             printf 'services:\n'
-            _dsm_list_images docker-compose.yml | awk -F'\t' '
+            _dsm_list_images docker-compose.yml | awk -F'\t' -v built="$(awk '
+                /^  ntopng:/ { on = 1; next }
+                /^  [A-Za-z0-9_.-]+:/ { on = 0 }
+                on && /^    build:/ { print "yes" }' docker-compose.yml)" '
                 { printf "  %s:\n    image: %s\n", $1, $2 }
-                $1 == "ntopng" { printf "    build:\n      context: ./ntopng\n" }'
+                $1 == "ntopng" && built == "yes" { printf "    build:\n      context: ./ntopng\n" }'
             ;;
     esac
 }
@@ -305,6 +321,19 @@ resolved_model() {
     (cd "$1" && "${REAL_DOCKER}" compose -p t config 2>&1) | sed "s#$1##g"
 }
 
+# What a playbook run does to the monitoring directory (update_via_playbook, setup.sh's run_ansible_playbook): the
+# override is set aside, docker-compose.yml is replaced by the file internet-pi renders from its own template - none of
+# the five services in it - and the override is put back and checked again, as restore_security_override does
+simulate_playbook() {
+    ds_security_override_pause >/dev/null 2>&1
+    cp "${FIX}/internet-pi-fresh.yml" "${DIR}/docker-compose.yml"
+    ds_security_override_resume >"${WORK}/playbook.out" 2>&1
+    ds_security_ensure_override >>"${WORK}/playbook.out" 2>&1
+}
+
+# The volumes ntfy uses, as the override or the base declares them
+ntfy_volumes() { grep -hE '(ntfy_[a-z]+)' "$@" 2>/dev/null | grep -oE 'ntfy_[a-z]+' | sort -u | tr '\n' ' '; }
+
 #===============================================================================
 t_section "an old hand-edited base, everything verifies"
 #===============================================================================
@@ -336,7 +365,7 @@ t_ok "the exact rollback command is printed" grep -q \
     'cp -p .*docker-compose.yml.bak.* .*docker-compose.yml && cd .* && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole' "${OUT}"
 if [[ "${HAVE_COMPOSE}" == "1" ]]; then
     mkdir -p "${WORK}/s1cur/grafana" "${WORK}/s1cur/ntopng"
-    cp "${FIX}/monitoring-current.yml" "${WORK}/s1cur/docker-compose.yml"
+    grep -v 'audit-shim.conf' "${FIX}/monitoring-current.yml" >"${WORK}/s1cur/docker-compose.yml"
     : >"${WORK}/s1cur/grafana/config.monitoring"
     cp "${DIR}/ntopng/Dockerfile" "${WORK}/s1cur/ntopng/Dockerfile"
     t_eq "Compose resolves it to what today's base resolves to" "$(resolved_model "${DIR}" | md5sum)" "$(resolved_model "${WORK}/s1cur" | md5sum)"
@@ -457,6 +486,78 @@ t_eq "swap is custom" "${DS_UNBOUND_SWAP}" custom
 t_not "nothing happened" logged '^docker (pull|restart|compose up|run )'
 
 #===============================================================================
+t_section "a floating klutchell tag: the definition is judged too, before anything stops"
+#===============================================================================
+# The image is distroless: a shell healthcheck can never pass in it. Repinning the tag and leaving that healthcheck in
+# place made the swap roll back, and the rollback - the same definition, the same image - waited on a health that
+# never came: "the rollback did not complete" at every update, on a resolver that answered DNS the whole time.
+
+# unbound_variant <image> <healthcheck test>: the base file's resolver on that image with that healthcheck. The
+# container that is running was created from the definition, so it has the same healthcheck.
+unbound_variant() {
+    awk -v img="$1" -v hc="$2" '
+        /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { in_unbound = ($1 == "unbound:") }
+        in_unbound && /^    image:/ { print "    image: " img; next }
+        in_unbound && /^      test:/ { print "      test: " hc; next }
+        { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+    if [[ "$2" == *CMD-SHELL* ]]; then : >"${ST}/shell_healthcheck"; fi
+}
+SHELL_HC='["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]'
+GOOD_HC='["CMD", "drill", "-p", "5335", "@127.0.0.1", "cloudflare.com", "A"]'
+
+setup_home monitoring-current.yml "klutchell/unbound:latest" k1
+unbound_variant "klutchell/unbound:latest" "${SHELL_HC}"
+cp "${DIR}/docker-compose.yml" "${WORK}/k1.orig"
+run_swap "${WORK}/k1.out"
+t_eq "latest + a shell healthcheck: returns 0" "${RC}" 0
+t_eq "the swap is done" "${DS_UNBOUND_SWAP}" "done"
+t_eq "Unbound is recreated exactly once" "$(count '^docker compose up .*--force-recreate.*unbound')" 1
+t_not "and no rollback is needed" grep -q 'Rolling Unbound back' "${WORK}/k1.out"
+t_eq "the resolver runs the pinned image" "$(cat "${ST}/image")" "${NEW_IMG}"
+t_not "the shell healthcheck is gone from the file (its comment names it)" grep -qE '^[^#]*CMD-SHELL' "${DIR}/docker-compose.yml"
+t_ok "the template's is there, drill's options before @server" grep -qF "test: ${GOOD_HC}" "${DIR}/docker-compose.yml"
+t_ok "the backup is the base as it was" cmp -s "${WORK}/k1.orig" "$(first_backup docker-compose.yml)"
+t_ok "Pi-hole restarts after the recreate" before '^docker compose up .*--force-recreate' '^docker restart pihole'
+t_not "drill is always called by name with -p before @server" logged 'BAD-DRILL-ORDER|NON-DRILL-EXEC'
+
+setup_home monitoring-current.yml "klutchell/unbound:latest" k2
+unbound_variant "klutchell/unbound:latest" "${SHELL_HC}"
+awk '{ print } /^  unbound:/ { print "    cap_add: [NET_ADMIN]" }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+cp "${DIR}/docker-compose.yml" "${WORK}/k2.orig"
+run_swap "${WORK}/k2.out"
+t_eq "latest + a shell healthcheck + a setting of the owner's: returns 1" "${RC}" 1
+t_eq "the swap is blocked" "${DS_UNBOUND_SWAP}" blocked
+t_not "nothing is recreated" logged '^docker compose up'
+t_not "Pi-hole is not restarted" logged '^docker restart pihole'
+t_ok "the file is untouched" cmp -s "${WORK}/k2.orig" "${DIR}/docker-compose.yml"
+t_eq "and nothing is backed up" "$(backup_count docker-compose.yml)" 0
+t_eq "the container is the one that was running" "$(cat "${ST}/cid")" "cid-1"
+t_ok "the owner is told what to do, and that nothing was guessed" grep -q 'never guessed at' "${WORK}/k2.out"
+t_not "no rollback is attempted: nothing was stopped" grep -q 'Rolling Unbound back' "${WORK}/k2.out"
+
+setup_home monitoring-current.yml "klutchell/unbound:latest" k3
+unbound_variant "klutchell/unbound:latest" "${GOOD_HC}"
+cp "${DIR}/docker-compose.yml" "${WORK}/k3.orig"
+run_swap "${WORK}/k3.out"
+t_eq "latest with nothing wrong: the swap is done" "${DS_UNBOUND_SWAP}" "done"
+t_eq "and only the image line differs from the base as it was" "$(diff "${WORK}/k3.orig" "${DIR}/docker-compose.yml" | grep -c '^[<>]')" 2
+t_ok "that line is the image" grep -qF "image: ${NEW_IMG}" "${DIR}/docker-compose.yml"
+
+# A pinned tag never enters the swap: its definition is reported (by the migration pass update.sh runs first, and
+# printed from there) and left as it is, because fixing it recreates the resolver outside the checked sequence
+setup_home monitoring-current.yml "${NEW_IMG}" k4
+install_current_config
+unbound_variant "${NEW_IMG}" "${SHELL_HC}"
+cp "${DIR}/docker-compose.yml" "${WORK}/k4.orig"
+ds_migrate_monitoring >"${WORK}/k4.mig" 2>&1
+ds_update_monitoring_stack >"${WORK}/k4.out" 2>&1
+t_eq "the pinned image with a shell healthcheck: no swap" "${DS_UNBOUND_SWAP}" none
+t_not "the resolver is not recreated" logged 'force-recreate'
+t_ok "and the file is as it was" cmp -s "${WORK}/k4.orig" "${DIR}/docker-compose.yml"
+t_ok "the owner is told what is wrong" grep -q 'unbound: definition problem: its healthcheck is a shell command' "${WORK}/k4.mig"
+t_eq "and the migration counts it as left alone" "${DSM_LEFT_ALONE}" "1"
+
+#===============================================================================
 t_section "Unbound defined by the generated override"
 #===============================================================================
 if [[ "${HAVE_COMPOSE}" != "1" ]]; then
@@ -520,6 +621,265 @@ else
 fi
 
 #===============================================================================
+t_section "the playbook is not run over security services written by hand"
+#===============================================================================
+guard() {
+    ds_playbook_guard >"${WORK}/guard.out" 2>&1
+    GUARD_RC=$?
+    GUARD_OUT="$(<"${WORK}/guard.out")"
+}
+
+setup_home monitoring-current.yml none g1
+guard
+t_eq "the live Pi's base (all five written by hand): refused" "${GUARD_RC}" 1
+t_has "the refusal lists the five" "${GUARD_OUT}" "defines unbound suricata ntopng alertmanager ntfy by hand"
+t_has "it says the playbook is not run" "${GUARD_OUT}" "playbook is NOT run"
+t_has "and why: ntfy would start on another volume" "${GUARD_OUT}" "ntfy_cache is not ntfy_data"
+t_has "and what to use instead" "${GUARD_OUT}" "Docker Compose update method"
+t_eq "asking changes nothing in the directory" "$(backup_count docker-compose.yml)" 0
+
+setup_home monitoring-old.yml none g2
+guard
+t_eq "an old hand-defined base: refused" "${GUARD_RC}" 1
+
+setup_home monitoring-custom.yml none g3
+guard
+t_eq "a base that defines two of the five: refused" "${GUARD_RC}" 1
+t_has "and names those two only" "${GUARD_OUT}" "defines unbound alertmanager by hand"
+
+setup_home internet-pi-fresh.yml none g4
+guard
+t_eq "internet-pi's own base: allowed" "${GUARD_RC}" 0
+t_eq "without a word" "${GUARD_OUT}" ""
+t_eq "none of the five is hand-defined" "$(ds_monitoring_hand_defined | wc -l | tr -d ' ')" 0
+
+setup_home internet-pi-fresh.yml none g5
+rm -f "${DIR}/docker-compose.yml"
+guard
+t_eq "no base file yet (a first install): allowed" "${GUARD_RC}" 0
+
+setup_home internet-pi-fresh.yml none g6
+printf '%s\n' 'services:' '  prometheus:' '    image: prom/prometheus:v3.17.0' '  # ntfy:' '  ntfy-extra:' \
+    '    image: example/ntfy-extra:1' '  unbound-exporter:' '    image: example/unbound-exporter:1' >"${DIR}/docker-compose.yml"
+guard
+t_eq "a comment and look-alike names do not count: allowed" "${GUARD_RC}" 0
+
+if [[ "${HAVE_COMPOSE}" != "1" ]]; then
+    t_skip "a stock base with the generated override, and the playbook simulations" "docker compose is not installed (they need the merged project)"
+else
+    setup_home internet-pi-fresh.yml none g7
+    ds_security_ensure_override >/dev/null 2>&1
+    guard
+    t_ok "the generated override is there, with all five in it" test "$(grep -cE '^  (unbound|suricata|ntopng|alertmanager|ntfy):' "${DIR}/docker-compose.override.yml")" -eq 5
+    t_eq "a stock base with the generated override: allowed" "${GUARD_RC}" 0
+
+    #===========================================================================
+    t_section "what the playbook does to the compose files, and what the scripts then declare"
+    #===========================================================================
+    # Why the guard exists: replace a hand-written base the way the playbook does and the renderer writes ntfy
+    # again from this repo's template - on a volume that is not the one holding its data
+    setup_home monitoring-current.yml "${NEW_IMG}" pb1
+    t_eq "the live Pi's ntfy uses ntfy_data" "$(ntfy_volumes "${DIR}/docker-compose.yml")" "ntfy_data "
+    simulate_playbook
+    t_eq "after a playbook run the renderer rebuilds it on ntfy_cache" "$(ntfy_volumes "${DIR}/docker-compose.override.yml")" "ntfy_cache "
+    t_not "and ntfy_data is declared nowhere" grep -q 'ntfy_data' "${DIR}/docker-compose.yml" "${DIR}/docker-compose.override.yml"
+
+    # A move that is blocked or rolled back on a hand-written base, then the playbook replaces the base: the
+    # renderer must not declare the new resolver that nobody verified
+    setup_home monitoring-old.yml "${OLD_IMG}" pb2
+    export CHECKCONF_RC=1
+    run_swap "${WORK}/pb2.out"
+    t_eq "the move is blocked" "${DS_UNBOUND_SWAP}" blocked
+    simulate_playbook
+    t_ok "the other four are declared in the override" test "$(grep -cE '^  (suricata|ntopng|alertmanager|ntfy):' "${DIR}/docker-compose.override.yml")" -eq 4
+    t_not "but Unbound is not" grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+    t_not "and no image of the new resolver is named" grep -q 'klutchell' "${DIR}/docker-compose.override.yml"
+    t_has "the owner is told why" "$(<"${WORK}/playbook.out")" "Unbound is not declared"
+    : >"${LOG}"
+    ds_update_monitoring_stack >"${WORK}/pb2.update.out" 2>&1
+    t_not "the update that follows recreates nothing" logged 'force-recreate'
+    t_not "and does not start Unbound" logged '^docker compose up .* unbound( |$)'
+    t_eq "the old resolver is the one still running" "$(cat "${ST}/image")" "${OLD_IMG}"
+    t_eq "the update reports the move as blocked" "${DS_UNBOUND_SWAP}" blocked
+    t_has "with a way to declare it" "$(<"${WORK}/pb2.update.out")" "add the unbound: service"
+    t_not "and the override still leaves it out" grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+
+    setup_home monitoring-old.yml "${OLD_IMG}" pb3
+    export ASK_NEW=no-dnssec
+    run_swap "${WORK}/pb3.out"
+    t_eq "a move that is rolled back" "${DS_UNBOUND_SWAP}" rolled-back
+    simulate_playbook
+    t_not "leaves Unbound undeclared after the playbook" grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+    t_not "and names no image of the new resolver" grep -q 'klutchell' "${DIR}/docker-compose.override.yml"
+    unset ASK_NEW CHECKCONF_RC
+
+    # The same with the old image declared by the generated override: nothing to regenerate
+    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb4
+    ds_security_ensure_override >/dev/null 2>&1
+    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    cp "${DIR}/docker-compose.override.yml" "${WORK}/pb4.orig"
+    export CHECKCONF_RC=1
+    run_swap "${WORK}/pb4.out"
+    t_eq "a blocked move" "${DS_UNBOUND_SWAP}" blocked
+    simulate_playbook
+    t_ok "leaves the override exactly as it was across the playbook" cmp -s "${WORK}/pb4.orig" "${DIR}/docker-compose.override.yml"
+    unset CHECKCONF_RC
+
+    # A move that works, then the playbook: the override declares the pinned image and keeps ntfy's volume
+    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb5
+    ds_security_ensure_override >/dev/null 2>&1
+    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    NTFY_BEFORE="$(ntfy_volumes "${DIR}/docker-compose.override.yml")"
+    run_swap "${WORK}/pb5.out"
+    t_eq "a move that is done" "${DS_UNBOUND_SWAP}" "done"
+    simulate_playbook
+    t_ok "is followed by an override that declares the pinned image" grep -q "image: ${NEW_IMG}" "${DIR}/docker-compose.override.yml"
+    t_not "and no retired one" grep -q 'mvance' "${DIR}/docker-compose.override.yml"
+    t_eq "ntfy keeps the volume it had" "$(ntfy_volumes "${DIR}/docker-compose.override.yml")" "${NTFY_BEFORE}"
+
+    # An Unbound of the owner's own in the generated override is not put back to the template's
+    setup_home internet-pi-fresh.yml "ghcr.io/example/unbound:custom" pb6
+    ds_security_ensure_override >/dev/null 2>&1
+    sed -i "s#image: ${NEW_IMG}#image: ghcr.io/example/unbound:custom#" "${DIR}/docker-compose.override.yml"
+    cp "${DIR}/docker-compose.override.yml" "${WORK}/pb6.orig"
+    : >"${LOG}"
+    ds_update_monitoring_stack >"${WORK}/pb6.out" 2>&1
+    t_eq "the update finds a definition it does not know" "${DS_UNBOUND_SWAP}" custom
+    t_ok "and leaves the override as it was" cmp -s "${WORK}/pb6.orig" "${DIR}/docker-compose.override.yml"
+    t_not "Unbound is not recreated" logged 'force-recreate'
+    DS_UNBOUND_SWAP=none
+    simulate_playbook
+    t_ok "the playbook path - no move having run, as in setup.sh - leaves it too" cmp -s "${WORK}/pb6.orig" "${DIR}/docker-compose.override.yml"
+
+    # A retired image in the override and no move run yet in this process (setup.sh's playbook step): the checked
+    # move comes first, so the override is not rewritten with the template's image behind its back
+    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb7
+    ds_security_ensure_override >/dev/null 2>&1
+    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    cp "${DIR}/docker-compose.override.yml" "${WORK}/pb7.orig"
+    simulate_playbook
+    t_ok "the override keeps the retired image" cmp -s "${WORK}/pb7.orig" "${DIR}/docker-compose.override.yml"
+    t_has "and the output says the checked move comes first" "$(<"${WORK}/playbook.out")" "checked move"
+    run_swap "${WORK}/pb7.out"
+    t_eq "the checked move then finds it and moves it" "${DS_UNBOUND_SWAP}" "done"
+    t_ok "to the pinned image" grep -q "image: ${NEW_IMG}" "${DIR}/docker-compose.override.yml"
+fi
+
+#===============================================================================
+t_section "update.sh and setup.sh refuse the playbook over a hand-written base"
+#===============================================================================
+# Both scripts run main unconditionally, so the functions are cut out of them; the guard, the libraries and the
+# compose files are the real ones, and the commands are mocks that only write to the log
+run_menu() {
+    (
+        YELLOW="" NC=""
+        print_status() { echo "STATUS: $*"; }
+        print_error() { echo "ERROR: $*"; }
+        # shellcheck disable=SC1090
+        source <(sed -n '/^choose_update_method() {/,/^}/p' "${T_PI}/update.sh")
+        choose_update_method <<<"$1"
+        echo "METHOD=${UPDATE_METHOD}"
+    ) 2>&1
+}
+
+run_via_playbook() {
+    (
+        print_status() { echo "STATUS: $*"; }
+        print_success() { echo "OK: $*"; }
+        print_warning() { echo "WARN: $*"; }
+        print_error() { echo "ERROR: $*"; }
+        git() { echo "git $*" >>"${LOG}"; }
+        ansible-galaxy() { echo "ansible-galaxy $*" >>"${LOG}"; }
+        ansible-playbook() { echo "ansible-playbook $*" >>"${LOG}"; }
+        ds_apply_stack_hardening() { echo "hardening $*" >>"${LOG}"; }
+        ds_lock_internet_pi_pihole() { :; }
+        note_left_alone_definitions() { :; }
+        note_unbound_swap_outcome() { :; }
+        restore_security_override() { :; }
+        INTERNET_PI_DIR="${HOME_DIR}/internet-pi"
+        ANSIBLE_VENV="${HOME_DIR}/no-venv"
+        PIHOLE_INSTALLED=false
+        MONITORING_INSTALLED=true
+        mkdir -p "${INTERNET_PI_DIR}"
+        # shellcheck disable=SC1090
+        source <(sed -n '/^update_via_playbook() {/,/^}/p' "${T_PI}/update.sh")
+        update_via_playbook
+        echo "RC=$?"
+    ) 2>&1
+}
+
+run_setup_playbook() {
+    (
+        print_step() { echo "STEP: $*"; }
+        print_status() { echo "STATUS: $*"; }
+        print_success() { echo "OK: $*"; }
+        print_warning() { echo "WARN: $*"; }
+        is_state_complete() { return 1; }
+        set_state() { echo "set_state $*" >>"${LOG}"; }
+        show_prominent_reboot_message() { :; }
+        sudo() { echo "sudo $*" >>"${LOG}"; }
+        ansible-playbook() { echo "ansible-playbook $*" >>"${LOG}"; }
+        DS_INTERNET_PI_DIR="${HOME_DIR}/internet-pi"
+        HOME="${HOME_DIR}"
+        mkdir -p "${DS_INTERNET_PI_DIR}"
+        # shellcheck disable=SC1090
+        source <(sed -n '/^resume_security_override() {/,/^}/p;/^run_ansible_playbook() {/,/^}/p' "${T_PI}/setup.sh")
+        run_ansible_playbook
+        echo "RC=$?"
+    ) 2>&1
+}
+
+setup_home monitoring-current.yml none u1
+OUT="$(run_menu $'2\n1')"
+t_has "the menu refuses the playbook over the live Pi's base" "${OUT}" "playbook is NOT run"
+t_has "and asks again" "${OUT}" "choose 1 or 3"
+t_has "the Docker Compose method is accepted after it" "${OUT}" "METHOD=docker"
+t_lacks "the playbook is not chosen" "${OUT}" "METHOD=playbook"
+OUT="$(run_menu $'2\n3')"
+t_has "Cancel still cancels after a refusal" "${OUT}" "Update cancelled by user"
+t_lacks "and no method is chosen" "${OUT}" "METHOD="
+OUT="$(run_menu $'x\n1')"
+t_has "a wrong answer is still told so" "${OUT}" "Invalid choice"
+t_has "and the Docker method still works" "${OUT}" "METHOD=docker"
+
+: >"${LOG}"
+OUT="$(run_via_playbook)"
+t_has "update_via_playbook refuses too" "${OUT}" "playbook is NOT run"
+t_has "and returns 1" "${OUT}" "RC=1"
+t_not "no repository is pulled" logged '^git '
+t_not "the playbook is never run" logged '^ansible-playbook'
+t_eq "no backup of the base is taken" "$(backup_count docker-compose.yml)" 0
+
+: >"${LOG}"
+OUT="$(run_setup_playbook)"
+t_has "setup.sh refuses it as well" "${OUT}" "playbook is NOT run"
+t_has "and carries on: the step returns 0" "${OUT}" "RC=0"
+t_lacks "it does not announce a run" "${OUT}" "Running Ansible playbook"
+t_not "the playbook is never run" logged '^ansible-playbook'
+t_not "and is not recorded as having run" logged '^set_state ANSIBLE_PLAYBOOK'
+
+setup_home internet-pi-fresh.yml none u2
+OUT="$(run_menu $'2')"
+t_has "a stock base: the menu accepts the playbook" "${OUT}" "METHOD=playbook"
+t_lacks "without a refusal" "${OUT}" "NOT run"
+: >"${LOG}"
+OUT="$(run_via_playbook)"
+t_has "update_via_playbook returns 0" "${OUT}" "RC=0"
+t_eq "and runs the playbook once" "$(count '^ansible-playbook ')" 1
+t_ok "after the repository is pulled" before '^git pull' '^ansible-playbook'
+t_ok "with the hardening applied after the playbook" before '^ansible-playbook' '^hardening --wait'
+: >"${LOG}"
+OUT="$(run_setup_playbook)"
+t_eq "setup.sh runs the playbook once" "$(count '^ansible-playbook -i inventory main.yml')" 1
+t_ok "and records it" logged '^set_state ANSIBLE_PLAYBOOK'
+
+setup_home internet-pi-fresh.yml none u3
+rm -f "${DIR}/docker-compose.yml"
+: >"${LOG}"
+OUT="$(run_setup_playbook)"
+t_eq "a first install (no base file yet): setup.sh runs the playbook" "$(count '^ansible-playbook -i inventory main.yml')" 1
+
+#===============================================================================
 t_section "the update around the swap"
 #===============================================================================
 setup_home monitoring-old.yml "${OLD_IMG}" s10
@@ -571,6 +931,42 @@ t_not "Unbound is not pulled" logged 'compose pull --quiet unbound'
 t_ok "Unbound is not in the up list" up_without_unbound
 t_eq "the old image is still the one running" "$(cat "${ST}/image")" "${OLD_IMG}"
 
+t_section "a service the migration holds back is not pulled, and still started"
+setup_home monitoring-current.yml "${NEW_IMG}" s13b
+install_current_config
+# Prometheus on a floating tag with its console flags written as one scalar: the migration cannot take them out, and
+# Prometheus 3 refuses to start with them, so a newer image under the service would break it at the next "up"
+sed -i 's#image: prom/prometheus:v[0-9.]*#image: prom/prometheus:latest#' "${DIR}/docker-compose.yml"
+awk '
+    /^    command:$/ && svc == "prometheus" { print "    command: --config.file=/etc/prometheus/prometheus.yml --web.console.libraries=/x"; skip = 1; next }
+    skip && /^      - / { next }
+    { skip = 0 }
+    /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
+    { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+ds_update_monitoring_stack >"${WORK}/s13b.out" 2>&1
+t_not "the held Prometheus is not pulled" logged 'compose pull --quiet prometheus'
+t_ok "the others are" logged 'compose pull --quiet grafana'
+t_ok "the held service is still started, as it was" logged '^docker compose up -d --no-build .*prometheus'
+t_ok "the owner is told it was not pulled" grep -q 'Not pulling prometheus' "${WORK}/s13b.out"
+t_ok "the file still says what the owner wrote" grep -q 'image: prom/prometheus:latest' "${DIR}/docker-compose.yml"
+
+t_section "ntopng is excluded from pulls by name, not by having a build: section"
+setup_home monitoring-current.yml "${NEW_IMG}" s13c
+install_current_config
+# the same service without its build: section: only its name keeps it from being pulled
+awk '
+    /^    build:$/ && svc == "ntopng" { skip = 2; next }
+    skip > 0 { skip--; next }
+    /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
+    { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+t_not "the fixture's ntopng really has no build: section" grep -q 'context: ./ntopng' "${DIR}/docker-compose.yml"
+ds_update_monitoring_stack >"${WORK}/s13c.out" 2>&1
+t_not "ntopng is not pulled" logged 'compose pull.* ntopng'
+t_not "and not built, there is nothing to build" logged 'compose build.* ntopng'
+t_ok "the others are pulled" logged 'compose pull --quiet grafana'
+t_ok "ntopng is still started" logged '^docker compose up -d --no-build .*ntopng'
+t_ok "the owner is told why it is neither built nor pulled" grep -q 'neither built nor pulled' "${WORK}/s13c.out"
+
 #===============================================================================
 t_section "pruning keeps the image a rollback needs"
 #===============================================================================
@@ -589,5 +985,52 @@ printf '%s\n' "sha-b ${NEW_IMG}" "sha-c pihole/pihole:2024.01.0" >"${ST}/images"
 : >"${ST}/cimg"
 ds_prune_unused_images >"${WORK}/s14b.out" 2>&1
 t_ok "with no rollback image to protect, the plain prune runs" logged '^docker image prune --all -f'
+
+# What the swap replaced is what a rollback needs, whichever image it was: a floating klutchell tag as much as mvance
+setup_home monitoring-current.yml "klutchell/unbound:latest" s14c
+unbound_variant "klutchell/unbound:latest" "${GOOD_HC}"
+DS_UNBOUND_REPLACED_IMAGE=""
+run_swap "${WORK}/s14c.out"
+t_eq "(the swap of a floating klutchell tag is done)" "${DS_UNBOUND_SWAP}" "done"
+t_eq "the image it replaced is remembered for this run" "${DS_UNBOUND_REPLACED_IMAGE}" "klutchell/unbound:latest"
+t_eq "and in a file, for the runs after it" "$(cat "${DIR}/unbound/replaced-image" 2>/dev/null)" "klutchell/unbound:latest"
+printf '%s\n' "sha-old klutchell/unbound:latest" "sha-new ${NEW_IMG}" "sha-c pihole/pihole:2024.01.0" >"${ST}/images"
+printf '%s\n' "c1 sha-new" >"${ST}/cimg"
+: >"${LOG}"
+ds_prune_unused_images >"${WORK}/s14c.prune" 2>&1
+t_not "the replaced image is not removed" logged '^docker rmi (klutchell/unbound:latest|sha-old)'
+t_ok "an unused image that is nothing to do with Unbound is" logged '^docker rmi pihole/pihole:2024.01.0'
+t_not "there is no blanket prune" logged 'image prune'
+t_ok "and the owner is told which image is kept" grep -q 'Keeping the rollback image(s) of the old Unbound: klutchell/unbound:latest' "${WORK}/s14c.prune"
+DS_UNBOUND_REPLACED_IMAGE=""
+: >"${LOG}"
+ds_prune_unused_images >"${WORK}/s14c.prune2" 2>&1
+t_not "a later run - a new process, which has only the file - keeps it too" logged '^docker rmi (klutchell/unbound:latest|sha-old)'
+t_not "and does not fall back to the blanket prune, which would remove it" logged 'image prune'
+t_ok "the unused image that is nothing to do with Unbound is still removed by name" logged '^docker rmi pihole/pihole:2024.01.0'
+rm -f "${DIR}/unbound/replaced-image"
+: >"${LOG}"
+ds_prune_unused_images >"${WORK}/s14c.prune3" 2>&1
+t_ok "with neither, it is an unused image like any other" logged 'image prune --all -f'
+t_ok "the swap's report says where its name is kept" grep -q 'unbound/replaced-image' "${WORK}/s14c.out"
+
+# A move that did not happen replaced nothing
+setup_home monitoring-current.yml "klutchell/unbound:latest" s14d
+unbound_variant "klutchell/unbound:latest" "${SHELL_HC}"
+awk '{ print } /^  unbound:/ { print "    cap_add: [NET_ADMIN]" }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+DS_UNBOUND_REPLACED_IMAGE=""
+run_swap "${WORK}/s14d.out"
+t_eq "(a blocked move)" "${DS_UNBOUND_SWAP}" blocked
+t_eq "records nothing for this run" "${DS_UNBOUND_REPLACED_IMAGE}" ""
+t_not "and writes no file" test -e "${DIR}/unbound/replaced-image"
+
+# The old image of the mvance move is still kept, with or without the record
+setup_home monitoring-old.yml "${OLD_IMG}" s14e
+DS_UNBOUND_REPLACED_IMAGE=""
+printf '%s\n' "sha-a ${OLD_IMG}" "sha-b ${NEW_IMG}" >"${ST}/images"
+printf '%s\n' "c1 sha-b" >"${ST}/cimg"
+t_eq "the retired mvance image is listed without any record" "$(ds_rollback_images)" "${OLD_IMG}"
+printf '%s\n' "${OLD_IMG}" >"${DIR}/unbound/replaced-image"
+t_eq "and listed once when the record names it too" "$(ds_rollback_images)" "${OLD_IMG}"
 
 t_finish

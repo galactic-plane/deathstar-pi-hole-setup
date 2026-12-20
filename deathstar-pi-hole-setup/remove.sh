@@ -225,6 +225,10 @@ ORIGINAL_HOSTNAME="${DS_ORIGINAL_HOSTNAME:-raspberrypi}"  # Default Pi hostname
 # What removing the monitoring stack takes along, and what it never touches
 SECURITY_SERVICES_TEXT="Unbound, Suricata, ntopng, Alertmanager and ntfy"
 LEFT_IN_PLACE_TEXT="the Death Star Bridge, the Fing agent (FingAgent container) and pi-audit.sh"
+# What setup.sh's hardening leaves behind: none of it is part of the removal, on purpose (a Pi that is taken
+# apart should not lose its firewall or its SSH settings on the way)
+HARDENING_STAYS_TEXT="the firewall (UFW) rules, fail2ban, the SSH and sysctl hardening, automatic security updates,"
+HARDENING_STAYS_TEXT+=" the persistent journal, Docker's log defaults (daemon.json) and the disabled services"
 FING_CONTAINER="FingAgent"
 MONITORING_PROJECT="internet-monitoring"
 # Set by remove_monitoring_stack: removed, incomplete or unchecked
@@ -1099,6 +1103,12 @@ perform_final_cleanup() {
     print_success "✅ Final cleanup completed"
 }
 
+# The one note about the hardening: it is not undone, and the summary says so
+print_hardening_note() {
+    echo -e "${CYAN}🛡️  System hardening stays in place:${NC} ${HARDENING_STAYS_TEXT}."
+    echo -e "   remove.sh does not undo any of it (what each piece is, and how to undo it: docs/pi/README.md in the repository)."
+}
+
 # Function to show removal summary
 show_removal_summary() {
     local config_file="$1"
@@ -1159,6 +1169,8 @@ show_removal_summary() {
         echo -e "  ${YELLOW}ℹ️  No items were processed (configuration may have all items disabled)${NC}"
     fi
     
+    echo
+    print_hardening_note
     echo
     echo -e "${CYAN}💡 Next Steps:${NC}"
     echo -e "  • Configuration file will be automatically cleaned up"

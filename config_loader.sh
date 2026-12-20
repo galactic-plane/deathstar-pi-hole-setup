@@ -6,7 +6,7 @@
 #              Provides functions to load configuration from config.json
 # 
 # Development Environment:
-#   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
+#   Host: runs from your own computer, not the Pi (the owner's are Windows 11 and Omarchy/Arch)
 #   Shell: bash
 #   Dependencies: jq
 # 
