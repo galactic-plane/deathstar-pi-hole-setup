@@ -24,6 +24,10 @@
 # License: See LICENSE file
 #===============================================================================
 
+# No suite reads its caller's input. A mock that drains its stdin (setup-tests.sh's sudo does, as the real one
+# would) read the caller's open pipe to the end and never came back, so a suite run from a pipe hung.
+exec </dev/null
+
 T_PASS=0
 T_FAIL=0
 T_SKIP=0

@@ -202,11 +202,22 @@ ds_monitoring_base_services() {
         return 0
     fi
     # Compose could not render the file (daemon down, missing env_file, ...):
-    # read the service names straight from it
+    # read the service names straight from it. A service is a key at the
+    # indentation of the first key under "services:", whatever that is (two or
+    # four spaces are both common), and a line ending in a carriage return is
+    # read like any other. It reads block style with unquoted names only: a
+    # "services: {...}" on one line or a quoted name is not seen. The guard
+    # (ds_playbook_guard) relies on this answer, so an install written that way
+    # needs Compose to be able to render the file.
     awk '
-        /^services:/ { in_services = 1; next }
+        { sub(/\r$/, "") }
+        /^services:/ { in_services = 1; width = 0; next }
         /^[^ #]/     { in_services = 0 }
-        in_services && /^  [A-Za-z0-9_.-]+:/ { name = $1; sub(/:.*/, "", name); print name }
+        in_services && /^ +[A-Za-z0-9_.-]+:/ {
+            match($0, /^ +/)
+            if (!width) width = RLENGTH
+            if (RLENGTH == width) { name = $1; sub(/:.*/, "", name); print name }
+        }
     ' "${base}"
 }
 
@@ -434,6 +445,34 @@ ds_security_ensure_suricata_dirs() {
 }
 
 #-------------------------------------------------------------------------------
+# Function: _dss_unbound_hold_undeclared <override file>
+# Returns 0, after saying why, when the template's Unbound must not be written
+# because a resolver that no compose file declares is running and the next
+# "docker compose up" would replace it with the pinned image, unchecked: a
+# retired image, or one of the owner's own. The pinned image already running
+# - or no container at all (a first install, a daemon that cannot be asked) -
+# is declared as ever: nothing is replaced.
+#-------------------------------------------------------------------------------
+_dss_unbound_hold_undeclared() {
+    local override="$1" running
+    running="$(_dss_unbound_running_image)"
+    [[ -n "${running}" ]] || return 1
+    case "$(ds_image_state unbound "${running}")" in
+        old)
+            _dsh_warn "Unbound is not declared in ${override}: it still runs ${running} and no compose file declares it"
+            _dsh_info "Declaring ${DS_UNBOUND_IMAGE} would replace it on the next 'docker compose up', unchecked - the checked move says how to move it"
+            ;;
+        custom)
+            _dsh_warn "Unbound is not declared in ${override}: it runs ${running}, which no compose file declares and this repo does not know"
+            _dsh_info "It is yours: declaring ${DS_UNBOUND_IMAGE} would replace it on the next 'docker compose up'"
+            _dsh_fix "To have it managed here, add the unbound: service of $(ds_security_assets_dir)/docker-compose.security.yml to ${override}"
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+#-------------------------------------------------------------------------------
 # Function: ds_security_ensure_override [--move-unbound]
 # Makes docker-compose.override.yml define exactly the security services the
 # base file lacks. Does nothing on a Pi whose base file already has all five.
@@ -447,7 +486,12 @@ ds_security_ensure_suricata_dirs() {
 #     image that has not been moved yet;
 #   - an override that does not declare Unbound, while the move is blocked,
 #     rolled back or the owner's own, is rendered without it (the other four are
-#     still written).
+#     still written);
+#   - the same when no compose file declares Unbound at all and the container
+#     that runs is a retired image or an image of the owner's own: the checked
+#     move may not have run in this process (setup.sh's playbook step comes
+#     before it, and a blocked run leaves exactly this behind), so what runs is
+#     looked at as well (_dss_unbound_hold_undeclared).
 # --move-unbound is the checked move itself rewriting the override (the step
 # after its pull and its config check): it writes the template's Unbound.
 #-------------------------------------------------------------------------------
@@ -509,6 +553,9 @@ ds_security_ensure_override() {
         fi
         if [[ "${svc}" == "unbound" && -n "${held}" ]]; then
             _dsh_warn "Unbound is not declared in ${override}: the move to ${DS_UNBOUND_IMAGE} is ${held}, and the declaration would replace the running resolver on the next 'docker compose up'"
+            continue
+        fi
+        if [[ "${svc}" == "unbound" && "${moving}" == false && "${declares}" == false ]] && _dss_unbound_hold_undeclared "${override}"; then
             continue
         fi
         missing+=("${svc}")
@@ -1705,15 +1752,60 @@ ds_security_deploy() {
 # Update (update.sh)
 #===============================================================================
 
+# The services whose image is never pulled, one per line: ntopng by name
+# (DS_LOCAL_BUILD_SERVICES) and any service with a build: section - they are
+# built on the Pi - and a service the migration holds back, whose definition
+# cannot take a newer image yet. ds_update_monitoring_stack leaves exactly these
+# out of its pulls; _dss_up_services starts them under --pull never.
+_dss_never_pulled_services() {
+    local svc
+    for svc in "${DS_LOCAL_BUILD_SERVICES[@]}"; do
+        printf '%s\n' "${svc}"
+    done
+    ds_monitoring_buildable_services
+    ds_migration_held_services "$(ds_monitoring_dir)"
+}
+
+# _dss_up_group <flag>... -- <service>...: one "up" of those services. If it fails
+# they are retried one at a time, with the same flags and --no-deps, so a retry
+# starts nothing else. The ones that still do not start go to DS_SECURITY_START_FAILED.
+_dss_up_group() {
+    local svc
+    local -a flags=() retry_flags=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        flags+=("$1")
+        shift
+    done
+    shift
+    [[ $# -gt 0 ]] || return 0
+    if _dss_compose up "${flags[@]}" "$@"; then
+        return 0
+    fi
+    _dsh_warn "Starting the stack failed - retrying one service at a time"
+    retry_flags=("${flags[@]}")
+    [[ " ${flags[*]} " == *" --no-deps "* ]] || retry_flags+=(--no-deps)
+    for svc in "$@"; do
+        _dss_compose up "${retry_flags[@]}" "${svc}" || DS_SECURITY_START_FAILED+=("${svc}")
+    done
+}
+
 # Start the given services; if the whole start fails, retry one by one so a
 # single broken service (an image that cannot be pulled, an address that cannot
 # be bound) cannot stop the others. A first argument of --no-recreate leaves
 # containers that already exist alone (the install uses it; the update does not).
 # The services that still would not start are left in DS_SECURITY_START_FAILED
 # and in DS_SECURITY_PROBLEMS.
+#
+# "up" pulls an image that is missing, so the services whose image is never
+# pulled (_dss_never_pulled_services) are started on their own, under --pull
+# never: a missing image of theirs is a failed start, not a download. The others
+# keep the default, so a fresh install still gets its images with the start.
+# With nothing to keep apart it is one plain call. Split in two, both calls take
+# --no-deps: a service that depends on a held one would otherwise start it again
+# in a call that may pull.
 _dss_up_services() {
     local svc
-    local -a flags=(-d --no-build)
+    local -a flags=(-d --no-build) never_pulled=() sealed=() free=() unpullable=() pullable=()
     DS_SECURITY_START_FAILED=()
     if [[ "${1-}" == "--no-recreate" ]]; then
         flags+=(--no-recreate)
@@ -1722,19 +1814,32 @@ _dss_up_services() {
     # "up" without a service name would start every service, including one the
     # caller left out on purpose
     [[ $# -gt 0 ]] || return 0
-    if _dss_compose up "${flags[@]}" "$@"; then
-        return 0
-    fi
-    _dsh_warn "Starting the stack failed - retrying one service at a time"
+    mapfile -t never_pulled < <(_dss_never_pulled_services)
     for svc in "$@"; do
-        if ! _dss_compose up "${flags[@]}" --no-deps "${svc}"; then
-            DS_SECURITY_START_FAILED+=("${svc}")
+        if printf '%s\n' "${never_pulled[@]}" | grep -qx "${svc}"; then
+            sealed+=("${svc}")
+        else
+            free+=("${svc}")
         fi
     done
+    if [[ ${#sealed[@]} -eq 0 ]]; then
+        _dss_up_group "${flags[@]}" -- "${free[@]}"
+    else
+        _dss_up_group "${flags[@]}" --pull never --no-deps -- "${sealed[@]}"
+        [[ ${#free[@]} -eq 0 ]] || _dss_up_group "${flags[@]}" --no-deps -- "${free[@]}"
+    fi
     if [[ ${#DS_SECURITY_START_FAILED[@]} -gt 0 ]]; then
         DS_SECURITY_PROBLEMS+=("could not start: ${DS_SECURITY_START_FAILED[*]}")
         _dsh_err "Could not start: ${DS_SECURITY_START_FAILED[*]}"
-        _dsh_fix "See why: cd $(ds_monitoring_dir) && docker compose up -d ${DS_SECURITY_START_FAILED[*]}"
+        for svc in "${DS_SECURITY_START_FAILED[@]}"; do
+            if [[ " ${sealed[*]-} " == *" ${svc} "* ]]; then
+                unpullable+=("${svc}")
+            else
+                pullable+=("${svc}")
+            fi
+        done
+        [[ ${#pullable[@]} -eq 0 ]] || _dsh_fix "See why: cd $(ds_monitoring_dir) && docker compose up -d ${pullable[*]}"
+        [[ ${#unpullable[@]} -eq 0 ]] || _dsh_fix "See why (this does not pull): cd $(ds_monitoring_dir) && docker compose up -d --no-build --pull never ${unpullable[*]}"
         return 1
     fi
     return 0
@@ -1747,8 +1852,9 @@ _dss_up_services() {
 # stops, verified after, rolled back on a failure). ntopng is built locally and
 # never pulled - by name (DS_LOCAL_BUILD_SERVICES), and so is any other service
 # with a build: section; a service the migration holds back (its definition
-# cannot take the newer image yet) is not pulled either. The others are pulled
-# one at a time. A failed build or pull never stops the rest, the stack is
+# cannot take the newer image yet) is not pulled either, and is started under
+# --pull never so the start cannot fetch it (_dss_up_services). The others are
+# pulled one at a time. A failed build or pull never stops the rest, the stack is
 # always started, and Unbound is only restarted with a config that passes
 # unbound-checkconf - and is recreated when that config changed, so an edit is
 # applied rather than only checked. Fills DS_SECURITY_PROBLEMS; returns 1 if

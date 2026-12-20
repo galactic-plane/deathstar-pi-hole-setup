@@ -93,6 +93,50 @@ fake_checkconf() {
     return 1
 }
 
+# The services the compose file says <service> depends on (the list form), one per line
+fake_depends_on() {
+    awk -v want="$1" '
+        /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); on = 0; next }
+        svc == want && /^    depends_on:/ { on = 1; next }
+        on && /^      - / { print $2; next }
+        on { on = 0 }' docker-compose.yml
+}
+
+# What "up" does about an image that is not on this host (a file named after its service in ${ST}/absent): Compose
+# pulls it, unless the call says "--pull never" - then the call fails. A call without --no-deps also starts what the
+# services it names depend on, so it can pull their images too.
+fake_up_images() {
+    local pull=missing nodeps=false i svc dep
+    local -a args=("$@") named=() started=()
+    [[ -d "${ST}/absent" ]] || return 0
+    for ((i = 1; i < ${#args[@]}; i++)); do
+        case "${args[i]}" in
+            --pull)
+                pull="${args[i + 1]}"
+                i=$((i + 1))
+                ;;
+            --no-deps) nodeps=true ;;
+            -*) ;;
+            *) named+=("${args[i]}") ;;
+        esac
+    done
+    started=("${named[@]}")
+    if [[ "${nodeps}" == false ]]; then
+        for svc in "${named[@]}"; do
+            while IFS= read -r dep; do started+=("${dep}"); done < <(fake_depends_on "${svc}")
+        done
+    fi
+    for svc in "${started[@]}"; do
+        [[ -f "${ST}/absent/${svc}" ]] || continue
+        if [[ "${pull}" == never ]]; then
+            echo "NO-IMAGE ${svc}" >>"${LOG}"
+            return 1
+        fi
+        echo "IMPLICIT-PULL ${svc}" >>"${LOG}"
+        rm -f "${ST}/absent/${svc}"
+    done
+}
+
 # docker compose up: the Nth call fails when UP_FAIL_AT=N; recreating Unbound starts a new container
 fake_up() {
     local n cur
@@ -102,6 +146,7 @@ fake_up() {
     if [[ -n "${UP_FAIL_AT:-}" && "${n}" == "${UP_FAIL_AT}" ]]; then
         return 1
     fi
+    fake_up_images "$@" || return 1
     if [[ " $* " == *" --force-recreate "* && ( " $* " == *" unbound "* || "$*" == *" unbound" ) ]]; then
         cur="$(cat "${ST}/cid" 2>/dev/null || echo cid-0)"
         echo "cid-$((${cur#cid-} + 1))" >"${ST}/cid"
@@ -290,6 +335,47 @@ install_current_config() {
     cp "${ASSET_CONF}" "${DIR}/unbound/custom.conf.d/"
 }
 
+# hold_prometheus: Prometheus on a floating tag with its console flags written as one scalar. The migration cannot take
+# them out, and Prometheus 3 refuses to start with them, so a newer image under the service would break it at the next "up"
+hold_prometheus() {
+    sed -i 's#image: prom/prometheus:v[0-9.]*#image: prom/prometheus:latest#' "${DIR}/docker-compose.yml"
+    awk '
+        /^    command:$/ && svc == "prometheus" { print "    command: --config.file=/etc/prometheus/prometheus.yml --web.console.libraries=/x"; skip = 1; next }
+        skip && /^      - / { next }
+        { skip = 0 }
+        /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
+        { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+}
+
+# ntopng_image_only: ntopng without its build: section, so only its name keeps it from being pulled
+ntopng_image_only() {
+    awk '
+        /^    build:$/ && svc == "ntopng" { skip = 2; next }
+        skip > 0 { skip--; next }
+        /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
+        { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+}
+
+# image_absent <service>...: the image of each service is not on this host
+image_absent() {
+    local svc
+    mkdir -p "${ST}/absent"
+    for svc in "$@"; do : >"${ST}/absent/${svc}"; done
+}
+
+# The "up" calls that name a service (the one that recreates Unbound is not one of them)
+up_calls_naming() { grep -E '^docker compose up ' "${LOG}" | grep -v -- '--force-recreate' | grep -E " $1( |\$)" || true; }
+
+# Every "up" that names the service says --pull never (and there is one): its image cannot be pulled by the stack's start
+up_never_pulls() {
+    local calls
+    calls="$(up_calls_naming "$1")"
+    [[ -n "${calls}" ]] && ! grep -qv -- '--pull never' <<<"${calls}"
+}
+
+# An "up" that names the service does not say --pull never: Compose may pull its image if it is missing
+up_may_pull() { up_calls_naming "$1" | grep -qv -- '--pull never'; }
+
 # run_swap <out file>: the swap, with its output kept
 run_swap() {
     ds_unbound_migrate >"$1" 2>&1
@@ -299,6 +385,17 @@ run_swap() {
 logged() { grep -qE -- "$1" "${LOG}"; }
 count() { grep -cE -- "$1" "${LOG}" || true; }
 line_of() { grep -nE -- "$1" "${LOG}" | head -n 1 | cut -d: -f1; }
+
+# override_declaring <image> <name>: a home whose generated override declares <image> for Unbound, as an earlier
+# setup left it, with that resolver running. The override is rendered before the resolver is started: rendered
+# with it running and nothing declaring it, the template's Unbound is held back (that is tested below).
+override_declaring() {
+    setup_home internet-pi-fresh.yml none "$2"
+    ds_security_ensure_override >/dev/null 2>&1
+    sed -i "s#image: ${NEW_IMG}#image: $1#" "${DIR}/docker-compose.override.yml"
+    echo cid-1 >"${ST}/cid"
+    echo "$1" >"${ST}/image"
+}
 
 # before <a> <b>: the first call matching a was made before the first matching b
 before() {
@@ -313,7 +410,9 @@ first_backup() { compgen -G "${DIR}/$1.bak.*" | head -n 1; }
 
 # The plain "up" of the stack names every service but Unbound
 up_without_unbound() {
-    grep -E '^docker compose up -d --no-build ' "${LOG}" | grep -v -- '--force-recreate' | grep -vq ' unbound'
+    local ups
+    ups="$(grep -E '^docker compose up -d --no-build ' "${LOG}" | grep -v -- '--force-recreate')"
+    [[ -n "${ups}" ]] && ! grep -q ' unbound' <<<"${ups}"
 }
 
 # The project as Compose resolves it, project path removed
@@ -563,10 +662,8 @@ t_section "Unbound defined by the generated override"
 if [[ "${HAVE_COMPOSE}" != "1" ]]; then
     t_skip "the override scenarios" "docker compose is not installed (they need the merged project)"
 else
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" s9
-    ds_security_ensure_override >/dev/null 2>&1
+    override_declaring "${OLD_IMG}" s9
     t_ok "the override is rendered" test -f "${DIR}/docker-compose.override.yml"
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
     cp "${DIR}/docker-compose.override.yml" "${WORK}/s9.orig"
     : >"${LOG}"
     run_swap "${WORK}/s9.out"
@@ -579,9 +676,7 @@ else
     t_ok "a rollback command for the override is printed" grep -q \
         'cp -p .*docker-compose.override.yml.bak.* .*docker-compose.override.yml && cd' "${WORK}/s9.out"
 
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" s9b
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    override_declaring "${OLD_IMG}" s9b
     cp "${DIR}/docker-compose.override.yml" "${WORK}/s9b.orig"
     : >"${LOG}"
     export ASK_NEW=no-dnssec
@@ -602,9 +697,7 @@ else
     t_ok "and the override then declares the pinned image" grep -q "image: ${NEW_IMG}" "${DIR}/docker-compose.override.yml"
 
     # The same, through the whole update
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" s9c
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    override_declaring "${OLD_IMG}" s9c
     cp "${DIR}/docker-compose.override.yml" "${WORK}/s9c.orig"
     : >"${LOG}"
     export ASK_NEW=no-dnssec
@@ -664,6 +757,45 @@ printf '%s\n' 'services:' '  prometheus:' '    image: prom/prometheus:v3.17.0' '
 guard
 t_eq "a comment and look-alike names do not count: allowed" "${GUARD_RC}" 0
 
+# When Compose cannot render the file (the daemon is down, an env_file is missing) the service names are read
+# from the file itself. That reader assumed services indented by two spaces: an install written with four gave
+# no services at all, the guard then saw nothing written by hand, and the playbook was allowed to run over it.
+# These run with Compose made to fail, so it is the reader that answers.
+names_without_compose() {
+    (
+        _dsh_docker() { return 1; }
+        ds_monitoring_base_services
+    ) | tr '\n' ' '
+}
+guard_without_compose() {
+    (
+        _dsh_docker() { return 1; }
+        ds_playbook_guard
+    ) >"${WORK}/guard.out" 2>&1
+    GUARD_RC=$?
+    GUARD_OUT="$(<"${WORK}/guard.out")"
+}
+setup_home monitoring-current.yml none f1
+two_space="$(names_without_compose)"
+for svc in unbound suricata ntopng alertmanager ntfy; do
+    t_has "a two-space file, read without Compose: ${svc} is found" "${two_space}" "${svc} "
+done
+sed 's/^ */&&/' "${FIX}/monitoring-current.yml" >"${DIR}/docker-compose.yml"
+t_eq "the same file indented by four spaces: the same names" "$(names_without_compose)" "${two_space}"
+guard_without_compose
+t_eq "and the guard still refuses the playbook over it" "${GUARD_RC}" 1
+t_has "naming the five" "${GUARD_OUT}" "defines unbound suricata ntopng alertmanager ntfy by hand"
+sed 's/$/\r/' "${FIX}/monitoring-current.yml" >"${DIR}/docker-compose.yml"
+t_eq "the same file with Windows line endings: the same names, none with a carriage return" "$(names_without_compose)" "${two_space}"
+printf '%s\n' 'services:' '    prometheus:' '      image: prom/prometheus:v3.17.0' '    ntfy:' '      image: example/ntfy:1' \
+    '      ports:' '        - "8080:80"' '    # unbound:' '    unbound-exporter:' '      image: example/unbound-exporter:1' >"${DIR}/docker-compose.yml"
+t_eq "services at four spaces with their keys at six: only the services" "$(names_without_compose)" "prometheus ntfy unbound-exporter "
+printf '%s\n' 'services:' '  prometheus:' '    image: prom/prometheus:v3.17.0' '  # ntfy:' '  ntfy-extra:' '    image: example/ntfy-extra:1' \
+    'volumes:' '  data:' >"${DIR}/docker-compose.yml"
+t_eq "a two-space file with a comment, a look-alike name and a volumes block: unchanged" "$(names_without_compose)" "prometheus ntfy-extra "
+printf '%s\n' 'services:' '    a:' '        image: x' '' '    b:' '        image: y' 'volumes:' '    v:' 'networks:' '    n:' >"${DIR}/docker-compose.yml"
+t_eq "names under volumes and networks are not services, and a blank line does not end the block" "$(names_without_compose)" "a b "
+
 if [[ "${HAVE_COMPOSE}" != "1" ]]; then
     t_skip "a stock base with the generated override, and the playbook simulations" "docker compose is not installed (they need the merged project)"
 else
@@ -714,9 +846,7 @@ else
     unset ASK_NEW CHECKCONF_RC
 
     # The same with the old image declared by the generated override: nothing to regenerate
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb4
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    override_declaring "${OLD_IMG}" pb4
     cp "${DIR}/docker-compose.override.yml" "${WORK}/pb4.orig"
     export CHECKCONF_RC=1
     run_swap "${WORK}/pb4.out"
@@ -726,9 +856,7 @@ else
     unset CHECKCONF_RC
 
     # A move that works, then the playbook: the override declares the pinned image and keeps ntfy's volume
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb5
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    override_declaring "${OLD_IMG}" pb5
     NTFY_BEFORE="$(ntfy_volumes "${DIR}/docker-compose.override.yml")"
     run_swap "${WORK}/pb5.out"
     t_eq "a move that is done" "${DS_UNBOUND_SWAP}" "done"
@@ -738,9 +866,7 @@ else
     t_eq "ntfy keeps the volume it had" "$(ntfy_volumes "${DIR}/docker-compose.override.yml")" "${NTFY_BEFORE}"
 
     # An Unbound of the owner's own in the generated override is not put back to the template's
-    setup_home internet-pi-fresh.yml "ghcr.io/example/unbound:custom" pb6
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ghcr.io/example/unbound:custom#" "${DIR}/docker-compose.override.yml"
+    override_declaring "ghcr.io/example/unbound:custom" pb6
     cp "${DIR}/docker-compose.override.yml" "${WORK}/pb6.orig"
     : >"${LOG}"
     ds_update_monitoring_stack >"${WORK}/pb6.out" 2>&1
@@ -753,9 +879,7 @@ else
 
     # A retired image in the override and no move run yet in this process (setup.sh's playbook step): the checked
     # move comes first, so the override is not rewritten with the template's image behind its back
-    setup_home internet-pi-fresh.yml "${OLD_IMG}" pb7
-    ds_security_ensure_override >/dev/null 2>&1
-    sed -i "s#image: ${NEW_IMG}#image: ${OLD_IMG}#" "${DIR}/docker-compose.override.yml"
+    override_declaring "${OLD_IMG}" pb7
     cp "${DIR}/docker-compose.override.yml" "${WORK}/pb7.orig"
     simulate_playbook
     t_ok "the override keeps the retired image" cmp -s "${WORK}/pb7.orig" "${DIR}/docker-compose.override.yml"
@@ -764,6 +888,50 @@ else
     t_eq "the checked move then finds it and moves it" "${DS_UNBOUND_SWAP}" "done"
     t_ok "to the pinned image" grep -q "image: ${NEW_IMG}" "${DIR}/docker-compose.override.yml"
 fi
+
+#===============================================================================
+t_section "setup run again after a blocked move: nothing is declared over the resolver that is running"
+#===============================================================================
+# A blocked run leaves a four-service override: Unbound is not declared and the old resolver keeps answering.
+# Setup run again after --reset is a new process. Nothing has run the checked move when its playbook step puts
+# the override back (ds_security_override_resume), and DS_UNBOUND_SWAP says nothing, so what is running decides.
+setup_home monitoring-old.yml "${OLD_IMG}" rs1
+export CHECKCONF_RC=1
+run_swap "${WORK}/rs1.out"
+t_eq "a move that is blocked" "${DS_UNBOUND_SWAP}" blocked
+simulate_playbook
+t_eq "leaves four services in the override" "$(grep -cE '^  (suricata|ntopng|alertmanager|ntfy):' "${DIR}/docker-compose.override.yml")" 4
+t_not "and not Unbound" grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+cp "${DIR}/docker-compose.override.yml" "${WORK}/rs1.orig"
+DS_UNBOUND_SWAP="none"
+DS_SECURITY_PROBLEMS=()
+simulate_playbook
+t_not "setup's playbook step does not declare Unbound over it" grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+t_not "and names no image of the new resolver" grep -q 'klutchell' "${DIR}/docker-compose.override.yml"
+t_ok "the override is the one the blocked run left" cmp -s "${WORK}/rs1.orig" "${DIR}/docker-compose.override.yml"
+t_has "the owner is told why" "$(<"${WORK}/playbook.out")" "Unbound is not declared"
+t_eq "the old resolver is the one still running" "$(cat "${ST}/image")" "${OLD_IMG}"
+: >"${LOG}"
+run_swap "${WORK}/rs1.out2"
+t_eq "the checked move, which comes next in setup, is blocked again" "${DS_UNBOUND_SWAP}" blocked
+t_not "and recreates nothing" logged 'force-recreate'
+unset CHECKCONF_RC
+
+# What is running, with no file declaring Unbound and nothing having run the checked move: only a resolver that
+# the template's definition would not replace gets declared
+declares_over() {
+    setup_home internet-pi-fresh.yml "$1" "$2"
+    ds_security_ensure_override >"${WORK}/$2.out" 2>&1
+    grep -qE '^  unbound:' "${DIR}/docker-compose.override.yml"
+}
+t_ok "no container yet (a first install): Unbound is declared, as before" declares_over none ov1
+t_ok "the pinned image already running: declared, nothing is replaced" declares_over "${NEW_IMG}" ov2
+t_not "a retired image: not declared" declares_over "${OLD_IMG}" ov3
+t_not "a floating tag of the new one: not declared" declares_over "${NEW_IMG%%:*}:latest" ov4
+t_not "an image of the owner's own: not declared" declares_over "ghcr.io/example/unbound:custom" ov5
+t_not "and no image of the new resolver is in that override" grep -q 'klutchell' "${DIR}/docker-compose.override.yml"
+t_has "the owner is told it is theirs" "$(<"${WORK}/ov5.out")" "ghcr.io/example/unbound:custom"
+t_ok "the other four are declared all the same" test "$(grep -cE '^  (suricata|ntopng|alertmanager|ntfy):' "${DIR}/docker-compose.override.yml")" -eq 4
 
 #===============================================================================
 t_section "update.sh and setup.sh refuse the playbook over a hand-written base"
@@ -934,15 +1102,7 @@ t_eq "the old image is still the one running" "$(cat "${ST}/image")" "${OLD_IMG}
 t_section "a service the migration holds back is not pulled, and still started"
 setup_home monitoring-current.yml "${NEW_IMG}" s13b
 install_current_config
-# Prometheus on a floating tag with its console flags written as one scalar: the migration cannot take them out, and
-# Prometheus 3 refuses to start with them, so a newer image under the service would break it at the next "up"
-sed -i 's#image: prom/prometheus:v[0-9.]*#image: prom/prometheus:latest#' "${DIR}/docker-compose.yml"
-awk '
-    /^    command:$/ && svc == "prometheus" { print "    command: --config.file=/etc/prometheus/prometheus.yml --web.console.libraries=/x"; skip = 1; next }
-    skip && /^      - / { next }
-    { skip = 0 }
-    /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
-    { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+hold_prometheus
 ds_update_monitoring_stack >"${WORK}/s13b.out" 2>&1
 t_not "the held Prometheus is not pulled" logged 'compose pull --quiet prometheus'
 t_ok "the others are" logged 'compose pull --quiet grafana'
@@ -953,12 +1113,7 @@ t_ok "the file still says what the owner wrote" grep -q 'image: prom/prometheus:
 t_section "ntopng is excluded from pulls by name, not by having a build: section"
 setup_home monitoring-current.yml "${NEW_IMG}" s13c
 install_current_config
-# the same service without its build: section: only its name keeps it from being pulled
-awk '
-    /^    build:$/ && svc == "ntopng" { skip = 2; next }
-    skip > 0 { skip--; next }
-    /^  [a-z-]+:$/ { svc = $1; sub(/:$/, "", svc) }
-    { print }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+ntopng_image_only
 t_not "the fixture's ntopng really has no build: section" grep -q 'context: ./ntopng' "${DIR}/docker-compose.yml"
 ds_update_monitoring_stack >"${WORK}/s13c.out" 2>&1
 t_not "ntopng is not pulled" logged 'compose pull.* ntopng'
@@ -966,6 +1121,56 @@ t_not "and not built, there is nothing to build" logged 'compose build.* ntopng'
 t_ok "the others are pulled" logged 'compose pull --quiet grafana'
 t_ok "ntopng is still started" logged '^docker compose up -d --no-build .*ntopng'
 t_ok "the owner is told why it is neither built nor pulled" grep -q 'neither built nor pulled' "${WORK}/s13c.out"
+
+t_section "what the update leaves out of its pulls is not pulled by the up that starts it either"
+# Both stay in the up list, so with the default pull policy a missing image would be fetched by the start itself
+setup_home monitoring-current.yml "${NEW_IMG}" s13d
+install_current_config
+hold_prometheus
+ntopng_image_only
+image_absent prometheus ntopng grafana
+ds_update_monitoring_stack >"${WORK}/s13d.out" 2>&1
+t_ok "the held Prometheus is started under --pull never" up_never_pulls prometheus
+t_ok "so is the ntopng that has an image: and no build:" up_never_pulls ntopng
+t_ok "a service the update pulls may be pulled by the up that starts it" up_may_pull grafana
+t_not "the held Prometheus was not downloaded by a start" logged '^IMPLICIT-PULL prometheus'
+t_not "nor was ntopng" logged '^IMPLICIT-PULL ntopng'
+t_ok "while the missing image of a service that may be pulled arrived" logged '^IMPLICIT-PULL grafana'
+t_has "a missing image of a held service is a failed start" "${DS_SECURITY_START_FAILED[*]}" "prometheus"
+t_has "and so is ntopng's" "${DS_SECURITY_START_FAILED[*]}" "ntopng"
+t_lacks "but not Grafana's" "${DS_SECURITY_START_FAILED[*]}" "grafana"
+t_has "which the update reports" "${DS_SECURITY_PROBLEMS[*]}" "could not start:"
+
+# the same, with the images there: the start is unchanged but for the flag, and nothing is a problem
+setup_home monitoring-current.yml "${NEW_IMG}" s13e
+install_current_config
+hold_prometheus
+ds_update_monitoring_stack >"${WORK}/s13e.out" 2>&1
+t_eq "nothing is a problem when the images are there" "$(ds_security_problems_text)" ""
+t_ok "the held Prometheus is still started" up_never_pulls prometheus
+t_ok "so is the built ntopng" up_never_pulls ntopng
+t_ok "and Grafana's start is still free to pull" up_may_pull grafana
+t_not "no start that may pull names the held Prometheus" up_may_pull prometheus
+t_not "or ntopng" up_may_pull ntopng
+
+# a fresh install: the images of the security services have to arrive with their start - except the one built here
+setup_home internet-pi-fresh.yml none s13f
+image_absent unbound suricata ntopng alertmanager ntfy
+DS_SECURITY_PROBLEMS=()
+_dss_up_services --no-recreate unbound suricata ntopng alertmanager ntfy >"${WORK}/s13f.out" 2>&1
+t_eq "four images arrive with the start" "$(count '^IMPLICIT-PULL (unbound|suricata|alertmanager|ntfy)$')" 4
+t_not "ntopng's is not downloaded" logged '^IMPLICIT-PULL ntopng'
+t_ok "ntopng is started under --pull never" up_never_pulls ntopng
+t_eq "ntopng, whose image is built here and is not, is the only failed start" "${DS_SECURITY_START_FAILED[*]}" "ntopng"
+t_eq "--no-recreate is kept on every start" "$(grep -c -- '^docker compose up .*--no-recreate' "${LOG}")" "$(grep -c '^docker compose up ' "${LOG}")"
+
+setup_home internet-pi-fresh.yml none s13g
+image_absent unbound suricata alertmanager ntfy
+DS_SECURITY_PROBLEMS=()
+_dss_up_services --no-recreate unbound suricata alertmanager ntfy >"${WORK}/s13g.out" 2>&1
+t_eq "with ntopng built (or left out), a fresh install has no problem" "${#DS_SECURITY_PROBLEMS[@]}" 0
+t_eq "and the start is one plain call, as it was" "$(grep -c '^docker compose up ' "${LOG}")" 1
+t_not "with no --pull and no --no-deps" logged '^docker compose up .*(--pull|--no-deps)'
 
 #===============================================================================
 t_section "pruning keeps the image a rollback needs"

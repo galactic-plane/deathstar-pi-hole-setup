@@ -21,6 +21,11 @@
 # 64  unknown option
 # Every category reports its own result as it ends, and the summary is built from those
 # results, so a failure cannot be missed because its name did not match a pattern.
+# The OVERALL STATUS line follows the exit status and what the run left out, so it is never
+# surer than the run: NEEDS ATTENTION when a check failed (exit status 1); GOOD when none failed
+# but there are warnings (a check that could not run here, such as ShellCheck missing, is a
+# warning and not a pass) or --skip-tests left the unit tests out; EXCELLENT only when nothing
+# failed and nothing was left out.
 #
 # 🧩 STACK, DEPLOY SET AND DRIFT CHECKS 🧩
 # Also validates what the Pi setup installs and what push_to_pi.sh deploys:
@@ -163,6 +168,7 @@ rich_summary() {
     local failed="$4"
     local rate="$5"
     local status="$6"
+    local message="${7:-}"
     
     if use_rich_if_available; then
         python3 "${RICH_HELPER}" summary \
@@ -171,7 +177,8 @@ rich_summary() {
             --warnings "${warnings}" \
             --failed "${failed}" \
             --rate "${rate}" \
-            --overall-status "${status}"
+            --overall-status "${status}" \
+            --message "${message}"
     else
         echo -e "${BLUE}📊 Summary Statistics:${NC}"
         echo -e "  Total Categories: ${total}"
@@ -186,17 +193,18 @@ rich_summary() {
         case "${status}" in
             "EXCELLENT")
                 echo -e "${GREEN}🌟 OVERALL STATUS: EXCELLENT${NC}"
-                echo -e "   All critical checks passed! Scripts are well-synchronized."
                 ;;
             "GOOD")
                 echo -e "${YELLOW}⚠️  OVERALL STATUS: GOOD${NC}"
-                echo -e "   Minor issues detected. Review failed checks below."
                 ;;
             *)
                 echo -e "${RED}❌ OVERALL STATUS: NEEDS ATTENTION${NC}"
-                echo -e "   Multiple issues detected. Immediate review recommended."
                 ;;
         esac
+        # The sentence that goes with the status, worded by generate_report; each line indented
+        if [[ -n "${message}" ]]; then
+            echo -e "   ${message//$'\n'/$'\n'   }"
+        fi
         echo
     fi
 }
@@ -2252,6 +2260,15 @@ check_pi_drift() {
     end_category "Pi Drift"
 }
 
+# count_noun <n> <singular> <plural>: "1 check", "3 checks"
+count_noun() {
+    if [[ "$1" -eq 1 ]]; then
+        echo "$1 $2"
+    else
+        echo "$1 $3"
+    fi
+}
+
 generate_report() {
     print_section "INTEGRITY CHECK REPORT"
     
@@ -2274,17 +2291,38 @@ generate_report() {
     if [[ ${total_categories} -gt 0 ]]; then
         success_rate=$((passed_categories * 100 / total_categories))
     fi
-    local overall_status
-    if [[ ${failed_categories} -eq 0 ]]; then
-        overall_status="EXCELLENT"
-    elif [[ ${failed_categories} -le 2 ]]; then
-        overall_status="GOOD"
-    else
+
+    # The status follows the exit status and what the run left out, so it never sounds surer than
+    # the run was. A check that could not run here (no ShellCheck, no docker compose, ...) ends as a
+    # warning, never as a pass, and --skip-tests leaves the unit tests out without any result at all:
+    # either keeps the run from EXCELLENT and from "everything passed".
+    local -a left_out=()
+    if [[ ${WARNING_CHECKS} -gt 0 ]]; then
+        left_out+=("$(count_noun "${WARNING_CHECKS}" warning warnings): a check that could not run here is a warning, not a pass (listed below)")
+    fi
+    if [[ "${RUN_UNIT_TESTS}" != "true" ]]; then
+        left_out+=("the unit tests were left out (--skip-tests)")
+    fi
+
+    local overall_status status_message failed_noun category_noun
+    if [[ ${FAILED_CHECKS} -gt 0 || ${failed_categories} -gt 0 ]]; then
         overall_status="NEEDS ATTENTION"
+        failed_noun="$(count_noun "${FAILED_CHECKS}" check checks)"
+        category_noun="$(count_noun "${failed_categories}" category categories)"
+        status_message="${failed_noun} failed in ${category_noun} (exit status 1). Review the failed checks below."
+    elif [[ ${#left_out[@]} -gt 0 ]]; then
+        overall_status="GOOD"
+        status_message="No check failed (exit status 0), but not everything was verified:"
+        for item in "${left_out[@]}"; do
+            status_message+=$'\n'"- ${item}"
+        done
+    else
+        overall_status="EXCELLENT"
+        status_message="No check failed and none was skipped (exit status 0)."
     fi
     
     # Use category-based summary for meaningful statistics
-    rich_summary "${total_categories}" "${passed_categories}" "${warning_categories}" "${failed_categories}" "${success_rate}" "${overall_status}"
+    rich_summary "${total_categories}" "${passed_categories}" "${warning_categories}" "${failed_categories}" "${success_rate}" "${overall_status}" "${status_message}"
     
     # Add clarifying note about the difference between categories and individual issues
     echo -e "${CYAN}💡 Note: Summary shows validation categories (${total_categories} total). Individual code quality issues${NC}"
@@ -2314,7 +2352,11 @@ generate_report() {
         return 1
     fi
     
-    echo -e "${GREEN}✨ Enhanced integrity check completed!${NC}"
+    if [[ ${#left_out[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}⚠️  Integrity check finished with no failed check (exit status 0), but it was not a clean pass: see the status above.${NC}"
+    else
+        echo -e "${GREEN}✨ Enhanced integrity check completed!${NC}"
+    fi
 }
 
 show_usage() {
@@ -2331,12 +2373,17 @@ skipped (a warning).
   --drift       also compare the scripts on the Pi with this repository (read-only
                 SSH; DEATHSTAR_PI_HOST and DEATHSTAR_PI_USER come from .env)
   --online      both of the above
-  --skip-tests  leave out the unit tests in tests/ (about half a minute)
+  --skip-tests  leave out the unit tests in tests/ (they take a few minutes)
   -h, --help    show this help
 
 Exit status: 0 when no check failed (warnings are listed and do not fail the run),
 1 when at least one check failed, or when it is run as root or from the wrong
 directory, 64 for an unknown option.
+
+The OVERALL STATUS line follows that and what the run left out: NEEDS ATTENTION when a
+check failed (exit status 1); GOOD when none failed but there are warnings (a check that
+could not run here is a warning, not a pass) or --skip-tests left the tests out; EXCELLENT
+only when nothing failed and nothing was left out.
 
 For a drift check with exit codes, use ./push_to_pi.sh --check-drift.
 EOF

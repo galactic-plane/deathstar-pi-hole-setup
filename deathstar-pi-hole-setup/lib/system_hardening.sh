@@ -497,10 +497,11 @@ ds_ufw_preserve_name() {
     esac
 }
 
-# The preserved ports a rule opens, by name: "8443 (the Death Star Bridge, HTTPS), 9050 (Tor's SOCKS
+# The preserved ports a rule reaches, by name: "8443 (the Death Star Bridge, HTTPS), 9050 (Tor's SOCKS
 # proxy)", or nothing. A rule that names only preserved ports is kept (ds_ufw_rule_verdict); one that
 # reaches them through a range, or next to other ports, is not replayed as written, and this is how
-# the report says what it was for.
+# the report says what it was for. It does not look at the rule's action: a "deny" reaches a port
+# without opening it, so the caller says "opened" or "blocked" (ds_ufw_report_dropped).
 ds_ufw_rule_covered_preserved() {
     local rule="$1" port name out=""
     while IFS= read -r port; do
@@ -602,8 +603,73 @@ DS_UFW_RESULT=""
 # shellcheck disable=SC2034  # read by setup.sh
 _dsy_ufw_result() { DS_UFW_RESULT="$1"; }
 
+# Where ds_ufw_replay keeps the rules ufw refused, for the next run to try again
+# (one "ufw ..." rule per line, as "ufw show added" prints it)
+ds_ufw_pending_file() { printf '%s/ufw-pending.txt' "$(_dsy_backup_dir)"; }
+
+# The rules in the pending file that this library would keep. The file is plain
+# text a person may edit, so only a line that is a "ufw ..." rule whose ports are
+# all kept ports counts; a note, an ordinary rule or any other line is ignored.
+# A line is only ever handed to ufw as arguments, never to a shell.
+_dsy_ufw_pending_rules() {
+    local content line
+    content="$(cat -- "$(ds_ufw_pending_file)" 2>/dev/null)" || return 0
+    while IFS= read -r line; do
+        [[ "${line}" == "ufw "* ]] || continue
+        [[ "$(ds_ufw_rule_verdict "${line}")" == "keep" ]] || continue
+        printf '%s\n' "${line}"
+    done <<<"${content}"
+}
+
+# Add the rules an earlier run could not put back to DS_UFW_KEPT_RULES, so that
+# this run tries them again. The reset removed them from ufw, so "ufw show added"
+# no longer lists them and only the pending file remembers. A rule ufw has again
+# (put back by hand since) is not added a second time. They are not added to
+# DS_UFW_BEFORE: this reset does not drop them.
+_dsy_ufw_pending_merge() {
+    local rule kept bare have
+    while IFS= read -r rule; do
+        [[ -n "${rule}" ]] || continue
+        bare="${rule%% comment \'*}"
+        have=0
+        for kept in "${DS_UFW_KEPT_RULES[@]+"${DS_UFW_KEPT_RULES[@]}"}"; do
+            if [[ "${kept%% comment \'*}" == "${bare}" ]]; then
+                have=1
+                break
+            fi
+        done
+        if [[ "${have}" -eq 0 ]]; then
+            DS_UFW_KEPT_RULES+=("${rule}")
+            _dsh_info "An earlier run could not put back this firewall rule, so it is tried again: ${rule}"
+        fi
+    done < <(_dsy_ufw_pending_rules)
+}
+
+# After a replay: the rules ufw refused are saved for the next run, and with none
+# left the file goes (what it held was put back, or is in the list again). A file
+# that cannot be written is a problem: without it the next run does not know the
+# rule was lost.
+_dsy_ufw_pending_save() {
+    local file
+    file="$(ds_ufw_pending_file)"
+    if [[ ${#DS_UFW_REPLAY_FAILED_RULES[@]} -eq 0 ]]; then
+        if [[ -e "${file}" ]] && ! rm -f -- "${file}"; then
+            _dsh_warn "Could not delete ${file}: setup will try its rules again on the next run"
+        fi
+        return 0
+    fi
+    if mkdir -p "${file%/*}" && chmod 700 "${file%/*}" && (umask 077; printf '%s\n' "${DS_UFW_REPLAY_FAILED_RULES[@]}" >"${file}"); then
+        _dsh_warn "The firewall rules ufw refused are saved in ${file}: the next run of setup tries them again (delete a line there to give that rule up)"
+    else
+        _dsh_warn "Could not save the firewall rules that were not put back to ${file}, so the next run will not know about them"
+        _dsy_problem "UFW: could not save the rules that were not put back to ${file}"
+    fi
+}
+
 # Save the rules before they are reset: a copy of "ufw show added" and of the
-# two rule files in ~/.deathstar-backups, and the list of rules to replay.
+# two rule files in ~/.deathstar-backups, and the list of rules to replay: the
+# kept ones ufw lists, and any an earlier run could not put back
+# (_dsy_ufw_pending_merge).
 # Sets DS_UFW_BEFORE and DS_UFW_KEPT_RULES. Nothing is created: a Pi without a
 # rule for one of the ports gets none.
 # Returns 1, after saying why, when ufw cannot be asked for its rules (not
@@ -619,19 +685,21 @@ ds_ufw_snapshot() {
         _dsy_problem "UFW: the rules could not be read, so the firewall was not reset"
         return 1
     fi
-    [[ -n "${added}" ]] || return 0
-    if ! _dsy_ufw_backup "${added}" >/dev/null; then
-        _dsh_warn "Could not copy the firewall rules to $(_dsy_backup_dir); whatever the reset drops is listed at the end"
-        _dsy_problem "UFW: the rules could not be copied to $(_dsy_backup_dir)"
-    fi
-    while IFS= read -r rule; do
-        [[ -n "${rule}" ]] || continue
-        DS_UFW_BEFORE+=("${rule}")
-        verdict="$(ds_ufw_rule_verdict "${rule}")"
-        if [[ "${verdict}" == "keep" ]]; then
-            DS_UFW_KEPT_RULES+=("${rule}")
+    if [[ -n "${added}" ]]; then
+        if ! _dsy_ufw_backup "${added}" >/dev/null; then
+            _dsh_warn "Could not copy the firewall rules to $(_dsy_backup_dir); whatever the reset drops is listed at the end"
+            _dsy_problem "UFW: the rules could not be copied to $(_dsy_backup_dir)"
         fi
-    done <<<"${added}"
+        while IFS= read -r rule; do
+            [[ -n "${rule}" ]] || continue
+            DS_UFW_BEFORE+=("${rule}")
+            verdict="$(ds_ufw_rule_verdict "${rule}")"
+            if [[ "${verdict}" == "keep" ]]; then
+                DS_UFW_KEPT_RULES+=("${rule}")
+            fi
+        done <<<"${added}"
+    fi
+    _dsy_ufw_pending_merge
     return 0
 }
 
@@ -657,7 +725,9 @@ _dsy_ufw_backup() {
 # the run there with the firewall off and the other rules never tried. So each
 # failure is reported with the command that adds the rule, recorded as a
 # problem and listed in DS_UFW_REPLAY_FAILED_RULES, and the rest are still
-# tried. Always returns 0.
+# tried. The refused rules are also saved in the pending file (ds_ufw_pending_file),
+# because the reset has removed them from ufw and nothing else remembers them.
+# Always returns 0.
 ds_ufw_replay() {
     local rule parts main comment out
     local -a args=()
@@ -679,14 +749,19 @@ ds_ufw_replay() {
             _dsy_problem "UFW: could not put back the rule '${rule}'"
         fi
     done
+    _dsy_ufw_pending_save
     return 0
 }
 
 # After the reset and the replay: say what is gone. The stale rule is reported
 # as removed; everything else comes with the command that adds it back. A rule
-# that setup recreated (the same rule, whatever its comment) is not gone.
+# that setup recreated (the same rule, whatever its comment) is not gone. A kept
+# rule that ufw refused in ds_ufw_replay is not listed again: the replay already
+# said so, with the command that adds it, and it is not a range or a list.
+# What a rule that reaches a kept port did to it depends on its action: an allow
+# or limit opened the port, a deny or reject blocked it, and the way back follows.
 ds_ufw_report_dropped() {
-    local after rule bare_after="" line covered
+    local after rule bare_after="" line covered action verb
     if ! after="$(_dsy_ufw_added)"; then
         _dsh_warn "Could not read the firewall rules back, so what the reset dropped is not listed here"
         _dsh_fix "Compare 'sudo ufw show added' with the copy in $(_dsy_backup_dir)"
@@ -699,23 +774,52 @@ ds_ufw_report_dropped() {
         if grep -qxF -- "${rule%% comment \'*}" <<<"${bare_after}"; then
             continue
         fi
+        # shellcheck disable=SC2310  # the answer is the result
+        if _dsy_ufw_replay_failed "${rule}"; then
+            continue
+        fi
         covered="$(ds_ufw_rule_covered_preserved "${rule}")"
+        action="$(ds_ufw_rule_action "${rule}")"
+        case "${action}" in
+            allow|limit) verb="opened" ;;
+            deny|reject) verb="blocked" ;;
+            *) verb="covered" ;;
+        esac
         if ds_ufw_rule_is_stale "${rule}"; then
             _dsh_info "Removed the firewall rule for port ${DS_UFW_STALE_PORT} (${rule#ufw }): ntopng listens on 127.0.0.1 only"
         elif [[ "$(ds_ufw_rule_verdict "${rule}")" == "mixed" ]] || _dsy_ufw_rule_mixes_stale_port "${rule}"; then
-            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (it names several ports or a range, so it cannot be replayed as written)${covered:+; it opened ${covered}}"
-            _dsh_fix "Add back the ports you still need one by one: sudo ufw allow <port>/tcp (not ${DS_UFW_STALE_PORT}: ntopng listens on 127.0.0.1 only)"
+            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (it names several ports or a range, so it cannot be replayed as written)${covered:+; it ${verb} ${covered}}"
+            if [[ "${verb}" == "blocked" ]]; then
+                _dsh_fix "Put back the ports you still want blocked one by one: sudo ufw ${action} <port>/tcp"
+            else
+                _dsh_fix "Add back the ports you still need one by one: sudo ufw allow <port>/tcp (not ${DS_UFW_STALE_PORT}: ntopng listens on 127.0.0.1 only)"
+            fi
         elif [[ -n "${covered}" ]]; then
             # a range that reaches a preserved port: kept ports must be named in the rule, a range
             # may open far more than the ones this repo knows, so it is reported by name instead
-            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (a range is not replayed as written); it opened ${covered}"
-            _dsh_fix "Put it back as it was (sudo ${rule}) or open only what you need: sudo ufw allow <port>/tcp"
+            _dsh_warn "The reset did not carry this firewall rule over: ${rule} (a range is not replayed as written); it ${verb} ${covered}"
+            if [[ "${verb}" == "blocked" ]]; then
+                _dsh_fix "Put it back as it was (sudo ${rule}) or block only what you need: sudo ufw ${action} <port>/tcp"
+            else
+                _dsh_fix "Put it back as it was (sudo ${rule}) or open only what you need: sudo ufw allow <port>/tcp"
+            fi
         else
             _dsh_warn "The reset did not carry this firewall rule over: ${rule}"
             _dsh_fix "Add it back if you still need it: sudo ${rule}"
         fi
     done
     return 0
+}
+
+# True when ds_ufw_replay tried to put this rule back and ufw refused
+_dsy_ufw_replay_failed() {
+    local failed
+    for failed in "${DS_UFW_REPLAY_FAILED_RULES[@]+"${DS_UFW_REPLAY_FAILED_RULES[@]}"}"; do
+        if [[ "${failed}" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # True for an inbound allow rule that opens the stale port without being a rule
@@ -888,8 +992,10 @@ ds_ufw_reconfigure() {
 # Function: ds_ufw_remove_stale
 # update.sh: delete the allow rules for the stale port (v4 and v6 go together:
 # "ufw delete" removes both), after saving the rules. Rules that only mention
-# the stale port among others, or reach it through a range, are left alone and
-# reported. Safe to repeat.
+# the stale port among others, or reach it through a range, are left alone,
+# reported and recorded as a problem: deleting them would close more than the
+# stale port, and the port stays open through them, so update must not report
+# success. Safe to repeat.
 #-------------------------------------------------------------------------------
 ds_ufw_remove_stale() {
     local added rule parts main backup="" removed=0
@@ -905,9 +1011,11 @@ ds_ufw_remove_stale() {
             if _dsy_ufw_rule_names "${rule}" "${DS_UFW_STALE_PORT}"; then
                 _dsh_warn "Firewall rule mixes port ${DS_UFW_STALE_PORT} with others, so it was left alone: ${rule}"
                 _dsh_fix "ntopng listens on 127.0.0.1 only - take port ${DS_UFW_STALE_PORT} out of that rule by hand"
+                _dsy_problem "UFW: port ${DS_UFW_STALE_PORT} is still open in a list with other ports: ${rule}"
             else
                 _dsh_warn "Firewall rule opens port ${DS_UFW_STALE_PORT} as part of a range, so it was left alone: ${rule}"
                 _dsh_fix "ntopng listens on 127.0.0.1 only - narrow that range by hand so it no longer includes port ${DS_UFW_STALE_PORT}"
+                _dsy_problem "UFW: port ${DS_UFW_STALE_PORT} is still open through a range: ${rule}"
             fi
         fi
     done <<<"${added}"
@@ -1782,9 +1890,11 @@ ds_sys_autologin_remove() {
 # setup.sh: offer to remove the tty1 autologin. DS_REMOVE_AUTOLOGIN=yes removes
 # it without asking (the safety checks still apply, with no confirmation
 # question), =no keeps it. Without a terminal and without the variable nothing
-# changes and the command is printed. setup.sh makes the offer on every run,
-# not only the one that applied the hardening: a decline, or a blocker whose
-# message says to run setup again, must not use the offer up.
+# changes and the command is printed. At a terminal only Enter, y or yes agrees
+# to the removal: any other answer, and the end of input, keeps the autologin.
+# setup.sh makes the offer on every run, not only the one that applied the
+# hardening: a decline, or a blocker whose message says to run setup again,
+# must not use the offer up.
 #-------------------------------------------------------------------------------
 ds_sys_autologin_offer() {
     local user answer blocker choice="${DS_REMOVE_AUTOLOGIN:-}"
@@ -1818,14 +1928,19 @@ ds_sys_autologin_offer() {
             _dsh_info "Checks passed (${user} has a password and SSH key login works). Remove the autologin with: sudo rm ${DS_AUTOLOGIN_DROPIN} && sudo systemctl daemon-reload"
             return 0
         fi
-        read -r -p "Remove the console autologin now? ${user} keeps a password and SSH key login; it lands at the next reboot (Y/n): " answer
-        # Enter means yes; any answer that starts with n (n, N, no, No, nope) declines
+        read -r -p "Remove the console autologin now? ${user} keeps a password and SSH key login; it lands at the next reboot (Y/n): " answer || answer="no"
+        # Enter is the default and agrees; so do y and yes in any case. Nothing else does: a typo, a stray
+        # key or the end of input leaves the login as it is, and setup offers it again on its next run.
         case "${answer,,}" in
-            n*)
+            "" | y | yes) ;;
+            n | no)
                 _dsh_info "Keeping the autologin. Run ./setup.sh again to be offered it once more (or set DS_REMOVE_AUTOLOGIN=yes)"
                 return 0
                 ;;
-            *) ;;
+            *)
+                _dsh_info "That was not a yes, so the autologin stays (answer y or yes, or press Enter). Run ./setup.sh again to be offered it once more (or set DS_REMOVE_AUTOLOGIN=yes)"
+                return 0
+                ;;
         esac
     fi
     ds_sys_autologin_remove "${user}" || return 1

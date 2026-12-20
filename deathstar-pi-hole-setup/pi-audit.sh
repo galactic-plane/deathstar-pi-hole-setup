@@ -99,6 +99,10 @@ FTL_CLOSED_WARN=100
 FTL_CLOSED_FAIL=3000
 # Docker restarts of one container (its RestartCount): a warning above this number
 RESTART_WARN=5
+# Seconds a Prometheus that has scraped none of its targets is given before that is a warning. Each target is
+# first scraped within one scrape interval of the start, and internet-pi renders 15 s for the global interval
+# (5 s for Prometheus itself), so only the speedtest, scraped hourly, can still be unknown after a few minutes
+PROM_FIRST_SCRAPE_GRACE=600
 # Pi-hole rebuilds gravity weekly: warn when the database is more than this many
 # days old, so a rebuild that is a day or two late does not warn
 GRAVITY_MAX_DAYS=10
@@ -242,6 +246,31 @@ def jobs(items):
 
 
 print(len(targets), len(down), len(waiting), jobs(down), jobs(waiting))
+'
+
+# How long Prometheus has been up (stdin: the /api/v1/status/runtimeinfo answer). Prints whole seconds, 0 for
+# a start time in the future (a clock that moved), and exits 1 when there is no readable start time. Go writes
+# it as RFC 3339: optional fractional seconds, then "Z" or an offset. It is parsed by hand: before Python 3.11
+# fromisoformat takes only three or six fractional digits and no "Z".
+PROM_UPTIME_PY='
+import calendar
+import json
+import re
+import sys
+import time
+
+try:
+    started = json.load(sys.stdin)["data"]["startTime"]
+    m = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:Z|([+-])(\d\d):(\d\d))", started)
+    if m is None:
+        sys.exit(1)
+    epoch = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+if m.group(7):
+    offset = int(m.group(8)) * 3600 + int(m.group(9)) * 60
+    epoch += offset if m.group(7) == "-" else -offset
+print(max(0, int(time.time() - epoch)))
 '
 
 # Tailnet state (stdin: tailscale status --json; argument 1: the device names
@@ -497,6 +526,29 @@ section() {
 
 have() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# A number of seconds as the audit says it: "less than a minute", "5 minutes", "1 hour", "3 days"
+duration_text() {
+    local seconds="$1" count unit
+    if ((seconds < 60)); then
+        printf 'less than a minute'
+        return 0
+    elif ((seconds < 3600)); then
+        count=$((seconds / 60))
+        unit="minute"
+    elif ((seconds < 86400)); then
+        count=$((seconds / 3600))
+        unit="hour"
+    else
+        count=$((seconds / 86400))
+        unit="day"
+    fi
+    if ((count == 1)); then
+        printf '1 %s' "${unit}"
+    else
+        printf '%d %ss' "${count}" "${unit}"
+    fi
 }
 
 # Runs a read-only command as root: directly when this is root, else through
@@ -1165,6 +1217,28 @@ check_pihole_details() {
     fi
 }
 
+# Every Prometheus target is "unknown", so nothing has been scraped (argument 1: how many targets, 2: their
+# jobs, comma separated). Just after a start that is a note, because a target is first scraped within one
+# scrape interval of the start. Past PROM_FIRST_SCRAPE_GRACE, or when the start time cannot be read, it is a
+# warning: a Prometheus that never scrapes would otherwise stay quiet in every audit.
+check_prometheus_unscraped() {
+    local total="$1" job_list="${2//,/, }" body up_seconds age grace
+    body=$(http_body "http://127.0.0.1:${PROMETHEUS_PORT}/api/v1/status/runtimeinfo")
+    up_seconds=$(python3 -c "${PROM_UPTIME_PY}" <<<"${body}" 2>/dev/null) || up_seconds=""
+    if [[ "${up_seconds}" =~ ^[0-9]+$ ]]; then
+        age=$(duration_text "${up_seconds}")
+        if ((up_seconds < PROM_FIRST_SCRAPE_GRACE)); then
+            grace=$(duration_text "${PROM_FIRST_SCRAPE_GRACE}")
+            note "${total} of ${total} Prometheus targets have not been scraped yet (jobs: ${job_list}): Prometheus started ${age} ago, which is normal; this becomes a warning after ${grace}"
+            return 0
+        fi
+        warn "None of the ${total} Prometheus targets has been scraped (jobs: ${job_list}) although Prometheus has been up for ${age}: scraping has not started"
+    else
+        warn "None of the ${total} Prometheus targets has been scraped (jobs: ${job_list}) and Prometheus's start time could not be read, so a start a moment ago cannot be ruled out"
+    fi
+    fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see why, or: cd ~/internet-monitoring && docker compose logs --tail 50 prometheus"
+}
+
 check_monitoring() {
     local code body summary targets down waiting down_names waiting_names
     section "Prometheus, Grafana and the node exporter"
@@ -1184,8 +1258,10 @@ check_monitoring() {
                 elif ((waiting < targets)); then
                     pass "All $((targets - waiting)) Prometheus targets that have been scraped are up"
                 fi
-                # Known noise, not a fault: a target scraped hourly has no health until its first scrape
-                if [[ "${waiting}" != "0" ]]; then
+                if ((waiting > 0 && waiting == targets)); then
+                    check_prometheus_unscraped "${targets}" "${waiting_names}"
+                elif [[ "${waiting}" != "0" ]]; then
+                    # Known noise, not a fault: a target scraped hourly has no health until its first scrape
                     note "${waiting} of ${targets} Prometheus targets have not been scraped yet (jobs: ${waiting_names//,/, }): normal for a target scraped hourly, like the speedtest"
                 fi
             fi

@@ -30,7 +30,7 @@ Primary deployment script that synchronizes local development files to your Rasp
 
 2. **Parameter Processing**
    - Reads the Pi's address and username from `.env` (`DEATHSTAR_PI_HOST`, `DEATHSTAR_PI_USER`; copy `.env.example`) and offers them as the defaults of its prompts: it asks for both every time, and Enter accepts the default. The address falls back to `config.json` (`network.pi.default_ip`), which ships with the owner's own lab address, so put yours in `.env`; the username has no `config.json` fallback
-   - Stops only when the address ends up blank (the check is there, but the shipped default keeps it from firing)
+   - Stops (exit status 1) before it asks anything when no address is configured anywhere (the check is there, but the shipped default keeps it from firing), and again when the username is still blank after the prompt
    - There are no positional `[user] [ip]` arguments (a non-option argument is ignored); the options are listed under [Usage Examples](#usage-examples)
    - Rejects an unknown option (exit status 64) before it touches the Pi
    - Checks that the username looks like a Linux username (`^[a-z_][a-z0-9_-]*$`), which catches an IP address typed at the username prompt
@@ -66,7 +66,7 @@ Primary deployment script that synchronizes local development files to your Rasp
 
 #### Host System (Required)
 - **Operating System**: Anything with Bash and the tools below. The owner's own host machines are an Omarchy (Arch Linux) box and a Windows 11 machine; how Bash is provided on Windows is not covered here
-- **Shell**: Bash 4.4 or newer (`integrity-check.sh` uses `mapfile -d`)
+- **Shell**: Bash 4.0 or newer (`mapfile -t` and `${var,,}`; the 4.4 that `integrity-check.sh` needs does not apply here)
 - **Network Tools**:
   - `ssh` client (OpenSSH)
   - `rsync` with SSH support
@@ -74,7 +74,7 @@ Primary deployment script that synchronizes local development files to your Rasp
   - `ssh-keygen` for key generation
   - `ssh-copy-id` for key deployment
   - `sha256sum` (or `shasum`) for the drift check's checksums
-- **JSON Parser**: `jq` to read `config.json` (required; see [config_loader.sh](#config_loadersh))
+- **JSON Parser**: `jq`, to read `config.json`. Without it the script prints an error and runs on the built-in defaults plus `.env` (see [config_loader.sh](#config_loadersh)), so install it
 
 #### Optional Dependencies
 - **Python 3** with the `rich` library for formatted output (plain coloured text without it; the host scripts never install it)
@@ -110,6 +110,8 @@ Primary deployment script that synchronizes local development files to your Rasp
 # SSH straight into the deployed folder
 ./push_to_pi.sh --ssh
 ```
+
+Short forms: `-q` for `--quick`, `-s` for `--ssh` and `-h` for `--help`. If you give more than one mode option (`--quick`, `--ssh`, `--status`, `--check-drift`) the first one wins; `--force` can be added to any of them. An unknown option stops the script with exit status 64 before it touches the Pi.
 
 ### Drift check
 
@@ -158,17 +160,17 @@ Opens an SSH session on the Pi, in the folder that `push_to_pi.sh` deployed, or 
 
 ### What It Does Exactly
 1. **Parameter Processing**
-   - Takes `-h`/`--help`, `-i`/`--info` (show the connection details only) and an optional quoted command to run on the Pi. Any other argument, even one that looks like an option, is taken as that command. There are no positional `[user] [ip]` arguments
+   - Takes `-h`/`--help`, `-i`/`--info` (show the connection details only) and an optional quoted command to run on the Pi. Any other argument, even one that looks like an option, is taken as that command (with several, the last one wins). There are no positional `[user] [ip]` arguments
    - Refuses to run as root (exit status 1)
 
 2. **Configuration Loading**
    - Reads the Pi's address and username from `.env` (`DEATHSTAR_PI_HOST`, `DEATHSTAR_PI_USER`) and offers them as the defaults of its prompts: it asks for the address and the user every time, and Enter accepts the default. The address falls back to `config.json` (`network.pi.default_ip`), which ships with the owner's own lab address, so put yours in `.env`; the username has no `config.json` fallback
-   - Stops only when the address ends up blank (the check is there, but the shipped default keeps it from firing)
+   - Stops (exit status 1) before it asks anything when no address is configured anywhere (the check is there, but the shipped default keeps it from firing), and again when the username is still blank after the prompt
    - Checks that the username looks like a Linux username, which catches an IP address typed at the username prompt
    - `--info` stops here: it prints the connection details and the commands to run on the Pi, and makes no connection
 
 3. **Prerequisite question**
-   - Asks `Have you already run './push_to_pi.sh' to deploy the project? (y/N)`. Anything but `y` stops the script (exit status 1) and says to push first
+   - Asks `Have you already run './push_to_pi.sh' to deploy the project? (y/N)`. Only `y` or `Y` goes on (`yes` does not); anything else stops the script (exit status 1) and says to push first
 
 4. **Connection Testing**
    - One `ping` of the Pi (timeout from `network.pi.ssh.connect_timeout` in `config.json`, 5 seconds by default)
@@ -189,13 +191,13 @@ Opens an SSH session on the Pi, in the folder that `push_to_pi.sh` deployed, or 
 
 #### Host System (Required)
 - **Operating System**: anything with Bash and the tools below (see the note under [push_to_pi.sh](#push_to_pish))
-- **Shell**: Bash 4.0 or newer
+- **Shell**: Bash 4.0 or newer (`${var^^}`)
 - **Network Tools**:
   - `ssh` client (OpenSSH)
   - `ping` for connectivity testing
   - `ssh-keygen` for key management
   - `ssh-copy-id` for key deployment
-- **JSON Parser**: `jq` to read `config.json` (required; see [config_loader.sh](#config_loadersh))
+- **JSON Parser**: `jq`, to read `config.json`. Without it the script prints an error and runs on the built-in defaults plus `.env` (see [config_loader.sh](#config_loadersh)), so install it
 
 #### Optional Dependencies
 - **Python 3** with the `rich` library for formatted output (plain coloured text without it; the host scripts never install it)
@@ -233,9 +235,9 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 
 ### What It Does Exactly
 1. **Script structure validation**
+   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
-   - Syntax check of every script (`bash -n`)
-   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the four Pi scripts, `pi-audit.sh`, the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`
+   - Syntax check (`bash -n`) of each `.sh` script in those lists
 
 2. **ShellCheck integration**
    - `shellcheck --check-sourced --enable=all --severity=style`, the options of the VS Code ShellCheck extension
@@ -262,9 +264,10 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - Every template service has log limits (json-file, `max-size: "10m"`, `max-file: "3"`), written out per service because the renderer copies services, not a top-level anchor. A commented-out limit does not count
 
 5. **Unit tests** (category *Unit Tests*)
-   - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed or timed-out suite fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
+   - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed suite, or one that runs longer than 600 seconds (when `timeout` is installed), fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
    - That includes `tests/integrity-tests.sh`, which runs this script against drifted copies of the repository and checks that it fails them (as a normal user: those checks are skipped when you run it as root)
-   - `--skip-tests` leaves the category out (the suites add about half a minute)
+   - `--skip-tests` leaves the category out, and the report then says the tests were left out. The suites take a few minutes (about three on a two-core machine, where the `swap` suite, which runs real Docker Compose when it is installed, is the slowest)
+   - What the suites do not cover: the host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh` and `config_loader.sh`) have no suite of their own, and nothing tests `--drift` against a Pi. The drift logic gets the self-test described under *Deploy Set*; the Pi-side `status.sh` has no suite, and `setup.sh`, `update.sh`, `remove.sh` and `pi-audit.sh` are tested only where the table in the main README's [Tests](../../README.md#tests) section says so
 
 6. **Deploy set and drift logic** (category *Deploy Set*)
    - Lists what `push_to_pi.sh` deploys and compares it with `deployment.rsync.files_to_sync` and `validation.required_files` in `config.json` (a listed file that is not deployed is an error; a deployed file that is not listed is a warning)
@@ -272,7 +275,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 
 7. **Optional network checks** (off by default)
    - `--urls` - requests only the headers of the pinned ntopng packages to check that they can still be downloaded. A `.deb` committed under `stack/internet-monitoring/ntopng/` counts as shipped. Run it from a machine with internet access.
-   - `--drift` - compares the scripts on the Pi with this repository over read-only SSH (see [Drift check](#drift-check)). It needs `DEATHSTAR_PI_HOST` and `DEATHSTAR_PI_USER` in `.env`; without them it only warns and makes no SSH connection.
+   - `--drift` - compares the scripts on the Pi with this repository over read-only SSH (see [Drift check](#drift-check)), by key only: it never asks for a password. It connects to the address in `.env` (`DEATHSTAR_PI_HOST`) or, when `.env` has none, to the `config.json` default, which is the owner's lab address, so set yours. The user is `DEATHSTAR_PI_USER` from `.env` (one exported in your shell counts when `.env` has no such line). Only when the user or the address ends up empty does it warn and make no SSH connection; with a user but no address in `.env` it aims at the `config.json` default, which is rarely your Pi
 
 ### System Requirements
 
@@ -282,14 +285,14 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Core Tools**:
   - `find` and `grep` for file analysis
   - `git` (the secret-file check scans the files git would add; without git it scans every file)
-  - `jq` for the `config.json` comparisons
+  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped)
 
 #### Optional Tools (Enhanced Features)
 - **ShellCheck**: for the script analysis. When it is missing, the checks that need it are skipped with a warning and nothing is installed
   - Installation, if you want it: `sudo apt install shellcheck`, `sudo dnf install ShellCheck` or `sudo pacman -S shellcheck`
 - **`unbound-checkconf`** (package `unbound`) to validate the shipped Unbound config when Docker cannot run the pinned image
 - **Docker with the Compose plugin** to render `docker-compose.security.yml`, and to run `unbound-checkconf` from the pinned `klutchell/unbound` image when that image is already present (the check never pulls it). A few unit tests that exercise Docker are skipped, with a warning, without it
-- **`python3`**: the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it
+- **`python3`**: the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it (the Pi's own scripts use it for that merge too)
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
 - **Python 3** with `rich`: formatted output
 
@@ -316,7 +319,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 ### Usage Examples
 
 ```bash
-# Full offline check (includes the unit tests in tests/, about half a minute)
+# Full offline check (includes the unit tests in tests/, which take a few minutes)
 ./integrity-check.sh
 
 # The same checks without the unit tests
@@ -342,12 +345,17 @@ It refuses to run as root and must be started from the repository root.
 
 ### Output Format
 - **Summary Statistics**: Pass, warning and failed *categories* and a success rate (individual findings, such as ShellCheck issues, are counted inside their category)
+- **Overall status**, which follows the exit status and what the run left out, so it never sounds surer than the run was:
+  - `NEEDS ATTENTION` when any check failed (exit status 1)
+  - `GOOD` when none failed (exit status 0) but there are warnings (a check that could not run here, such as ShellCheck or Docker Compose being missing, is a warning, never a pass) or `--skip-tests` left the unit tests out. The status then lists what was not verified
+  - `EXCELLENT` only when nothing failed and nothing was left out
 - **Failed Checks and Warnings**: The list of what needs attention
 - **Script Status Table**: One row per script
+- **Last line**: `Integrity check FAILED: N check(s) failed (exit status 1)`, or, for a pass with warnings or skipped tests, "finished with no failed check (exit status 0), but it was not a clean pass", or `Enhanced integrity check completed!` only for a clean pass
 - **Visual Progress**: Rich terminal output when the `rich` library is installed, plain text otherwise
 
 ### Exit Codes
-- `0` - No check failed (warnings do not fail the run; read the summary for them)
+- `0` - No check failed (warnings do not fail the run; read the summary for them). It does not mean everything was checked: see the overall status above
 - `1` - At least one check failed, or it was run as root or from the wrong directory
 - `64` - Unknown option
 
@@ -390,12 +398,12 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 
 #### Core Requirements
 - **Shell**: Bash 4.0+
-- **Tools**: `jq` for JSON parsing (**required**; install it first)
+- **Tools**: `jq` for JSON parsing (install it first; it is not enforced, see the next section for what happens without it)
 - **Files**: Read access to `config.json`
 
 #### Dependency Notes
-- **jq**: Required, not optional; install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` (more than once per run) and cannot read `config.json`. The scripts then carry on with the built-in defaults and the `.env` values, which is rarely what you want
-- **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host; the `grep`/`sed` fallback exists only in the Pi-side `deathstar-pi-hole-setup/lib/config_loader.sh`
+- **jq**: Needed to read `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). Nothing enforces it: `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` (more than once per run) and reads nothing from `config.json`. The scripts then carry on with the built-in defaults and the `.env` values, which is rarely what you want. The Pi-side loader is different: it has a `grep`/`sed` fallback and treats `jq` as optional (see [docs/pi](../pi/README.md#common-system-requirements))
+- **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host
 
 ### Configuration Structure
 
@@ -592,7 +600,7 @@ graph TD
 ## Best Practices
 
 ### Before Deployment
-1. **Run the integrity check**: `./integrity-check.sh` exits 1 when a check fails (add `--urls` before relying on a fresh ntopng build; `--skip-tests` leaves out the unit tests when you are only iterating on docs or config)
+1. **Run the integrity check**: `./integrity-check.sh` exits 1 when a check fails (add `--urls` before relying on a fresh ntopng build; `--skip-tests` leaves out the unit tests, which take a few minutes, when you are only iterating on docs or config)
 2. **Verify network connectivity**: Ping your Pi first
 3. **Check for drift**: `./push_to_pi.sh --check-drift` shows whether somebody edited the Pi's scripts
 4. **Know what a push keeps**: when a push goes ahead past files changed on the Pi, rsync keeps what it replaces under `backups/` on the Pi. The Pi's own scripts back a compose file up before they edit it
@@ -603,7 +611,7 @@ graph TD
 3. **Monitor logs**: Check script output for warnings
 
 ### Security Considerations
-1. **SSH keys**: the host scripts log in with a key only and stop without one. They do not turn password login off on the Pi; that is yours to decide, and your key has no passphrase if the script generated it (create your own first if you want one)
+1. **SSH keys**: the host scripts log in with a key only and stop without one. They do not turn password login off on the Pi; that is yours to decide, and your key has no passphrase if the script generated it (create your own first if you want one). On the Pi, `setup.sh` later points sshd's `AuthorizedKeysFile` at `.ssh/authorized_keys`, which is where `ssh-copy-id` puts the key (see [System Hardening](../pi/README.md#system-hardening)); a key you keep somewhere else stops working for key login after that
 2. **Limited permissions**: run the host scripts as your normal user. `connect_to_pi.sh` and `integrity-check.sh` refuse to run as root; `push_to_pi.sh` does not check, so the rule is yours to keep
 3. **Regular updates**: Keep host tools updated
 4. **Network security**: Use secure networks for deployment

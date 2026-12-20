@@ -288,21 +288,46 @@ echo NP >"${FAKE_STATE}/passwd.status"
 ds_sys_autologin_offer <<<$'y\ny' >"${T_TMP}/out" 2>&1
 t_ok "no password: a terminal does not override it" test -f "${DROPIN}"
 
-# Any answer that starts with n declines the removal question, not only a bare n
-for answer in no No NO nope; do
+# Only an explicit yes agrees to the removal, or Enter, the default the prompt shows as Y. n and no say so;
+# everything else (a typo, a stray key, "maybe", "sure", an answer that merely starts with y or n) declines
+# too, and says it was not a yes: it must never remove a login method that nobody agreed to remove
+for answer in n N no No NO; do
     new_env
     mk_all_good
     ds_sys_autologin_offer <<<"${answer}" >"${T_TMP}/out" 2>&1
     t_ok "\"${answer}\" to the removal question keeps it" test -f "${DROPIN}"
     t_not "\"${answer}\" leaves linger alone" test -f "${ORDER}"
     t_ok "\"${answer}\" says how to be offered it again" out_has "Run ./setup.sh again"
+    t_not "\"${answer}\" is a no, not a misunderstanding" out_has "not a yes"
 done
-for answer in y yes Yes YES ""; do
+for answer in nope maybe x sure ok yeah yep ye yy yes-please "y es" 0 1 true false "?"; do
+    new_env
+    mk_all_good
+    ds_sys_autologin_offer <<<"${answer}" >"${T_TMP}/out" 2>&1
+    t_ok "\"${answer}\" is not a yes: the autologin stays" test -f "${DROPIN}"
+    t_not "\"${answer}\" leaves linger alone" test -f "${ORDER}"
+    t_ok "\"${answer}\" says it was not a yes" out_has "not a yes"
+    t_ok "\"${answer}\" says how to answer and to be offered it again" out_has "Run ./setup.sh again"
+done
+for answer in y Y yes Yes YES yEs ""; do
     new_env
     mk_all_good
     ds_sys_autologin_offer <<<"${answer}" >"${T_TMP}/out" 2>&1
     t_not "\"${answer}\" to the removal question removes it" test -f "${DROPIN}"
+    t_not "\"${answer}\" is not called a misunderstanding" out_has "not a yes"
 done
+# end of input (Ctrl-D, a closed terminal) agrees to nothing
+new_env
+mk_all_good
+ds_sys_autologin_offer </dev/null >"${T_TMP}/out" 2>&1
+t_ok "end of input is not a yes: the autologin stays" test -f "${DROPIN}"
+t_not "end of input leaves linger alone" test -f "${ORDER}"
+t_ok "end of input says how to be offered it again" out_has "Run ./setup.sh again"
+# the question is still asked once: a stray answer is not asked again
+new_env
+mk_all_good
+ds_sys_autologin_offer <<<$'maybe\ny' >"${T_TMP}/out" 2>&1
+t_ok "a first answer that is no yes ends the question; the second line is never read" test -f "${DROPIN}"
 
 # The same for the confirmation that a key login worked: y and yes confirm, anything else does not
 for answer in y yes Yes YES; do
@@ -441,6 +466,16 @@ out="$(update_hardening)"
 t_lacks "update.sh does not say it is up to date" "${out}" "System hardening is up to date"
 t_has "update.sh asks for attention" "${out}" "need attention"
 t_has "and lists the rule as a follow-up" "${out}" "ATTENTION: System hardening: UFW: could not remove the stale rule"
+
+# a range that opens 3000 is left alone (deleting it would close the other ports in it), and update must not call that done
+new_env
+mk_all_good
+printf 'ufw allow 22/tcp\nufw allow 3000:3010/tcp\n' >"${FAKE_STATE}/ufw.rules"
+out="$(update_hardening)"
+t_lacks "a range through 3000: update.sh does not say it is up to date" "${out}" "System hardening is up to date"
+t_has "a range through 3000: update.sh asks for attention" "${out}" "need attention"
+t_has "and lists the range as a follow-up" "${out}" "ATTENTION: System hardening: UFW: port 3000 is still open through a range: ufw allow 3000:3010/tcp"
+t_ok "the range is still there: update never deletes it" grep -qx 'ufw allow 3000:3010/tcp' "${FAKE_STATE}/ufw.rules"
 
 new_env
 mk_all_good

@@ -312,6 +312,13 @@ get_current_state() {
 }
 
 set_state() {
+    # A preview (DRY_RUN=1) records nothing. The state is one linear high-water mark, so a step that was
+    # only printed and then recorded made the next real run skip it, and every step before it that the
+    # preview had not reached. Without a write here the next run starts exactly where this one did.
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log_info "DRY-RUN: the state would be $1 - not recorded"
+        return 0
+    fi
     # Line 1 is the state. The KEY=value lines further down are facts that
     # steps recorded for remove.sh (the boot target, Raspberry Pi Connect);
     # they are carried over, because rewriting the whole file used to throw
@@ -329,9 +336,14 @@ set_state() {
 }
 
 # Record a "KEY=value" fact for remove.sh below the state line; a key that was
-# recorded before is replaced, so a repeated step leaves one line per key
+# recorded before is replaced, so a repeated step leaves one line per key.
+# A preview records no fact either: it did not change what the fact describes
 record_state_fact() {
     local key="$1" value="$2" rest="START"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log_info "DRY-RUN: ${key} would be recorded as ${value} - not recorded"
+        return 0
+    fi
     if [[ -f "${STATE_FILE}" ]]; then
         rest="$(grep -v "^${key}=" "${STATE_FILE}" || true)"
         [[ -n "${rest}" ]] || rest="START"
@@ -1073,9 +1085,9 @@ apply_pi5_optimizations() {
             local current_target
             current_target=$(systemctl get-default)
             
-            # Store previous target for removal script
+            # Store previous target for removal script (a preview records nothing, see set_state)
             if [[ "${current_target}" != "multi-user.target" ]]; then
-                echo "PI5_PREV_TARGET=${current_target}" >> "${STATE_FILE}"
+                record_state_fact "PI5_PREV_TARGET" "${current_target}"
                 ${SUDO} systemctl set-default multi-user.target
                 print_status "Boot target set to CLI mode (multi-user.target)"
                 print_status "Previous target (${current_target}) stored for restoration"
@@ -1367,6 +1379,10 @@ check_reboot_required() {
 }
 
 perform_reboot() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would reboot now; setup resumes where it stopped (a preview never reboots)"
+        return 0
+    fi
     print_step "Performing mandatory reboot"
     show_prominent_reboot_message
     
@@ -1979,7 +1995,6 @@ secure_service_stacks() {
     
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would move passwords into .env files, remove Grafana's first-start password and lock the playbook"
-        set_state "STACK_HARDENING"
         return 0
     fi
     
@@ -2050,7 +2065,6 @@ install_security_stack() {
 
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would add Unbound, Suricata, ntopng, Alertmanager and ntfy to the monitoring stack, build ntopng locally and start them"
-        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
 
@@ -2087,7 +2101,7 @@ install_security_stack() {
 # Function: setup_tailscale
 # Description: Optional. Install Tailscale and join this Pi to a tailnet so
 #              it can serve DNS (Pi-hole) and route to the home network for
-#              remote devices. Nothing about the tailnet is stored in this
+#              remote devices. It writes nothing about the tailnet into this
 #              repository - the subnet is detected from the Pi's own routes.
 #===============================================================================
 setup_tailscale() {
@@ -2110,7 +2124,6 @@ setup_tailscale() {
     
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would install Tailscale and run tailscale up"
-        set_state "TAILSCALE_SETUP"
         return 0
     fi
     
@@ -2243,9 +2256,11 @@ harden_pi_security() {
     # so the step is written to never abort: a rule ufw refuses is reported and
     # the others are still tried, ufw is enabled last, and the rules are read
     # before anything is reset (unreadable rules mean no reset). If the firewall
-    # is not active at the end the state is not advanced, so a second run tries
-    # again. All of it is in lib/system_hardening.sh.
-    local firewall_ok=1
+    # is not active at the end, or a kept rule could not be put back, the state is
+    # not advanced, so a second run tries again (a refused rule is saved in
+    # ~/.deathstar-backups/ufw-pending.txt, because the reset has already removed
+    # it from ufw). All of it is in lib/system_hardening.sh.
+    local firewall_ok=1 failed_rule pending_file
     local -a ufw_args=()
     if [[ -f "${CONFIG_FILE}" ]]; then
         # shellcheck disable=SC1090
@@ -2276,6 +2291,16 @@ harden_pi_security() {
                 print_error "The firewall is OFF (see above for why, and for the commands that finish it)"
                 ;;
         esac
+        # A kept rule that ufw refused is gone from ufw (the reset removed it), so only the pending file
+        # remembers it: the step is not done until the rule is back or given up
+        # shellcheck disable=SC2154  # DS_UFW_REPLAY_FAILED_RULES is set in lib/system_hardening.sh
+        if [[ "${#DS_UFW_REPLAY_FAILED_RULES[@]}" -gt 0 ]]; then
+            firewall_ok=0
+            print_error "The reset removed these firewall rules and ufw would not take them back:"
+            for failed_rule in "${DS_UFW_REPLAY_FAILED_RULES[@]}"; do
+                print_status "    sudo ${failed_rule}"
+            done
+        fi
     fi
     
     print_status "[*] Hardening SSH configuration..."
@@ -2399,7 +2424,22 @@ EOF
     # step above) and looks at the state afterwards.
     if [[ "${firewall_ok}" -ne 1 ]]; then
         print_warning "Security hardening is not complete: the firewall step needs attention (see above)"
-        print_status "The rest of the hardening was applied. Run ./setup.sh again once the firewall is sorted out: it picks up here"
+        pending_file="$(ds_ufw_pending_file)"
+        # shellcheck disable=SC2154  # DS_UFW_REPLAY_FAILED_RULES is set in lib/system_hardening.sh
+        if [[ "${#DS_UFW_REPLAY_FAILED_RULES[@]}" -eq 0 ]]; then
+            print_status "The rest of the hardening was applied. Run ./setup.sh again once the firewall is sorted out: it picks up here"
+        elif [[ -s "${pending_file}" ]]; then
+            print_status "The rest of the hardening was applied. Run ./setup.sh again: it tries the rules above again and picks up here"
+            print_status "To give a rule up instead, delete its line from ${pending_file}"
+        else
+            print_status "The rest of the hardening was applied. setup.sh could not save the rules above for another try,"
+            print_status "so put them back with the commands above, then run ./setup.sh again: it picks up here"
+        fi
+        return 0
+    fi
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_status "Security hardening previewed: nothing above was changed or recorded, so a real run does all of it"
         return 0
     fi
 
@@ -2685,9 +2725,9 @@ console.print(panel)
     
     set_state "COMPLETE"
     
-    # Final reboot recommendation
-    is_state_complete "HARDENING"
-    if [[ $? -eq 0 && "${DRY_RUN}" != "1" ]]; then
+    # Final reboot recommendation. A preview offers none, and it recorded nothing: the state can be anywhere before
+    # the hardening, an answer and not a failure, so it is asked in the condition (a plain statement ended a preview here under set -e)
+    if [[ "${DRY_RUN}" != "1" ]] && is_state_complete "HARDENING"; then
         echo -e "\n${YELLOW}🔄 Final reboot recommended to activate all security hardening...${NC}"
         read -r -p "Reboot now to complete setup? (Y/n): " FINAL_REBOOT
         FINAL_REBOOT=${FINAL_REBOOT:-Y}
@@ -2713,7 +2753,13 @@ main() {
     local current_state
     current_state=$(get_current_state)
     print_status "Current state: ${current_state}"
-    
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_warning "DRY_RUN=1: the steps that support it are only previewed (Docker log defaults, Pi 5 optimizations, Raspberry Pi Connect,"
+        print_warning "service hardening, the security services, the hardening, the autologin offer, Tailscale)"
+        print_status "Everything else still really runs: packages, Docker, the hostname, the playbook, the containers, PADD and the cleanup"
+        print_status "In a preview nothing is recorded in ${STATE_FILE}, so a real run afterwards starts from the same place as this one"
+    fi
     # Phase 1: System preparation and dependency installation
     if ! is_state_complete "SYSTEM_UPDATE"; then
         install_system_updates
@@ -2818,7 +2864,8 @@ main() {
         # advanced: Tailscale and the steps after it would move it past this one.
         # The function is run as a plain statement, so set -e still applies inside it.
         harden_pi_security
-        if ! is_state_complete "HARDENING"; then
+        # A preview records nothing, so the state is not advanced after it either: that is not a firewall that failed
+        if [[ "${DRY_RUN}" != "1" ]] && ! is_state_complete "HARDENING"; then
             print_error "Setup stopped at the firewall step. Finish it (see above), then run ./setup.sh again: it resumes here."
             exit 1
         fi
@@ -2840,15 +2887,29 @@ main() {
         show_completion_summary
     fi
     
-    print_success "Death Star Pi setup completed successfully!"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_success "Dry run finished. Nothing was recorded: run ./setup.sh without DRY_RUN=1 to do what was only previewed"
+    else
+        print_success "Death Star Pi setup completed successfully!"
+    fi
+}
+
+# --reset throws away the state and the saved answers, so a preview does not do it: the next real run has to
+# find everything as it was
+reset_setup_state() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would delete ${STATE_FILE} and ${CONFIG_FILE}, so that setup starts over"
+        return 0
+    fi
+    print_warning "Resetting setup state..."
+    rm -f "${STATE_FILE}" "${CONFIG_FILE}"
+    print_status "State reset. Run script again to start fresh."
 }
 
 # Handle script arguments
 case "${1:-}" in
     --reset)
-        print_warning "Resetting setup state..."
-        rm -f "${STATE_FILE}" "${CONFIG_FILE}"
-        print_status "State reset. Run script again to start fresh."
+        reset_setup_state
         exit 0
     ;;
     --status)
@@ -2878,7 +2939,7 @@ case "${1:-}" in
         echo ""
         echo "Options:"
         echo "  (no args)  - Run setup (resumes from last state)"
-        echo "  --reset    - Reset setup state and start over"
+        echo "  --reset    - Reset setup state and start over (with DRY_RUN=1 it only says what it would delete)"
         echo "  --status   - Show current setup state and log files"
         echo "  --debug    - Show the debug messages on screen (same as DEBUG=true)"
         echo "  --help     - Show this help message"
@@ -2886,7 +2947,9 @@ case "${1:-}" in
         echo "Environment Variables:"
         echo "  DEBUG=true     - Show the debug messages on screen (the debug log file needs enable_debug in lib/config.json)"
         echo "  VERBOSE=true   - Same as DEBUG=true"
-        echo "  DRY_RUN=1      - Skip the steps that support it (hardening, security stack, Tailscale...); packages, Docker and the playbook still run"
+        echo "  DRY_RUN=1      - Preview the steps that support it (service hardening, security services, hardening, Tailscale, ...)"
+        echo "                   Packages, Docker, the playbook and the containers still really run"
+        echo "                   A preview records nothing in the state file, so a real run afterwards starts from the same place"
         echo "  DS_ENABLE_RPI_CONNECT=yes|no  - Raspberry Pi Connect is off unless you say yes; no skips the question"
         echo "  DS_REMOVE_AUTOLOGIN=yes|no    - Answer the console-autologin offer ahead of time (it is offered on every run)"
         exit 0

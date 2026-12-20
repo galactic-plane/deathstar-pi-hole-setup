@@ -97,6 +97,105 @@ t_has "a report with no category at all still returns 0" "${IN_OUT}" "RC=0"
 t_lacks "and divides by nothing" "${IN_OUT}" "division by 0"
 
 #-------------------------------------------------------------------------------
+t_section "generate_report: the status is no more confident than the exit status and the skipped checks"
+#-------------------------------------------------------------------------------
+
+# The tiers (EXCELLENT, GOOD, NEEDS ATTENTION) stay. What each may claim is tied to the run: a run
+# that exits 1 is never GOOD or "minor", and a run that left checks out (a warning, which is what a
+# check that could not run here ends as, or --skip-tests) is never EXCELLENT or "all passed".
+
+in_script 'begin_category; print_check "demo check" "FAIL" "it is broken"; end_category "One"; generate_report; echo "RC=$?"'
+t_has "one failed category needs attention" "${IN_OUT}" "OVERALL STATUS: NEEDS ATTENTION"
+t_lacks "it is not called GOOD beside an exit status of 1" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_lacks "it does not call the failure minor" "${IN_OUT}" "Minor"
+t_has "the status line counts what failed" "${IN_OUT}" "1 check failed in 1 category (exit status 1)"
+t_lacks "and does not claim that checks passed" "${IN_OUT}" "checks passed"
+
+in_script 'for c in one two; do begin_category; print_check "check ${c}" "FAIL" "x"; end_category "Category ${c}"; done; generate_report; echo "RC=$?"'
+t_has "two failed categories need attention as well" "${IN_OUT}" "OVERALL STATUS: NEEDS ATTENTION"
+t_lacks "and are not GOOD" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_has "the status line counts them" "${IN_OUT}" "2 checks failed in 2 categories (exit status 1)"
+
+in_script 'begin_category; print_check "fine" "PASS" "ok"; end_category "One"; generate_report; echo "RC=$?"'
+t_has "a clean run says that nothing failed and nothing was skipped" "${IN_OUT}" "No check failed and none was skipped (exit status 0)"
+t_lacks "it no longer claims that the scripts are well-synchronized" "${IN_OUT}" "well-synchronized"
+t_lacks "or that all the critical checks passed" "${IN_OUT}" "critical checks"
+t_has "and still ends with the completion line" "${IN_OUT}" "Enhanced integrity check completed!"
+
+# A warning is what a check that could not run here (no ShellCheck, no docker compose, ...) ends as
+in_script 'begin_category; print_check "meh" "WARN" "worth a look"; end_category "One"; generate_report; echo "RC=$?"'
+t_has "a warning makes the run GOOD" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_lacks "and not EXCELLENT" "${IN_OUT}" "EXCELLENT"
+t_has "the status line says that nothing failed and what the exit status is" "${IN_OUT}" "No check failed (exit status 0), but not everything was verified"
+t_has "it counts the warning" "${IN_OUT}" "1 warning:"
+t_has "and says that a check that could not run is a warning, not a pass" "${IN_OUT}" "a check that could not run here is a warning, not a pass"
+t_lacks "the run does not end on the completion line" "${IN_OUT}" "completed!"
+t_has "it ends on a line that says it was not a clean pass" "${IN_OUT}" "no failed check (exit status 0), but it was not a clean pass"
+t_has "and the exit status is still 0" "${IN_OUT}" "RC=0"
+
+in_script 'print_check "a loose warning" "WARN" "reported outside every category"; print_check "another" "WARN" "and again"; generate_report; echo "RC=$?"'
+t_has "warnings outside any category keep the run from EXCELLENT too" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_has "and are counted" "${IN_OUT}" "2 warnings:"
+
+# --skip-tests leaves out the biggest part of the checks, and nothing else records that
+in_script 'RUN_UNIT_TESTS=false; begin_category; print_check "fine" "PASS" "ok"; end_category "One"; generate_report; echo "RC=$?"'
+t_has "a run without the unit tests is GOOD" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_lacks "and not EXCELLENT" "${IN_OUT}" "EXCELLENT"
+t_has "it says that the unit tests were left out" "${IN_OUT}" "the unit tests were left out (--skip-tests)"
+t_lacks "and has no warning to count" "${IN_OUT}" "warning"
+t_has "the exit status is still 0" "${IN_OUT}" "RC=0"
+
+in_script 'RUN_UNIT_TESTS=false; begin_category; print_check "meh" "WARN" "worth a look"; end_category "One"; generate_report'
+t_has "a warning and skipped tests are both said" "${IN_OUT}" "1 warning:"
+t_has "together with the tests" "${IN_OUT}" "the unit tests were left out (--skip-tests)"
+
+in_script 'RUN_UNIT_TESTS=false; begin_category; print_check "demo" "FAIL" "it is broken"; end_category "One"; generate_report; echo "RC=$?"'
+t_has "skipped tests do not hide a failure" "${IN_OUT}" "OVERALL STATUS: NEEDS ATTENTION"
+t_has "and the exit status is 1" "${IN_OUT}" "RC=1"
+
+# With Rich the panel is drawn by rich_helper.py: the status and the sentence reach it as they are
+in_script '
+use_rich_if_available() { return 0; }
+python3() { printf "python3"; printf " [%s]" "$@"; echo; }
+begin_category; print_check "demo" "FAIL" "it is broken"; end_category "One"
+generate_report | grep "\[summary\]"'
+t_has "the Rich summary is given the status" "${IN_OUT}" "[--overall-status] [NEEDS ATTENTION]"
+t_has "and the sentence that goes with it" "${IN_OUT}" "[--message] [1 check failed in 1 category (exit status 1)."
+t_lacks "not a status word with the helper's own wording" "${IN_OUT}" "Minor issues"
+
+if python3 -c 'import rich' >/dev/null 2>&1; then
+    RICH_PY="${T_ROOT}/deathstar-pi-hole-setup/lib/rich_helper.py"
+    # A wide terminal, so that the panel does not wrap the sentences under test
+    rich_summary_panel() {
+        COLUMNS=300 python3 "${RICH_PY}" summary --total 4 --passed "$1" --warnings "$2" --failed "$3" --rate 50 "${@:4}" 2>&1 | strip_colours
+    }
+    panel="$(rich_summary_panel 3 0 1 --overall-status "NEEDS ATTENTION" --message "1 check failed in 1 category (exit status 1).")"
+    t_has "the Rich panel shows the status" "${panel}" "NEEDS ATTENTION"
+    t_has "and the sentence it was given" "${panel}" "1 check failed in 1 category (exit status 1)."
+    t_lacks "and nothing of its old wording" "${panel}" "Multiple issues"
+    # Without a sentence the helper words it itself, and that wording is held to the same rule
+    panel="$(rich_summary_panel 3 0 1 --overall-status "NEEDS ATTENTION")"
+    t_has "without a sentence a failure still says that a check failed" "${panel}" "check failed"
+    panel="$(rich_summary_panel 3 1 0 --overall-status GOOD)"
+    t_lacks "without a sentence GOOD does not talk about failed checks" "${panel}" "failed checks"
+    t_lacks "or about minor issues" "${panel}" "Minor"
+    t_has "it says that no check failed" "${panel}" "No check failed"
+    panel="$(rich_summary_panel 4 0 0 --overall-status EXCELLENT)"
+    t_lacks "without a sentence EXCELLENT does not say the scripts are well-synchronized" "${panel}" "well-synchronized"
+    t_lacks "or that all the critical checks passed" "${panel}" "critical checks"
+    # With no status at all the helper chooses one from the counts
+    panel="$(rich_summary_panel 3 0 1)"
+    t_has "one failure makes the helper's own choice NEEDS ATTENTION" "${panel}" "NEEDS ATTENTION"
+    panel="$(rich_summary_panel 3 1 0)"
+    t_has "a warning makes it GOOD" "${panel}" "GOOD"
+    t_lacks "and not EXCELLENT" "${panel}" "EXCELLENT"
+    panel="$(rich_summary_panel 4 0 0)"
+    t_has "and nothing at all makes it EXCELLENT" "${panel}" "EXCELLENT"
+else
+    t_skip "the Rich summary panel" "the rich module for python3 is not installed here"
+fi
+
+#-------------------------------------------------------------------------------
 t_section "ShellCheck is looked for and never installed"
 #-------------------------------------------------------------------------------
 
@@ -117,6 +216,10 @@ t_has "the VS Code category says it was skipped" "${IN_OUT}" "WARN - VS Code She
 t_has "the message tells the user to install it" "${IN_OUT}" "Install it yourself"
 t_has "the three categories are warnings, not failures" "${IN_OUT}" "Warnings: 3"
 t_has "and the run is not failed because ShellCheck is missing" "${IN_OUT}" "RC=0"
+t_has "but it is GOOD, not EXCELLENT: three checks did not run" "${IN_OUT}" "OVERALL STATUS: GOOD"
+t_lacks "and is not called EXCELLENT" "${IN_OUT}" "EXCELLENT"
+t_has "the status line counts the three warnings" "${IN_OUT}" "3 warnings:"
+t_has "and says that a check that could not run is not a pass" "${IN_OUT}" "a check that could not run here is a warning, not a pass"
 
 #-------------------------------------------------------------------------------
 t_section "The ShellCheck categories count what ShellCheck says"
@@ -372,15 +475,21 @@ else
 
     run_result clean
     t_eq "a clean copy exits 0" "${RUN_RC}" "0"
-    t_has "and says it completed" "${RUN_OUT}" "Enhanced integrity check completed!"
+    t_has "and says that no check failed" "${RUN_OUT}" "no failed check (exit status 0)"
     t_lacks "with no failed check" "${RUN_OUT}" "FAIL -"
     t_lacks "and no failure line in the report" "${RUN_OUT}" "Integrity check FAILED"
+    # The runs use --skip-tests, so even a clean copy has left something out
+    t_has "the status line says that the unit tests were left out" "${RUN_OUT}" "the unit tests were left out (--skip-tests)"
+    t_lacks "and is not EXCELLENT" "${RUN_OUT}" "EXCELLENT"
+    t_lacks "and does not end on the completion line" "${RUN_OUT}" "completed!"
 
     run_result drifted
     t_eq "a drifted copy exits 1" "${RUN_RC}" "1"
     t_has "and prints the failed check" "${RUN_OUT}" "FAIL -"
     t_has "and names what drifted" "${RUN_OUT}" "klutchell/unbound:1.26.2"
     t_has "and ends with the failure line" "${RUN_OUT}" "Integrity check FAILED"
+    t_has "and its status is NEEDS ATTENTION" "${RUN_OUT}" "OVERALL STATUS: NEEDS ATTENTION"
+    t_lacks "never GOOD" "${RUN_OUT}" "OVERALL STATUS: GOOD"
     t_lacks "and is never EXCELLENT" "${RUN_OUT}" "EXCELLENT"
     t_lacks "and never says it completed" "${RUN_OUT}" "completed!"
 
@@ -388,6 +497,7 @@ else
     t_eq "a ShellCheck error exits 1" "${RUN_RC}" "1"
     t_has "the ShellCheck category fails" "${RUN_OUT}" "FAIL - deathstar-pi-hole-setup/setup.sh ShellCheck"
     t_has "the comprehensive ShellCheck category fails" "${RUN_OUT}" "FAIL - All Shell Scripts ShellCheck"
+    t_has "and its status is NEEDS ATTENTION" "${RUN_OUT}" "OVERALL STATUS: NEEDS ATTENTION"
     t_lacks "and is never EXCELLENT" "${RUN_OUT}" "EXCELLENT"
 fi
 

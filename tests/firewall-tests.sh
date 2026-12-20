@@ -269,6 +269,52 @@ t_has "a range through 3000 says several ports or a range" "${out}" "ufw allow 3
 t_has "and keeps 3000 out of what to add back" "${out}" "not 3000: ntopng listens on 127.0.0.1 only"
 t_has "the way back for a range through a kept port" "${out}" "Put it back as it was (sudo ufw allow 8400:8500/tcp comment 'lab range') or open only what you need"
 
+t_section "setup: a deny rule is not described as opening a port"
+# The report said "it opened 8443" for every rule that reaches a kept port, so a "ufw deny 8400:8500/tcp" was
+# described as having opened the Bridge's port, and told to be put back with "allow". A deny blocks, and is put back as a deny.
+dropped_report() {
+    new_env
+    seed "ufw allow 22/tcp" "$@"
+    ds_ufw_snapshot
+    ufw --force reset
+    ufw allow 22/tcp
+    ds_ufw_replay >/dev/null
+    ds_ufw_report_dropped 2>&1
+}
+out="$(dropped_report "ufw deny 8400:8500/tcp comment 'lab block'")"
+t_has "a deny range through 8443 says it blocked the port" "${out}" \
+    "ufw deny 8400:8500/tcp comment 'lab block' (a range is not replayed as written); it blocked 8443 (the Death Star Bridge, HTTPS)"
+t_lacks "and not that it opened it" "${out}" "opened"
+t_lacks "and does not suggest opening anything" "${out}" "sudo ufw allow"
+t_has "it is put back as it was, a deny" "${out}" "Put it back as it was (sudo ufw deny 8400:8500/tcp comment 'lab block') or block only what you need: sudo ufw deny <port>/tcp"
+out="$(dropped_report "ufw reject 40000:50000/udp")"
+t_has "a reject range names the Fing agent as blocked" "${out}" "it blocked 44444 (the Fing agent)"
+t_lacks "a reject is not an open either" "${out}" "opened"
+out="$(dropped_report "ufw deny 8443,22/tcp")"
+t_has "a deny list with a kept port and another says it blocked the kept one" "${out}" \
+    "(it names several ports or a range, so it cannot be replayed as written); it blocked 8443 (the Death Star Bridge, HTTPS)"
+t_lacks "and not that it opened it" "${out}" "opened"
+t_has "its way back is a deny, port by port" "${out}" "Put back the ports you still want blocked one by one: sudo ufw deny <port>/tcp"
+t_lacks "and it does not suggest an allow" "${out}" "sudo ufw allow"
+t_lacks "or mention ntopng's port, which a deny does not open" "${out}" "ntopng listens"
+out="$(dropped_report "ufw limit 8400:8500/tcp")"
+t_has "a limit rule does open the port" "${out}" "it opened 8443 (the Death Star Bridge, HTTPS)"
+out="$(dropped_report "ufw allow 8443,22/tcp")"
+t_has "an allow list still says opened" "${out}" "it opened 8443 (the Death Star Bridge, HTTPS)"
+t_has "and is added back with an allow" "${out}" "Add back the ports you still need one by one: sudo ufw allow <port>/tcp"
+# a replay that failed was reported with its fix by the replay itself: the dropped report skips it, also for a deny
+new_env
+seed "ufw allow 22/tcp" "ufw deny 8443/tcp"
+ds_ufw_snapshot
+ufw --force reset
+ufw allow 22/tcp
+printf '%s\n' "deny 8443/tcp" >"${FAKE_STATE}/ufw.fail"
+ds_ufw_replay >"${T_TMP}/out" 2>&1
+out="$(ds_ufw_report_dropped 2>&1)"
+t_has "the replay named the refused deny and its fix" "$(<"${T_TMP}/out")" "Add it by hand: sudo ufw deny 8443/tcp"
+t_lacks "the report of what the reset dropped does not repeat it" "${out}" "ufw deny 8443/tcp"
+rm -f "${FAKE_STATE}/ufw.fail"
+
 #===============================================================================
 t_section "setup: a fresh install creates none of them"
 #===============================================================================
@@ -397,6 +443,10 @@ t_has "the refused rule is reported with the command that adds it" "${RECON_OUT}
 t_has "and recorded as a problem" "${RECON_OUT}" "problem: UFW: could not put back the rule 'ufw allow 8443/tcp comment 'Death Star Bridge''"
 t_has "and counted" "${RECON_OUT}" "replay_failed=1"
 t_has "the user is told the firewall is on but a step failed" "${RECON_OUT}" "1 firewall step(s) above failed"
+# the replay said it all: the report of what the reset dropped must not add the wrong explanation (it is not a range)
+t_lacks "the refused rule is not reported a second time as dropped" "${RECON_OUT}" "did not carry this firewall rule over: ufw allow 8443/tcp"
+t_lacks "and is not called a range" "${RECON_OUT}" "a range is not replayed as written"
+t_lacks "and is not said to have opened a port" "${RECON_OUT}" "it opened 8443"
 
 new_env
 seed "ufw allow 8443/tcp" "ufw allow 44444/udp"
@@ -412,6 +462,134 @@ rm -f "${T_TMP}/replay.reached"
 )
 t_ok "ds_ufw_replay alone: a refused rule does not end a run under set -e" test -s "${T_TMP}/replay.reached"
 t_ok "and the rule after it is put back" has_rule "ufw allow 44444/udp"
+
+t_section "reconfigure: a rule ufw refuses is kept for the next run"
+# The reset has already removed the rule from ufw when the replay fails, so "ufw show added" does not list it
+# on the next run: without a copy that survives the run, trying again would find nothing to try and the rule
+# would be gone for good. The copy is ufw-pending.txt in the backup directory.
+pending() {
+    printf '%s' "${DS_BACKUP_DIR}/ufw-pending.txt"
+}
+bridge="ufw allow 8443/tcp comment 'Death Star Bridge'"
+new_env
+seed "ufw allow 22/tcp" "${bridge}" "ufw allow 44444/udp"
+fail_ufw "allow 8443/tcp*"
+run_reconfigure
+t_ok "the refused rule is saved for the next run" test -f "$(pending)"
+t_eq "the file holds that rule, as ufw printed it, and only that rule" "$(<"$(pending)")" "${bridge}"
+t_eq "the file is private" "$(stat -c %a "$(pending)")" 600
+t_eq "and so is its directory" "$(stat -c %a "${DS_BACKUP_DIR}")" 700
+t_has "the run says where it is saved and what happens next" "${RECON_OUT}" "saved in $(pending): the next run of setup tries them again"
+t_has "and how to give the rule up" "${RECON_OUT}" "delete a line there to give that rule up"
+rm -f "${FAKE_STATE}/ufw.fail"
+run_reconfigure
+t_has "the next run says it is trying the rule again" "${RECON_OUT}" "An earlier run could not put back this firewall rule, so it is tried again: ${bridge}"
+t_ok "the rule is back, with its comment" has_rule "${bridge}"
+t_eq "once" "$(grep -cxF -- "${bridge}" "$(rules_file)")" 1
+t_eq "the rule that went back the first time is not doubled" "$(grep -cxF -- "ufw allow 44444/udp" "$(rules_file)")" 1
+t_not "nothing is pending any more: the file is gone" test -e "$(pending)"
+t_has "and the run has no problem to report" "${RECON_OUT}" "reached result=active problems=0 replay_failed=0"
+run_reconfigure
+t_lacks "a run after that has nothing to try again" "${RECON_OUT}" "tried again"
+
+# refused again: still saved, once, and a problem again
+new_env
+seed "ufw allow 22/tcp" "${bridge}" "ufw allow 44444/udp"
+fail_ufw "allow 8443/tcp*"
+run_reconfigure
+run_reconfigure
+t_has "refused again: the retry is reported" "${RECON_OUT}" "so it is tried again: ${bridge}"
+t_has "it is a problem again" "${RECON_OUT}" "problem: UFW: could not put back the rule '${bridge}'"
+t_has "counted" "${RECON_OUT}" "replay_failed=1"
+t_eq "the file still holds it once" "$(grep -cxF -- "${bridge}" "$(pending)")" 1
+t_eq "and nothing else" "$(wc -l <"$(pending)" | tr -d ' ')" 1
+t_ok "the other rule is still put back" has_rule "ufw allow 44444/udp"
+rm -f "${FAKE_STATE}/ufw.fail"
+run_reconfigure
+t_ok "and once ufw takes it, it goes back and the file goes" has_rule "${bridge}"
+t_not "the file is gone" test -e "$(pending)"
+
+# two rules refused: both are saved; one taken later leaves the other pending
+new_env
+seed "ufw allow 22/tcp" "${bridge}" "ufw allow 44444/udp"
+fail_ufw "allow 8443/tcp*" "allow 44444/udp"
+run_reconfigure
+t_eq "both refused rules are saved, in order" "$(<"$(pending)")" "${bridge}
+ufw allow 44444/udp"
+fail_ufw "allow 44444/udp"
+run_reconfigure
+t_ok "the next run puts back the one ufw takes now" has_rule "${bridge}"
+t_eq "and only the one it still refuses stays pending" "$(<"$(pending)")" "ufw allow 44444/udp"
+
+# the rule was added by hand in between (as the fix says): it is put back once
+new_env
+seed "ufw allow 22/tcp" "${bridge}"
+fail_ufw "allow 8443/tcp*"
+run_reconfigure
+rm -f "${FAKE_STATE}/ufw.fail"
+printf '%s\n' "${bridge}" >>"$(rules_file)"
+run_reconfigure
+t_eq "a rule that is both in ufw and in the file is put back once" "$(grep -cxF -- "${bridge}" "$(rules_file)")" 1
+t_lacks "and is not announced as an earlier failure" "${RECON_OUT}" "tried again"
+t_not "the file is gone" test -e "$(pending)"
+
+# the file is plain text that a person may edit: only a rule setup keeps is put back, and nothing is run
+new_env
+seed "ufw allow 22/tcp"
+mkdir -p "${DS_BACKUP_DIR}"
+printf '%s\n' "ufw allow 5201/tcp" "ufw allow 8443,22/tcp" "ufw deny 22/tcp" "ufw allow 3000/tcp" "rm -rf /" "# a note" "" "   " \
+    "ufw allow 44444/tcp comment 'Fing'" "ufw allow 8080/tcp" >"$(pending)"
+printf '%s' "ufw allow 9050/tcp" >>"$(pending)"
+run_reconfigure
+t_not "an ordinary rule in the file is not put back" has_rule "ufw allow 5201/tcp"
+t_not "a rule that mixes a kept port with another is not put back" has_rule "ufw allow 8443,22/tcp"
+t_not "a deny for SSH is not put back" has_rule "ufw deny 22/tcp"
+t_not "the stale 3000 rule is not put back" has_rule "ufw allow 3000/tcp"
+t_not "a line that is no rule is not run" grep -q 'rm -rf' "${FAKE_STATE}/calls.log"
+t_ok "a kept rule in it is put back, with its comment" has_rule "ufw allow 44444/tcp comment 'Fing'"
+t_ok "the next one too" has_rule "ufw allow 8080/tcp"
+t_ok "and the last line, which has no newline" has_rule "ufw allow 9050/tcp"
+t_not "after a replay that refused nothing the file is gone" test -e "$(pending)"
+
+# nothing refused, nothing saved: a fresh install makes no file and no directory
+new_env
+seed
+run_reconfigure
+t_not "no pending file" test -e "$(pending)"
+t_not "and no backup directory" test -d "${DS_BACKUP_DIR}"
+new_env
+seed "ufw allow 22/tcp" "ufw allow 44444/udp"
+run_reconfigure
+t_not "every rule went back: no pending file" test -e "$(pending)"
+
+# a run that does not reach the replay leaves what is saved alone
+new_env
+mkdir -p "${DS_BACKUP_DIR}"
+printf '%s\n' "${bridge}" >"$(pending)"
+seed "ufw allow 22/tcp"
+fail_ufw "reset"
+run_reconfigure
+t_eq "ufw refuses the reset: the saved rule stays" "$(<"$(pending)")" "${bridge}"
+new_env
+mkdir -p "${DS_BACKUP_DIR}"
+printf '%s\n' "${bridge}" >"$(pending)"
+seed "ufw allow 22/tcp"
+fail_ufw "show added"
+run_reconfigure
+t_eq "ufw cannot list its rules: the saved rule stays" "$(<"$(pending)")" "${bridge}"
+t_ok "and nothing was reset" test "$(ufw_call "--force reset")" -eq 0
+
+# the file cannot be written: the user is told, and it is a problem; the replay itself still ran
+new_env
+seed "ufw allow 22/tcp" "${bridge}" "ufw allow 44444/udp"
+: >"${T_TMP}/notadir"
+DS_BACKUP_DIR="${T_TMP}/notadir/backups"
+fail_ufw "allow 8443/tcp*"
+run_reconfigure
+t_has "the user is told the next run will not know about the rule" "${RECON_OUT}" "so the next run will not know about them"
+t_has "and it is a problem" "${RECON_OUT}" "problem: UFW: could not save the rules that were not put back to ${DS_BACKUP_DIR}/ufw-pending.txt"
+t_ok "the rule after the refused one was still put back" has_rule "ufw allow 44444/udp"
+t_ok "and ufw was still enabled" ufw_event enable
 
 t_section "reconfigure: the rules cannot be read"
 new_env
@@ -583,7 +761,9 @@ t_ok "ssh is intact" has_rule "ufw allow 22/tcp"
 t_has "the mixed rule is warned about" "${out}" "mixes port 3000 with others"
 t_ok "the rules were backed up first" backups
 t_ok "the backup has the stale rule" backup_has "ufw allow 3000/tcp"
-t_eq "no problem was recorded" "${#DS_SYS_PROBLEMS[@]}" 0
+# 3000 stays open through the list, so update must not report success: the one rule left alone is the one problem
+t_eq "the list that still opens 3000 is the one problem recorded" "${#DS_SYS_PROBLEMS[@]}" 1
+t_has "and it names the rule and the port" "${DS_SYS_PROBLEMS[0]}" "UFW: port 3000 is still open in a list with other ports: ufw allow 3000,9050/tcp"
 : >"${FAKE_STATE}/calls.log"
 rm -rf "${DS_BACKUP_DIR}"
 ds_ufw_remove_stale >/dev/null 2>&1
@@ -612,7 +792,17 @@ t_lacks "a range that stops short is not mentioned" "${out}" "2000:2999"
 t_lacks "a range that starts after is not mentioned" "${out}" "3001:3010"
 t_lacks "a deny rule is not mentioned" "${out}" "3000:3010/udp"
 t_not "nothing was deleted, so nothing was backed up" test -d "${DS_BACKUP_DIR}"
-t_eq "a warning is not a failure" "${#DS_SYS_PROBLEMS[@]}" 0
+# update deletes a rule for 3000 alone only, so a range that leaves 3000 open has to stop update from reporting success
+t_eq "each rule that leaves 3000 open is a problem, and no other rule is" "${#DS_SYS_PROBLEMS[@]}" 3
+t_has "a range through 3000 is recorded" "$(printf '%s\n' "${DS_SYS_PROBLEMS[@]}")" "UFW: port 3000 is still open through a range: ufw allow 3000:3010/tcp"
+t_has "a limit range ending at 3000 is recorded" "$(printf '%s\n' "${DS_SYS_PROBLEMS[@]}")" "UFW: port 3000 is still open through a range: ufw limit 2000:3000/tcp"
+t_has "a list with a range is recorded" "$(printf '%s\n' "${DS_SYS_PROBLEMS[@]}")" "UFW: port 3000 is still open through a range: ufw allow 8443,2990:3010/tcp"
+t_lacks "a range that stops short is not" "$(printf '%s\n' "${DS_SYS_PROBLEMS[@]}")" "2000:2999"
+t_lacks "a deny rule is not" "$(printf '%s\n' "${DS_SYS_PROBLEMS[@]}")" "deny"
+# the same answer every run: nothing is deleted and the range is still there, so the next update says so again
+DS_SYS_PROBLEMS=()
+ds_ufw_remove_stale >/dev/null 2>&1
+t_eq "a second run records them again" "${#DS_SYS_PROBLEMS[@]}" 3
 
 new_env
 seed "ufw allow 3000/tcp" "ufw allow 3000:3010/tcp"
@@ -620,6 +810,7 @@ ds_ufw_remove_stale >"${T_TMP}/out" 2>&1
 t_not "the rule for 3000 alone goes next to a range" has_rule "ufw allow 3000/tcp"
 t_ok "and the range stays" has_rule "ufw allow 3000:3010/tcp"
 t_has "and is still reported" "$(<"${T_TMP}/out")" "as part of a range, so it was left alone"
+t_eq "the delete is no problem, the range that is left is one" "${#DS_SYS_PROBLEMS[@]}" 1
 t_ok "the rules were backed up before the delete" backups
 t_ok "the backup holds the range too" backup_has "ufw allow 3000:3010/tcp"
 

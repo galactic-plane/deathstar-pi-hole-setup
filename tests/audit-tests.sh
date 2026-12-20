@@ -910,9 +910,17 @@ t_has "an unreadable count is a note" "${OUT}" "[INFO] Could not read today's li
 t_section "Prometheus targets: down is a failure, not scraped yet is a note"
 #===============================================================================
 # A target scraped hourly (the speedtest) has no health until its first scrape after a restart, and
-# Prometheus lists it as "unknown". That is not a fault: only "down" is.
+# Prometheus lists it as "unknown". That is not a fault: only "down" is. When EVERY target is unknown the
+# hourly one cannot be the reason (Prometheus scrapes itself at the global interval), so it is a note only
+# while Prometheus has just started, and a warning once it has been up longer than the grace.
 http_code() { echo 200; }
-http_body() { cat "${FAKE_STATE}/prom.targets"; }
+# the targets for any URL but the runtime information, which is its own file (prom.runtime)
+http_body() {
+    case "$1" in
+        *status/runtimeinfo*) cat "${FAKE_STATE}/prom.runtime" 2>/dev/null || true ;;
+        *) cat "${FAKE_STATE}/prom.targets" ;;
+    esac
+}
 # prom_targets job:health ...: what /api/v1/targets?state=active answers
 prom_targets() {
     local item sep="" json='{"status":"success","data":{"activeTargets":['
@@ -921,6 +929,17 @@ prom_targets() {
         sep=","
     done
     state prom.targets "${json}]}}"
+}
+# prom_started <seconds ago> [TZ]: what /api/v1/status/runtimeinfo answers for a Prometheus started that long
+# ago, as Go writes the time: RFC 3339 with nine fractional digits, "Z" or an offset
+prom_started() {
+    local when
+    if [[ -n "${2:-}" ]]; then
+        when="$(TZ="$2" date -d "@$(($(date +%s) - $1))" +%Y-%m-%dT%H:%M:%S.123456789%:z)"
+    else
+        when="$(date -u -d "@$(($(date +%s) - $1))" +%Y-%m-%dT%H:%M:%S.123456789Z)"
+    fi
+    state prom.runtime "{\"status\":\"success\",\"data\":{\"startTime\":\"${when}\",\"CWD\":\"/prometheus\"}}"
 }
 reset
 prom_targets ping:up nodeexp:up speedtest:up
@@ -940,16 +959,85 @@ t_lacks "the speedtest waiting for its first scrape is not a failure" "${OUT}" "
 t_has "it is a note that names the job and says why" "${OUT}" "[INFO] 1 of 3 Prometheus targets have not been scraped yet (jobs: speedtest): normal for a target scraped hourly, like the speedtest"
 t_has "the targets that were scraped are up" "${OUT}" "[PASS] All 2 Prometheus targets that have been scraped are up"
 counts "a waiting target is healthy" 4 0 0
+# the hourly target waits whatever the uptime: it is only when nothing at all has been scraped that time matters
+prom_started 86400
+run check_monitoring
+t_lacks "a target waiting next to scraped ones is no warning, however long Prometheus has been up" "${OUT}" "[WARN]"
+counts "still healthy after a day" 4 0 0
+rm -f "${FAKE_STATE}/prom.runtime"
 prom_targets ping:up nodeexp:down speedtest:unknown
 run check_monitoring
 t_has "a down target still fails next to a waiting one" "${OUT}" "[FAIL] 1 of 3 Prometheus targets are down (jobs: nodeexp)"
 t_has "and the waiting one is still a note" "${OUT}" "[INFO] 1 of 3 Prometheus targets have not been scraped yet (jobs: speedtest)"
 t_lacks "the waiting job is not counted as down" "${OUT}" "jobs: nodeexp, speedtest"
+
+# every target unknown: a note just after a start, a warning when scraping has not begun
 prom_targets speedtest:unknown
+prom_started 5
 run check_monitoring
 t_lacks "just after a start with nothing scraped: no failure" "${OUT}" "[FAIL]"
+t_lacks "and no warning" "${OUT}" "[WARN]"
 t_lacks "and no claim that targets are up" "${OUT}" "targets are up"
-t_has "only the note" "${OUT}" "[INFO] 1 of 1 Prometheus targets have not been scraped yet"
+t_has "only the note, which says how long Prometheus has been up" "${OUT}" "[INFO] 1 of 1 Prometheus targets have not been scraped yet (jobs: speedtest): Prometheus started less than a minute ago"
+t_has "and when it becomes a warning" "${OUT}" "a warning after 10 minutes"
+counts "a fresh start is healthy" 3 0 0
+prom_targets ping:unknown nodeexp:unknown prometheus:unknown speedtest:unknown
+prom_started $((PROM_FIRST_SCRAPE_GRACE - 10))
+run check_monitoring
+t_lacks "ten seconds inside the grace it is still only a note" "${OUT}" "[WARN]"
+t_has "naming every job" "${OUT}" "[INFO] 4 of 4 Prometheus targets have not been scraped yet (jobs: nodeexp, ping, prometheus, speedtest): Prometheus started 9 minutes ago"
+prom_started $((PROM_FIRST_SCRAPE_GRACE + 10))
+run check_monitoring
+jobs_line="nodeexp, ping, prometheus, speedtest"
+warning="[WARN] None of the 4 Prometheus targets has been scraped (jobs: ${jobs_line})"
+t_has "ten seconds past the grace it is a warning" "${OUT}" "${warning} although Prometheus has been up for 10 minutes: scraping has not started"
+t_has "with where to look" "${OUT}" "[FIX] Open http://<pi>:9090/targets to see why, or: cd ~/internet-monitoring && docker compose logs --tail 50 prometheus"
+t_lacks "and it is not also a note" "${OUT}" "[INFO] 4 of 4 Prometheus targets have not been scraped yet"
+t_lacks "nor a failure" "${OUT}" "[FAIL]"
+counts "past the grace: the warning is counted" 3 1 0
+prom_started 10800
+run check_monitoring
+t_has "a Prometheus that has been up for hours says so" "${OUT}" "although Prometheus has been up for 3 hours: scraping has not started"
+prom_started 345600
+run check_monitoring
+t_has "and for days" "${OUT}" "although Prometheus has been up for 4 days: scraping has not started"
+prom_targets speedtest:unknown
+prom_started 3600
+run check_monitoring
+t_has "a stack of one hourly target is the same: nothing at all was scraped for an hour" "${OUT}" "[WARN] None of the 1 Prometheus targets has been scraped"
+# the start time as an offset instead of Z (a Prometheus container with a TZ), recent and old
+prom_started 60 UTC-2
+run check_monitoring
+t_has "a recent start written with +02:00 is read as the same moment" "${OUT}" "Prometheus started 1 minute ago"
+t_lacks "and is no warning" "${OUT}" "[WARN]"
+prom_started 7200 UTC+5
+run check_monitoring
+t_has "an old start written with -05:00 is read as the same moment" "${OUT}" "although Prometheus has been up for 2 hours"
+# no way to tell how long it has been up: staying quiet would hide a Prometheus that never scrapes
+rm -f "${FAKE_STATE}/prom.runtime"
+run check_monitoring
+t_has "no runtime information: a warning, not silence" "${OUT}" "[WARN] None of the 1 Prometheus targets has been scraped (jobs: speedtest) and Prometheus's start time could not be read"
+t_has "with the same fix" "${OUT}" "[FIX] Open http://<pi>:9090/targets"
+state prom.runtime "not json"
+run check_monitoring
+t_has "an answer that is not JSON is the same" "${OUT}" "start time could not be read"
+state prom.runtime '{"status":"success","data":{"startTime":"yesterday"}}'
+run check_monitoring
+t_has "a start time that is not a time is the same" "${OUT}" "start time could not be read"
+state prom.runtime '{"status":"success","data":{}}'
+run check_monitoring
+t_has "an answer without a start time is the same" "${OUT}" "start time could not be read"
+prom_started -3600
+run check_monitoring
+t_lacks "a start time in the future (a clock that moved) counts as just started" "${OUT}" "[WARN]"
+t_has "and is a note" "${OUT}" "[INFO] 1 of 1 Prometheus targets have not been scraped yet"
+# what a down target says is unchanged by any of it
+prom_targets nodeexp:down speedtest:unknown
+prom_started 7200
+run check_monitoring
+t_has "down targets next to a waiting one are still the failure" "${OUT}" "[FAIL] 1 of 2 Prometheus targets are down (jobs: nodeexp)"
+t_lacks "and the waiting one is not warned about" "${OUT}" "[WARN]"
+reset
 
 #===============================================================================
 t_section "the Bridge: exactly one copy, started by its full path"

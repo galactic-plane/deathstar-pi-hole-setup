@@ -41,7 +41,7 @@ docs/
 | `update.sh` | Update all installed services; brings an older install forward to the pinned images | [Pi Scripts](pi/README.md#updatesh) |
 | `remove.sh` | Plan-based removal; removing the monitoring stack removes the security services | [Pi Scripts](pi/README.md#removesh) |
 
-The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How every image is pinned from one list, and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening).
+The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How the twelve services in the version list are pinned from that one list (the Fing agent and the optional Shelly, AirGradient and Starlink exporters are not in it), and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening).
 
 ---
 
@@ -71,7 +71,7 @@ The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are des
 
 #### Troubleshooting Issues
 - [Host Scripts: integrity-check.sh](host/README.md#integrity-checksh)
-- [Host Scripts: drift check](host/README.md#drift-check) (does the Pi still match the repo?)
+- [Host Scripts: drift_check.sh](host/README.md#drift_checksh) (does the Pi still match the repo?)
 - [Pi Scripts: status.sh](pi/README.md#statussh)
 
 #### Removing Installation
@@ -122,9 +122,9 @@ Each script documentation includes:
 
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
-| Host | 5 scripts | ~5,000 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 9 lib | ~17,200 lines | [Detailed docs](pi/README.md) |
-| **Total** | **19 components** | **~22,200 lines** | |
+| Host | 5 scripts | ~5,100 lines | [Detailed docs](host/README.md) |
+| Pi | 5 main + 9 lib | ~17,600 lines | [Detailed docs](pi/README.md) |
+| **Total** | **19 components** | **~22,700 lines** | |
 
 Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the nine code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The unit tests in `tests/` (ten suites, a shared harness and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
 
@@ -149,7 +149,7 @@ Counted with `wc -l` over the five host scripts, the Pi's five main scripts and 
 
 ### Finding Information Quickly
 - Use **Ctrl+F** to search within documentation files
-- Check the **Table of Contents** in each README
+- Use the quick-navigation tables above and the headings of each file: none of the READMEs has a table of contents
 - Use **cross-references** between related scripts
 - Refer to **exit codes** for troubleshooting
 

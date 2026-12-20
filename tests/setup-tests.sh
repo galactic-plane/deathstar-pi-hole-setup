@@ -30,6 +30,19 @@ T_NAME="setup"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
 
+#===============================================================================
+t_section "a suite never waits on its caller's stdin"
+#===============================================================================
+# The sudo mock below drains its input, so a suite started with an open pipe on stdin (a CI step, a tool
+# that keeps the pipe) read it to the end and hung. The harness points stdin at /dev/null: a program
+# that reads it must end at once, whatever the caller left open. A FIFO held open here is that pipe.
+mkfifo "${T_TMP}/stdin.fifo"
+exec 9<>"${T_TMP}/stdin.fifo"
+rc=0
+timeout 10 bash -c 'source "$1"; cat >/dev/null' _ "${T_ROOT}/tests/lib/harness.sh" <&9 || rc=$?
+exec 9>&-
+t_eq "a suite that reads stdin ends at once with a pipe open on it (124 is the timeout)" "${rc}" 0
+
 export USER="tester" FAKE_USER="tester"
 export FAKE_STATE="${T_TMP}/env/state"
 t_fake_commands ufw systemctl sshd journalctl crontab passwd loginctl getent dpkg-query apt-get
@@ -67,17 +80,14 @@ log_info() { :; }
 is_state_complete() { return 1; }
 command_exists() { [[ -n "${HAVE_TAILSCALE:-}" ]]; }
 pgrep() { [[ -f "${FAKE_STATE}/rpi-connectd" ]]; }
-# The commands the fakes know run; everything else is only logged (and its input read, as the real one would)
+# The commands the fakes know run; everything else is only logged (and its input read, as the real one would:
+# the harness points the suite's own stdin at /dev/null, so what is read here is only what the function piped in)
 sudo() {
     echo "sudo $*" >>"${FAKE_STATE}/sudo.log"
     case "$1" in
         ufw | systemctl | apt-get | loginctl | journalctl | sshd) "$@" ;;
         apt) echo "apt $*" >>"${FAKE_STATE}/apt.log" ;;
-        *)
-            if [[ ! -t 0 ]]; then
-                cat >/dev/null 2>&1 || true
-            fi
-            ;;
+        *) cat >/dev/null 2>&1 || true ;;
     esac
     return 0
 }
@@ -520,11 +530,61 @@ t_ok "the rule after the refused one was put back" grep -qx 'ufw allow 44444/tcp
 t_ok "the managed rules are in" grep -qx 'ufw allow 3030/tcp' "${FAKE_STATE}/ufw.rules"
 t_has "the refused rule is reported" "${out}" "Could not put back the firewall rule: ufw allow 8443/tcp comment 'Bridge UI'"
 t_has "with the command that adds it" "${out}" "sudo ufw allow 8443/tcp comment 'Bridge UI'"
-t_ok "a Bridge rule that would not go back does not hold setup at the firewall" state_has "HARDENING"
+t_not "a rule that would not go back keeps the step open: the hardening is not recorded as done" state_has "HARDENING"
+t_has "the closing message says the hardening is not complete" "${out}" "Security hardening is not complete"
+t_lacks "and it does not claim success" "${out}" "completed successfully"
+t_has "the rules ufw would not take are listed at the end" "${out}" "ufw would not take them back"
+t_has "with the command that adds each" "${out}" "STATUS:     sudo ufw allow 8443/tcp comment 'Bridge UI'"
+t_has "the user is told the next run tries them again" "${out}" "it tries the rules above again"
+t_has "and how to give one up" "${out}" "delete its line from ${DS_BACKUP_DIR}/ufw-pending.txt"
+t_eq "the rule is saved for that run" "$(<"${DS_BACKUP_DIR}/ufw-pending.txt")" "ufw allow 8443/tcp comment 'Bridge UI'"
 t_ok "the rest of the hardening ran: ssh" test -f "${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
 t_has "sysctl" "$(<"${FAKE_STATE}/sudo.log")" "sudo tee /etc/sysctl.d/99-custom-hardening.conf"
 t_has "fail2ban" "$(<"${FAKE_STATE}/sudo.log")" "sudo systemctl restart fail2ban"
 t_lacks "the firewall is not reported off" "${out}" "The firewall is OFF"
+
+# the next run tries the rule again, from the pending file: the reset had removed it from ufw, so ufw's own
+# list no longer has it. Once ufw takes it the step completes and the file is gone.
+rm -f "${FAKE_STATE}/ufw.fail"
+: >"${OUT}"
+run_hardening
+out="$(out_text)"
+t_has "the next run says it is trying the rule again" "${out}" "An earlier run could not put back this firewall rule, so it is tried again: ufw allow 8443/tcp comment 'Bridge UI'"
+t_ok "the rule is back, with its comment" grep -qxF "ufw allow 8443/tcp comment 'Bridge UI'" "${FAKE_STATE}/ufw.rules"
+t_ok "the hardening is recorded now" state_has "HARDENING"
+t_has "and reported complete" "${out}" "Security hardening completed successfully"
+t_lacks "with nothing left to attend to" "${out}" "Security hardening is not complete"
+t_not "the pending file is gone" test -e "${DS_BACKUP_DIR}/ufw-pending.txt"
+
+# refused again: still open, still saved (once), and the user can give the rule up by deleting its line
+harden_env
+echo 'allow 8443/tcp*' >"${FAKE_STATE}/ufw.fail"
+run_hardening
+: >"${OUT}"
+run_hardening
+out="$(out_text)"
+t_not "refused again: the hardening is still not recorded" state_has "HARDENING"
+t_has "and the user is told again" "${out}" "Security hardening is not complete"
+t_eq "the rule is saved once, not twice" "$(grep -cxF "ufw allow 8443/tcp comment 'Bridge UI'" "${DS_BACKUP_DIR}/ufw-pending.txt")" 1
+: >"${DS_BACKUP_DIR}/ufw-pending.txt"
+: >"${OUT}"
+run_hardening
+out="$(out_text)"
+t_ok "with the line deleted the step completes without the rule" state_has "HARDENING"
+t_lacks "and does not try it" "${out}" "tried again"
+t_not "the rule stays out" grep -qxF "ufw allow 8443/tcp comment 'Bridge UI'" "${FAKE_STATE}/ufw.rules"
+
+# the file cannot be written: the user must be told the rule will not be tried again, not that it will
+harden_env
+: >"${T_TMP}/notadir"
+DS_BACKUP_DIR="${T_TMP}/notadir/backups"
+echo 'allow 8443/tcp*' >"${FAKE_STATE}/ufw.fail"
+run_hardening
+out="$(out_text)"
+t_not "the hardening is still not recorded" state_has "HARDENING"
+t_has "the closing message says the rules could not be saved" "${out}" "could not save the rules above"
+t_lacks "and does not promise a retry that cannot happen" "${out}" "it tries the rules above again"
+t_has "the commands that put them back are listed" "${out}" "STATUS:     sudo ufw allow 8443/tcp comment 'Bridge UI'"
 
 # the rules cannot be read: nothing is reset, and setup says so instead of resetting blind
 harden_env
@@ -601,6 +661,7 @@ main_case() {
     esac
     (
         set -e
+        [[ "${mode}" != preview ]] || DRY_RUN=1
         is_state_complete() {
             [[ "$1" != "HARDENING" && "$1" != "TAILSCALE_SETUP" ]] || [[ "$1" == "HARDENING" && -f "${T_TMP}/hardened" ]] ||
                 [[ "$1" == "TAILSCALE_SETUP" && -f "${T_TMP}/tailscale" ]]
@@ -655,6 +716,19 @@ t_lacks "the hardening is not run again" "${MAIN_STEPS}" "hardening"
 t_has "but the autologin is offered again" "${MAIN_STEPS}" "autologin"
 t_eq "in the same place" "$(tr '\n' ' ' <<<"${MAIN_STEPS}")" "autologin tailscale "
 
+# A preview records nothing, so after its hardening step the state is not advanced: that is not a firewall
+# that failed, and main must go on to preview the steps after it
+main_case preview
+t_eq "a preview, whose hardening records nothing: main goes on" "${MAIN_RC}" 0
+t_lacks "it does not stop at the firewall step" "${MAIN_OUT}" "Setup stopped at the firewall step"
+t_eq "the autologin offer and Tailscale are previewed after the hardening" "$(tr '\n' ' ' <<<"${MAIN_STEPS}")" "hardening autologin tailscale "
+t_has "it says at the start that nothing is recorded" "${MAIN_OUT}" "nothing is recorded"
+t_has "and says at the end that it was a preview" "${MAIN_OUT}" "Dry run finished"
+t_lacks "it does not claim the setup completed" "${MAIN_OUT}" "setup completed successfully"
+main_case completed
+t_lacks "a real run prints no preview notice" "${MAIN_OUT}" "nothing is recorded"
+t_has "and still says the setup completed" "${MAIN_OUT}" "setup completed successfully"
+
 #===============================================================================
 t_section "the autologin offer: made on every run, and not by harden_pi_security"
 #===============================================================================
@@ -703,5 +777,286 @@ printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA%s lab@example.invalid\n' "$(head -c
 : >"${OUT}"
 DS_REMOVE_AUTOLOGIN=yes offer_autologin_removal >>"${OUT}" 2>&1
 t_not "a later run, with the hardening state complete: DS_REMOVE_AUTOLOGIN=yes removes it" test -f "${DROPIN}"
+
+#===============================================================================
+t_section "DRY_RUN=1: a preview records nothing, so a real run after it starts where the preview did"
+#===============================================================================
+# The state is one linear high-water mark. A preview that recorded a step it only printed (stack hardening, the
+# security services, Tailscale, the firewall step) made the next real run skip that step, and every one before
+# it that the preview had not reached, without a word. A preview writes neither the state nor a fact now.
+for fn in secure_service_stacks install_security_stack setup_tailscale apply_pi5_optimizations perform_reboot; do
+    # shellcheck disable=SC1090
+    source <(cut_fn "${fn}")
+done
+
+# the chokepoint: nothing a step calls can record state in a preview
+new_env
+printf '%s\n%s\n' "CONTAINER_DEPLOYMENT" "PI5_PREV_TARGET=graphical.target" >"${STATE_FILE}"
+cp "${STATE_FILE}" "${T_TMP}/state.before"
+DRY_RUN=1 set_state "COMPLETE"
+DRY_RUN=1 record_state_fact "RPI_CONNECT_OPT_IN" "true"
+DRY_RUN=1 record_state_fact_once "RPI_CONNECT_ORIGINALLY_INSTALLED" "false"
+t_ok "set_state and the fact writers leave the state file as it was" cmp -s "${STATE_FILE}" "${T_TMP}/state.before"
+rm -f "${STATE_FILE}"
+DRY_RUN=1 set_state "HARDENING"
+DRY_RUN=1 record_state_fact "RPI_CONNECT_OPT_IN" "true"
+t_not "and create none" test -e "${STATE_FILE}"
+t_eq "so a first run is still at the start" "$(get_current_state)" "START"
+set_state "SYSTEM_UPDATE"
+t_eq "a real run records as before" "$(get_current_state)" "SYSTEM_UPDATE"
+record_state_fact "RPI_CONNECT_OPT_IN" "true"
+t_ok "and records facts as before" state_has "RPI_CONNECT_OPT_IN=true"
+
+# each step that a preview prints instead of doing, run as a preview over a state file that already has a state and a fact
+preview_step() {
+    local label="$1" answers="${2:-}"
+    shift 2
+    printf '%s\n%s\n' "CONTAINER_DEPLOYMENT" "PI5_PREV_TARGET=graphical.target" >"${STATE_FILE}"
+    cp "${STATE_FILE}" "${T_TMP}/state.before"
+    (
+        # as in setup.sh: a step that ends on a nonzero status ends the whole preview
+        set -e
+        DRY_RUN=1
+        "$@"
+        echo "reached the end of ${label}" >>"${OUT}"
+    ) >>"${OUT}" 2>&1 <<<"${answers}"
+    t_ok "${label}: the step gets through its preview under set -e" grep -qF "reached the end of ${label}" "${OUT}"
+    t_ok "${label}: the state file is as it was" cmp -s "${STATE_FILE}" "${T_TMP}/state.before"
+}
+
+new_env
+CONFIG_FILE="${T_TMP}/env/config"
+echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+preview_step "stack hardening" "" secure_service_stacks
+t_has "stack hardening says what it would do" "$(out_text)" "[DRY-RUN] Would move passwords into .env files"
+preview_step "the security services" "" install_security_stack
+t_has "the security services say what they would do" "$(out_text)" "[DRY-RUN] Would add Unbound, Suricata, ntopng, Alertmanager and ntfy"
+echo 'ENABLE_MONITORING=N' >"${CONFIG_FILE}"
+preview_step "the security services, monitoring off" "" install_security_stack
+echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+preview_step "Tailscale, answered yes" "y" setup_tailscale
+t_has "Tailscale says what it would do" "$(out_text)" "[DRY-RUN] Would install Tailscale and run tailscale up"
+preview_step "Tailscale, answered no" "n" setup_tailscale
+pi5_preview() {
+    detect_pi_model() { echo pi5; }
+    systemctl() { echo graphical.target; }
+    apply_pi5_optimizations
+}
+preview_step "the Pi 5 optimizations (and the boot target they would have remembered)" "" pi5_preview
+t_has "the Pi 5 step only prints its commands" "$(out_text)" "[DRY-RUN] sudo systemctl set-default multi-user.target"
+for answer in yes no; do
+    : >"${FAKE_STATE}/sudo.log"
+    DS_ENABLE_RPI_CONNECT="${answer}" preview_step "Raspberry Pi Connect, DS_ENABLE_RPI_CONNECT=${answer}" "" configure_rpi_connect_for_console
+done
+t_not "a Connect preview installs nothing" grep -q 'apt install' "${FAKE_STATE}/apt.log"
+harden_env
+rm -f "${STATE_FILE}"
+DRY_RUN=1 run_hardening
+t_eq "the firewall and hardening step, previewed: returns 0" "${HARDEN_RC}" 0
+t_not "the firewall and hardening step, previewed: records no state at all" test -e "${STATE_FILE}"
+t_has "it says it was a preview" "$(out_text)" "previewed"
+t_lacks "and does not claim the firewall is protecting the Pi" "$(out_text)" "now active and protecting"
+DRY_RUN=0
+
+# a preview never reboots (a reboot is what a preview is meant to spare the Pi)
+new_env
+(
+    sleep() { :; }
+    show_prominent_reboot_message() { echo "reboot banner" >>"${OUT}"; }
+    DRY_RUN=1 perform_reboot
+) >>"${OUT}" 2>&1
+t_not "a preview does not reboot" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
+t_has "it says it would have" "$(out_text)" "[DRY-RUN] Would reboot"
+: >"${OUT}"
+(
+    sleep() { :; }
+    show_prominent_reboot_message() { echo "reboot banner" >>"${OUT}"; }
+    DRY_RUN=0 perform_reboot
+) >>"${OUT}" 2>&1
+t_ok "a real run still does" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
+
+# The sequence this is for: a preview, then the real run, from a state before stack hardening. The real functions of the
+# steps a preview prints run inside the real main; the steps that need a Pi (packages, Docker, the playbook, the containers)
+# are stubs, and the ones that work on the stack log that they ran. The control is a real run with no preview before it:
+# the real run after the preview must do exactly what the control did.
+main_seq() {
+    local dry="$1" answers="$2"
+    : >"${OUT}"
+    (
+        set -e
+        DRY_RUN="${dry}"
+        HAVE_TAILSCALE=1
+        eval "$(sed -n '/^STATES=(/,/^)/p' "${SETUP}")"
+        for fn in is_state_complete main secure_service_stacks install_security_stack setup_tailscale harden_pi_security offer_autologin_removal; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        for fn in init_logging print_header configure_docker_log_defaults install_padd verify_installation cleanup_installation; do
+            eval "${fn}() { :; }"
+        done
+        show_completion_summary() { set_state "COMPLETE"; }
+        # the answers are on stdin, and the suite's sudo mock drains its input, so the commands here must not see it
+        sudo() {
+            echo "sudo $*" >>"${FAKE_STATE}/sudo.log"
+            case "$1" in
+                ufw | systemctl | apt-get | loginctl | journalctl | sshd) "$@" </dev/null ;;
+                *) ;;
+            esac
+            return 0
+        }
+        ds_shelly_dir() { echo "${T_TMP}/env/no-shelly"; }
+        ds_security_override_pause() { :; }
+        resume_security_override() { :; }
+        ds_apply_stack_hardening() { echo "stack hardening" >>"${T_TMP}/seq.steps"; }
+        ds_monitoring_dir() { echo "${HOME}/internet-monitoring"; }
+        ds_security_deploy() { echo "security services" >>"${T_TMP}/seq.steps"; }
+        ds_sys_suricata_upkeep() { echo "suricata upkeep" >>"${T_TMP}/seq.steps"; }
+        ip() { :; }
+        main
+    ) >>"${OUT}" 2>&1 <<<"${answers}"
+    SEQ_RC=$?
+}
+
+seq_env() {
+    harden_env
+    printf '%s\n%s\n' "CONTAINER_DEPLOYMENT" "PI5_PREV_TARGET=graphical.target" >"${STATE_FILE}"
+    mkdir -p "${HOME}/internet-monitoring"
+    : >"${HOME}/internet-monitoring/docker-compose.yml"
+    : >"${T_TMP}/seq.steps"
+}
+
+# the commands that reached sudo, without the timestamps in the backups' names
+seq_commands() {
+    sed -E 's/[0-9]{8}_[0-9]{6}/TIMESTAMP/g' "${FAKE_STATE}/sudo.log" "${FAKE_STATE}/ufw.events" 2>/dev/null
+}
+
+seq_env
+main_seq 0 $'y\nn\nn'
+t_eq "control, a real run from before stack hardening: it reaches the end" "${SEQ_RC}" 0
+t_eq "control: the setup is complete" "$(get_current_state)" "COMPLETE"
+t_ok "control: the fact survived" state_has "PI5_PREV_TARGET=graphical.target"
+t_has "control: stack hardening ran" "$(<"${T_TMP}/seq.steps")" "stack hardening"
+t_has "control: the security services ran" "$(<"${T_TMP}/seq.steps")" "security services"
+t_ok "control: the firewall was enabled" ufw_ran enable
+t_has "control: Tailscale was set up" "$(seq_commands)" "sudo tailscale set"
+cp "${STATE_FILE}" "${T_TMP}/control.state"
+cp "${T_TMP}/seq.steps" "${T_TMP}/control.steps"
+seq_commands >"${T_TMP}/control.commands"
+
+for preview_answers in $'y\nn\nn' $'n'; do
+    seq_env
+    cp "${STATE_FILE}" "${T_TMP}/state.before"
+    main_seq 1 "${preview_answers}"
+    out="$(out_text)"
+    t_eq "preview (Tailscale answered '${preview_answers%%$'\n'*}'): it reaches the end" "${SEQ_RC}" 0
+    t_ok "preview: the state file is byte for byte as it was" cmp -s "${STATE_FILE}" "${T_TMP}/state.before"
+    t_has "preview: stack hardening was only printed" "${out}" "[DRY-RUN] Would move passwords"
+    t_lacks "preview: stack hardening did not run" "$(<"${T_TMP}/seq.steps")" "stack hardening"
+    t_lacks "preview: the security services were not started" "$(<"${T_TMP}/seq.steps")" "security services"
+    t_not "preview: the firewall was not reset" ufw_ran reset
+    t_lacks "preview: it does not claim the setup completed" "${out}" "setup completed successfully"
+    : >"${T_TMP}/seq.steps"
+    main_seq 0 $'y\nn\nn'
+    t_eq "the real run after it reaches the end" "${SEQ_RC}" 0
+    t_has "the real run after it: stack hardening runs" "$(<"${T_TMP}/seq.steps")" "stack hardening"
+    t_has "the real run after it: the security services run" "$(<"${T_TMP}/seq.steps")" "security services"
+    t_ok "the real run after it: the firewall is hardened" ufw_ran enable
+    t_has "the real run after it: Tailscale is offered and set up" "$(seq_commands)" "sudo tailscale set"
+    t_ok "the real run after it ends in the state of the control" cmp -s "${STATE_FILE}" "${T_TMP}/control.state"
+    t_ok "the real run after it did what the control did" diff -q "${T_TMP}/control.steps" "${T_TMP}/seq.steps"
+    t_ok "and ran the same commands" diff -q "${T_TMP}/control.commands" <(seq_commands)
+done
+
+# The end of a preview. show_completion_summary asked is_state_complete "HARDENING" as a plain statement right after
+# set_state "COMPLETE". A preview records nothing, so from any state before the hardening that was a nonzero status,
+# and set -e ended the preview with 1 before it said it was finished. The tests above stub the summary (main_seq) or
+# the state (main_case), so this runs the real summary inside the real main over the real state functions. Every other
+# function that main calls is a no-op (the steps have tests of their own), found in main's text so that a step added
+# later is a no-op here too, and never the real thing.
+eval "$(sed -n '/^STATES=(/,/^)/p' "${SETUP}")"
+mapfile -t MAIN_STEPS < <(sed -n '/^main() {/,/^}/p' "${SETUP}" | grep -oE '[a-z][a-z_0-9]*' | sort -u |
+    grep -xFf <(grep -oE '^[a-z][a-z_0-9]*\(\)' "${SETUP}" | tr -d '()'))
+t_has "the steps main calls are found in its text" "${MAIN_STEPS[*]}" "harden_pi_security"
+t_has "including the ones with a digit in their name" "${MAIN_STEPS[*]}" "apply_pi5_optimizations"
+
+main_end() {
+    local dry="$1" start="$2" answers="${3:-}"
+    new_env
+    CONFIG_FILE="${T_TMP}/env/config"
+    printf 'ENABLE_MONITORING=N\nENABLE_PIHOLE=N\n' >"${CONFIG_FILE}"
+    if [[ "${start}" == START ]]; then
+        rm -f "${T_TMP}/state.before"
+    else
+        printf '%s\n%s\n' "${start}" "PI5_PREV_TARGET=graphical.target" >"${STATE_FILE}"
+        cp "${STATE_FILE}" "${T_TMP}/state.before"
+    fi
+    (
+        set -e
+        DRY_RUN="${dry}"
+        for step in "${MAIN_STEPS[@]}"; do
+            case "${step}" in
+                main | is_state_complete | get_current_state | set_state | show_completion_summary) ;;
+                print_status | print_success | print_warning | print_error | print_step) ;;
+                *) eval "${step}() { :; }" ;;
+            esac
+        done
+        init_logging() { :; }
+        use_rich_if_available() { return 1; }
+        log_success() { :; }
+        hostname() { :; }
+        sleep() { :; }
+        for fn in is_state_complete main show_completion_summary; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        main
+    ) >>"${OUT}" 2>&1 <<<"${answers}"
+    END_RC=$?
+    END_OUT="$(<"${OUT}")"
+}
+
+# no state file at all is "as it was" for a first run
+state_unchanged() {
+    if [[ -f "${T_TMP}/state.before" ]]; then
+        cmp -s "${STATE_FILE}" "${T_TMP}/state.before"
+    else
+        [[ ! -e "${STATE_FILE}" ]]
+    fi
+}
+
+for st in START "${STATES[@]}"; do
+    main_end 1 "${st}"
+    t_eq "preview from ${st}: main reaches its last line" "${END_RC}" 0
+    t_has "preview from ${st}: and says it was a preview" "${END_OUT}" "Dry run finished"
+    t_ok "preview from ${st}: the state is as it was" state_unchanged
+done
+
+# the other side of the same lines: a real run records the setup as complete, then offers the final reboot
+main_end 0 TAILSCALE_SETUP $'n'
+t_eq "a real run that gets to the summary: main reaches its last line" "${END_RC}" 0
+t_eq "it records the setup as complete" "$(get_current_state)" "COMPLETE"
+t_has "it says the setup completed" "${END_OUT}" "setup completed successfully"
+t_has "it offers the final reboot, and a no leaves the Pi up" "${END_OUT}" "Manual reboot recommended"
+t_not "a no does not reboot" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
+main_end 0 TAILSCALE_SETUP $'y'
+t_ok "a yes does" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
+
+# --reset throws the state and the saved answers away, which is the opposite of a preview that changes nothing
+# for the next run; the same goes for a DRY_RUN=1 --reset, so it only says what it would delete
+# shellcheck disable=SC1090
+source <(cut_fn reset_setup_state)
+new_env
+CONFIG_FILE="${T_TMP}/env/config"
+printf '%s\n%s\n' "TAILSCALE_SETUP" "PI5_PREV_TARGET=graphical.target" >"${STATE_FILE}"
+echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+cp "${STATE_FILE}" "${T_TMP}/state.before"
+cp "${CONFIG_FILE}" "${T_TMP}/config.before"
+DRY_RUN=1 reset_setup_state >"${OUT}" 2>&1
+t_ok "DRY_RUN=1 --reset leaves the state file as it was" cmp -s "${STATE_FILE}" "${T_TMP}/state.before"
+t_ok "and the saved answers" cmp -s "${CONFIG_FILE}" "${T_TMP}/config.before"
+t_has "it says what it would have deleted" "$(out_text)" "[DRY-RUN] Would delete"
+reset_setup_state >"${OUT}" 2>&1
+t_not "a real --reset deletes the state file" test -e "${STATE_FILE}"
+t_not "and the saved answers" test -e "${CONFIG_FILE}"
 
 t_finish
