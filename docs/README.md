@@ -26,7 +26,7 @@ docs/
 |--------|---------|---------------|
 | `push_to_pi.sh` | Deploy files to Pi via rsync, with a drift check before and after | [Host Scripts](host/README.md#push_to_pish) |
 | `connect_to_pi.sh` | SSH connection with automated setup | [Host Scripts](host/README.md#connect_to_pish) |
-| `integrity-check.sh` | Pre-deployment validation (offline; `--urls` and `--drift` add network checks) | [Host Scripts](host/README.md#integrity-checksh) |
+| `integrity-check.sh` | Pre-deployment validation, container versions and unit tests (offline; `--urls` and `--drift` add network checks, `--skip-tests` leaves out the tests) | [Host Scripts](host/README.md#integrity-checksh) |
 | `drift_check.sh` | Library: does the Pi's copy of the scripts match the repo? | [Host Scripts](host/README.md#drift_checksh) |
 | `config_loader.sh` | Configuration management library | [Host Scripts](host/README.md#config_loadersh) |
 
@@ -37,11 +37,11 @@ docs/
 |--------|---------|---------------|
 | `setup.sh` | Complete installation: Pi-hole, monitoring stack and security stack | [Pi Scripts](pi/README.md#setupsh) |
 | `status.sh` | System health and diagnostics, including the security stack | [Pi Scripts](pi/README.md#statussh) |
-| `pi-audit.sh` | Read-only audit of the security services, Fing agent and Bridge (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
-| `update.sh` | Update all installed services | [Pi Scripts](pi/README.md#updatesh) |
+| `pi-audit.sh` | Read-only audit of the security services, Fing agent, Bridge and system hardening (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
+| `update.sh` | Update all installed services; brings an older install forward to the pinned images | [Pi Scripts](pi/README.md#updatesh) |
 | `remove.sh` | Plan-based removal; removing the monitoring stack removes the security services | [Pi Scripts](pi/README.md#removesh) |
 
-The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack).
+The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How every image is pinned from one list, and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening).
 
 ---
 
@@ -61,11 +61,13 @@ The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are des
 #### Installing Pi-hole System
 - [Pi Scripts: setup.sh](pi/README.md#setupsh)
 - [Pi Scripts: Security Stack](pi/README.md#security-stack)
+- [Pi Scripts: System Hardening](pi/README.md#system-hardening)
 
 #### Monitoring and Maintenance
 - [Pi Scripts: status.sh](pi/README.md#statussh)
 - [Pi Scripts: pi-audit.sh](pi/README.md#pi-auditsh)
 - [Pi Scripts: update.sh](pi/README.md#updatesh)
+- [Pi Scripts: Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration) (bumping a version, the Unbound move and its rollback)
 
 #### Troubleshooting Issues
 - [Host Scripts: integrity-check.sh](host/README.md#integrity-checksh)
@@ -120,9 +122,11 @@ Each script documentation includes:
 
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
-| Host | 5 scripts | ~4,400 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 6 lib | ~11,800 lines | [Detailed docs](pi/README.md) |
-| **Total** | **16 components** | **~16,200 lines** | **Complete coverage** |
+| Host | 5 scripts | ~5,000 lines | [Detailed docs](host/README.md) |
+| Pi | 5 main + 9 lib | ~16,000 lines | [Detailed docs](pi/README.md) |
+| **Total** | **19 components** | **~21,100 lines** | **Complete coverage** |
+
+The unit tests in `tests/` (nine suites, a shared harness and compose fixtures) are not counted: they are documented under [integrity-check.sh](host/README.md#integrity-checksh).
 
 ---
 

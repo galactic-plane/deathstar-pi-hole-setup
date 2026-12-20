@@ -1,0 +1,53 @@
+# Ansible managed
+---
+networks:
+  back-tier:
+    name: internet-monitoring-back-tier
+    external: true
+
+
+# More info at https://github.com/pi-hole/docker-pi-hole/ and https://docs.pi-hole.net/
+services:
+  pihole:
+    container_name: pihole
+    image: pihole/pihole:latest
+    restart: unless-stopped
+    hostname: 'pihole'
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "67:67/udp"
+      - "80:80/tcp"
+      - "443:443/tcp"
+    environment:
+      TZ: 'Etc/UTC'
+      FTLCONF_webserver_api_password: 'PLACEHOLDER'
+      FTLCONF_dns_reply_host_IPv4: '192.0.2.10'
+      FTLCONF_dns_listeningMode: 'SINGLE'
+      FTLCONF_dns_interface: 'eth0'
+    networks:
+      - back-tier
+    dns:
+      - 127.0.0.1
+      - 8.8.8.8
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - './etc-pihole/:/etc/pihole/'
+      - './etc-dnsmasq.d/:/etc/dnsmasq.d/'
+    cap_add:
+      - NET_ADMIN
+
+  pihole-exporter:
+    container_name: pihole-exporter
+    image: ekofr/pihole-exporter:latest
+    restart: unless-stopped
+    hostname: 'pihole-exporter'
+    networks:
+      - back-tier
+    ports:
+      - "9617:9617"
+    environment:
+      PIHOLE_HOSTNAME: 'pihole'
+      PIHOLE_PASSWORD: 'PLACEHOLDER'
+      INTERVAL: '30s'
+      PORT: 9617

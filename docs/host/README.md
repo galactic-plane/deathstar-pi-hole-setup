@@ -10,7 +10,7 @@ This directory documents all scripts designed to run on your **development/host 
 |--------|---------|------------|----------|
 | [`push_to_pi.sh`](#push_to_pish) | Deploy files to Pi via rsync, with a drift check before and after | Moderate | 2-5 minutes |
 | [`connect_to_pi.sh`](#connect_to_pish) | SSH connection with setup | Simple | 30 seconds |
-| [`integrity-check.sh`](#integrity-checksh) | Pre-deployment validation (offline; optional Pi and package checks) | High | 1-3 minutes |
+| [`integrity-check.sh`](#integrity-checksh) | Pre-deployment validation, container versions and the unit tests (offline; optional Pi and package checks) | High | 1-4 minutes |
 | [`drift_check.sh`](#drift_checksh) | Drift-check library used by `push_to_pi.sh` and `integrity-check.sh` | Library | N/A |
 | [`config_loader.sh`](#config_loadersh) | Configuration library | Library | N/A |
 
@@ -236,30 +236,44 @@ Intelligent SSH connection script that provides seamless access to your Raspberr
 ## integrity-check.sh
 
 ### Purpose
-Pre-deployment validation for the whole repository. It checks the shell scripts for syntax and structure problems, runs ShellCheck with the same options as the VS Code extension, and validates what the Pi setup installs and what `push_to_pi.sh` deploys: the shipped Unbound and compose configuration, the secret-file rules and the deploy set. It runs **offline and read-only** by default; two optional flags add network checks (still read-only).
+Pre-deployment validation for the whole repository. It checks the shell scripts for syntax and structure problems, runs ShellCheck with the same options as the VS Code extension, and validates what the Pi setup installs and what `push_to_pi.sh` deploys: the shipped Unbound and compose configuration, the pinned container versions, the secret-file rules and the deploy set. It also runs the unit tests in `tests/`. It runs **offline and read-only** by default (the tests work in their own scratch directories); two optional flags add network checks (still read-only).
 
 ### What It Does Exactly
 1. **Script structure validation**
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
    - Syntax check of every script (`bash -n`)
-   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the four Pi scripts, `pi-audit.sh`, `lib/security_stack.sh`, `lib/stack_hardening.sh` and the ntopng `entrypoint.sh`
+   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the four Pi scripts, `pi-audit.sh`, the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`
 
 2. **ShellCheck integration**
    - `shellcheck --check-sourced --enable=all --severity=style`, the options of the VS Code ShellCheck extension
-   - Reports counts by severity and examples for each script
+   - Reports counts by severity and examples for each script. The recursive scan covers every `*.sh` in the repository, `tests/` included
 
 3. **Security stack configuration** (category *Security Stack*)
-   - The shipped Unbound config has `tcp-idle-timeout: 120000` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
-   - It passes `unbound-checkconf` (skipped with a warning when Unbound is not installed on the host)
+   - The shipped Unbound config is `unbound/custom.conf.d/deathstar.conf`: it listens on 5335, carries only our settings, and has `tcp-idle-timeout` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
+   - It passes `unbound-checkconf`, through the pinned image (the same mounts a recreate loads) when Docker is usable, otherwise through the host's `unbound-checkconf` against a wrapper config; skipped with a warning when neither exists
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it
    - No private key or key file (`fing_api_key`, `*.key`, `*.pem`, or a `BEGIN ... PRIVATE KEY` block) is among the files git would add. File contents are never printed.
+   - No personal email address or real network address is in the repository (the Pi's tailnet address that the template already exposes, in the files that name it, is the one allowed exception)
+   - No script writes a sudoers rule or passes a password to `sudo`, and none creates a firewall rule for port 3000 (`tests/` is excluded: its fixtures contain that text on purpose)
 
-4. **Deploy set and drift logic** (category *Deploy Set*)
+4. **Container versions** (category *Container Versions*)
+   - The tags in `docker-compose.security.yml` match the one version list, `DS_STACK_IMAGES` in `lib/stack_versions.sh`. The template is static YAML, so this test is what stops the two from drifting; it names the line that is out of step
+   - No `:latest` tag for a service in the version table (the digest-pinned speedtest exporter and the Fing agent are the named exceptions)
+   - Every image tag written anywhere in the repository (scripts and docs) is the pinned one
+   - The abandoned Unbound image (the one this repo replaced) is named only in the files the migration and rollback need
+   - Unbound's healthcheck is a `CMD` that runs `drill` (never `CMD-SHELL`: the image has no shell), and its arguments are in the order the image accepts (`-p 5335 @127.0.0.1`)
+   - Every template service has log limits (json-file, `max-size: "10m"`, `max-file: "3"`), written out per service because the renderer copies services, not a top-level anchor
+
+5. **Unit tests** (category *Unit Tests*)
+   - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed or timed-out suite fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
+   - `--skip-tests` leaves the category out (the suites add about half a minute)
+
+6. **Deploy set and drift logic** (category *Deploy Set*)
    - Lists what `push_to_pi.sh` deploys and compares it with `deployment.rsync.files_to_sync` and `validation.required_files` in `config.json` (a listed file that is not deployed is an error; a deployed file that is not listed is a warning)
    - Runs a self-test of the drift logic on a made-up comparison, including the ignore list that keeps secrets off the Pi
 
-5. **Optional network checks** (off by default)
+7. **Optional network checks** (off by default)
    - `--urls` - requests only the headers of the pinned ntopng packages to check that they can still be downloaded. A `.deb` committed under `stack/internet-monitoring/ntopng/` counts as shipped. Run it from a machine with internet access.
    - `--drift` - compares the scripts on the Pi with this repository over read-only SSH (see [Drift check](#drift-check)). It needs `DEATHSTAR_PI_HOST` and `DEATHSTAR_PI_USER` in `.env`; without them it only warns and makes no SSH connection.
 
@@ -278,8 +292,9 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **ShellCheck**: For comprehensive script analysis
   - Installation: `sudo apt install shellcheck` or `sudo dnf install ShellCheck`
   - Provides detailed syntax and security analysis
-- **`unbound-checkconf`** (package `unbound`) to validate the shipped Unbound config
-- **Docker with the Compose plugin** to render `docker-compose.security.yml`
+- **`unbound-checkconf`** (package `unbound`) to validate the shipped Unbound config when Docker cannot run the pinned image
+- **Docker with the Compose plugin** to render `docker-compose.security.yml`, and to run `unbound-checkconf` from the pinned `klutchell/unbound` image when that image is already present (the check never pulls it). A few unit tests that exercise Docker are skipped, with a warning, without it
+- **`python3`**: the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
 - **Python 3.6+** with `rich`: For enhanced visual output
 
@@ -297,7 +312,9 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | Trap Statement, Delimiter Matching, Function Boundary, Statement Integrity | No | Structural problems in the scripts |
 | Enhanced Syntax | No | `bash -n` on each script |
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` |
-| Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files |
+| Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
+| Container Versions | No | The template's tags against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where the migration needs it, Unbound's `CMD` healthcheck and `drill` order, log limits on every service |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, and the audit |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |
@@ -305,8 +322,14 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 ### Usage Examples
 
 ```bash
-# Full offline check
+# Full offline check (includes the unit tests in tests/, about half a minute)
 ./integrity-check.sh
+
+# The same checks without the unit tests
+./integrity-check.sh --skip-tests
+
+# Run one test suite on its own (a header per section, any failure, and a final "N passed, M failed" line)
+bash tests/migration-tests.sh
 
 # Also check that the pinned ntopng packages can still be downloaded
 ./integrity-check.sh --urls
@@ -537,6 +560,20 @@ Master configuration file containing all system settings:
 3. If the Pi's edit is worth keeping, copy it into this repository first. Otherwise push with `./push_to_pi.sh --force`; the Pi's copies are kept under `backups/` on the Pi
 4. The first push to a Pi that has no `MANIFEST.sha256` always asks once, because there is nothing to compare with
 
+### The Integrity Check Says the Template and the Version List Disagree
+**Issue**: *Container Versions* fails with "Compose template tags match the version list"
+**Solution**:
+1. `DS_STACK_IMAGES` in `deathstar-pi-hole-setup/lib/stack_versions.sh` is the one list of image versions. The compose template is static YAML, so its tag is written twice and this check keeps the two equal
+2. The failure names the template line that is out of step. Edit that `image:` line to the version in the list, or change the list if the list is what is wrong
+3. After a bump, the old tag can be added to `DS_RETIRED_IMAGES` in the same file so `./update.sh` recognises it as old and moves it forward
+
+### A Unit Test Suite Fails
+**Issue**: *Unit Tests* fails for one suite, for example `Unit tests: migration`
+**Solution**:
+1. Run that suite on its own: `bash tests/migration-tests.sh`. It prints the failing check (`FAIL: ...`) and a final `N passed, M failed` line
+2. The suites change nothing outside their own scratch directory and use fake system commands, so they are safe to run on any machine
+3. A suite that needs Docker or a tool this machine lacks names what it skipped and shows as a warning, not a failure
+
 ---
 
 ## Script Dependencies
@@ -548,6 +585,8 @@ graph TD
     C[integrity-check.sh] --> D[config_loader.sh]
     A --> J[drift_check.sh]
     C --> J
+    C --> T[tests/ suites]
+    C --> V[lib/stack_versions.sh]
     A --> E[config.json]
     B --> E[config.json]
     C --> E[config.json]
@@ -563,7 +602,7 @@ graph TD
 ## Best Practices
 
 ### Before Deployment
-1. **Always run integrity check**: `./integrity-check.sh` (add `--urls` before relying on a fresh ntopng build)
+1. **Always run integrity check**: `./integrity-check.sh` (add `--urls` before relying on a fresh ntopng build; `--skip-tests` leaves out the unit tests when you are only iterating on docs or config)
 2. **Verify network connectivity**: Ping your Pi first
 3. **Check for drift**: `./push_to_pi.sh --check-drift` shows whether somebody edited the Pi's scripts
 4. **Backup configurations**: Save current settings before changes

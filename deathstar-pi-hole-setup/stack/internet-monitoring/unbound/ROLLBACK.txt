@@ -1,78 +1,148 @@
 Unbound rollback notes
 ======================
 
-Config (live):   ~/internet-monitoring/unbound/unbound.conf
-Config (repo):   deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf
-Container:       internet-monitoring-unbound-1   (image mvance/unbound-rpi:1.22.0)
+Image:           klutchell/unbound:1.26.3 (maintained, multi-arch, distroless: there
+                 is NO shell in it, so "docker exec ... sh" cannot work. Every
+                 command below names the binary: drill, unbound-checkconf)
+Config (live):   ~/internet-monitoring/unbound/custom.conf.d/deathstar.conf
+Config (repo):   deathstar-pi-hole-setup/stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf
+Container:       internet-monitoring-unbound-1
 Listens on:      port 5335 inside Docker only (Docker network name "unbound"). It
                  publishes no host port: only containers on the same Docker
                  network, which means Pi-hole, can reach it. Test it from inside
                  its own container (see "Verify afterwards").
-Used by:         Pi-hole, as its only upstream resolver. A fresh install leaves
-                 Pi-hole's upstream unchanged until you switch it over (see the
-                 last section).
+Used by:         Pi-hole, as its only upstream resolver (unbound#5335). A fresh
+                 install leaves Pi-hole's upstream unchanged until you switch it
+                 over (see the last section).
 
-Current tuning (fixed 2026-12-07)
----------------------------------
-  tcp-idle-timeout: 120000     # MILLISECONDS (= 2 minutes)
+The image's own /etc/unbound/unbound.conf supplies the root hints, the DNSSEC
+trust anchor and the user and logging settings, and includes
+/etc/unbound/custom.conf.d/*.conf last. deathstar.conf carries only our
+settings. Nothing in it needs a root.hints file or a trust-anchor setup.
+
+Current tuning
+--------------
   incoming-num-tcp: 100
+  tcp-idle-timeout: the file says 300000, Unbound applies 120000 (2 minutes)
 
-The earlier value "tcp-idle-timeout: 300" was a units error: Unbound reads the
-number as milliseconds, so it meant 300 ms (not 300 seconds). It caused about
-900 TCP warnings a day. Never go back to 300.
-
-Unbound 1.22 caps tcp-idle-timeout at 120000 ms (2 minutes), so the file states
-the value that is applied. The live Pi's file says 300000 (5 minutes), which
-Unbound 1.22 clamps to the same 120000: the two behave identically. To see the
-applied value:
+tcp-idle-timeout is in MILLISECONDS and Unbound caps it at 120000, so the 300000
+in the file is applied as 120000, which is the value the audit wants. Read the
+applied value, not the file:
   docker exec internet-monitoring-unbound-1 \
-      unbound-checkconf -o tcp-idle-timeout /opt/unbound/etc/unbound/unbound.conf
+      unbound-checkconf -o tcp-idle-timeout /etc/unbound/unbound.conf
+An old file once said "300" (300 ms, not 300 seconds): about 900 TCP warnings a
+day. Never go back to it.
 
 Before changing the config
 --------------------------
   cd ~/internet-monitoring
-  cp unbound/unbound.conf unbound/unbound.conf.bak-$(date +%Y%m%d)
+  cp unbound/custom.conf.d/deathstar.conf unbound/deathstar.conf.bak-$(date +%Y%m%d)
 
-Validate a config, then restart
--------------------------------
-A throwaway container has no DNSSEC trust anchor yet (the image creates it when
-Unbound starts), so create one first. unbound-anchor exits 1 when it creates the
-file - that is normal, hence the ";" instead of "&&".
+Keep the backup next to the folder, not in it: Unbound reads every *.conf in
+custom.conf.d/, so a copy named *.conf in there would be loaded as well.
+
+Validate a config, then recreate
+--------------------------------
+The image has no shell, so the check runs the binary directly, against the real
+config path and with the same mounts a recreate would load:
 
   cd ~/internet-monitoring
-  docker compose run --rm --no-deps --entrypoint sh unbound -c \
-      'mkdir -p /opt/unbound/etc/unbound/var; unbound-anchor -a /opt/unbound/etc/unbound/var/root.key; unbound-checkconf /opt/unbound/etc/unbound/unbound.conf'
-  # "unbound-checkconf: no errors in ..." means it is safe to restart:
-  docker compose up -d --force-recreate unbound
+  docker compose run --rm --no-deps --entrypoint unbound-checkconf unbound \
+      /etc/unbound/unbound.conf
+  # "unbound-checkconf: no errors in /etc/unbound/unbound.conf" means it is safe:
+  docker compose up -d --force-recreate --no-deps unbound
+  docker restart pihole
 
-Recreate (not just "restart"): on a Pi set up from this repo the config is a
-single-file bind mount, and an editor that replaces the file leaves a running
-container looking at the old copy. The live Pi mounts the whole unbound/
-directory instead, where a restart would also pick the change up; recreating is
-correct for both. update.sh runs the same validation and, when the config is
-newer than the running container, recreates Unbound for you.
+Pi-hole looks the name "unbound" up once, when it starts, so restart it whenever
+Unbound is recreated. update.sh does all of this for you: it validates, and when
+a file in custom.conf.d/ is newer than the running container it recreates
+Unbound and tells you to restart Pi-hole if DNS stops answering.
 
-Roll back to a backup
----------------------
+Roll back to a backup of the settings
+-------------------------------------
   cd ~/internet-monitoring
-  ls unbound/unbound.conf.bak-*
-  cp unbound/unbound.conf.bak-YYYYMMDD unbound/unbound.conf
+  ls unbound/deathstar.conf.bak-*
+  cp unbound/deathstar.conf.bak-YYYYMMDD unbound/custom.conf.d/deathstar.conf
   # validate (command above), then:
-  docker compose up -d --force-recreate unbound
-
-Known good backups on the live Pi: unbound.conf.bak-20261207 and
-unbound.conf.bak-20261207b (the .bak files are git-ignored on purpose).
+  docker compose up -d --force-recreate --no-deps unbound
+  docker restart pihole
 
 Verify afterwards
 -----------------
 Unbound publishes no host port, so a "dig @127.0.0.1 -p 5335" from the Pi itself
-finds nothing. Ask it from inside its own container (the first command is the
-container's own healthcheck):
-  docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com
+finds nothing. Ask it from inside its own container. The port goes BEFORE the
+server (-p 5335 @127.0.0.1): this build's drill ignores the port when the server
+comes first and asks port 53, which is not Unbound. The first command is the
+container's own healthcheck:
+  docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com A
   docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 dnssec-failed.org   # SERVFAIL (DNSSEC works)
   docker exec internet-monitoring-unbound-1 drill -p 5335 -D @127.0.0.1 cloudflare.com | grep flags   # "ad" = validated
   docker logs --since 10m internet-monitoring-unbound-1 | grep -ci warning
-  ./status.sh                                           # Unbound checks pass
+  ./status.sh                                           # the Unbound checks pass
+
+Going back to the old image (mvance/unbound-rpi:1.22.0)
+-------------------------------------------------------
+Only for a Pi that was UPGRADED by update.sh and where the new resolver
+misbehaves. Everything it needs was kept on purpose and is still on the Pi:
+  - the old image (cleanup_docker never removes it):
+      docker image ls mvance/unbound-rpi
+  - the old settings, which nothing reads while the new image runs:
+      ~/internet-monitoring/unbound/unbound.conf
+  - the compose file as it was before the swap:
+      ~/internet-monitoring/docker-compose.yml.bak.<timestamp>
+      (docker-compose.override.yml.bak.<timestamp> when the override defined
+      Unbound). Use the newest backup that still names the old image: it is the
+      file as it was just before the swap, so it keeps every other change the
+      update made. The last line of this lists it:
+      grep -l 'image: mvance/unbound-rpi' ~/internet-monitoring/docker-compose*.yml.bak.*
+update.sh prints the whole rollback as one line at the end of the swap, with the
+real backup name. If it already rolled itself back ("the old resolver runs
+again"), there is nothing to do.
+
+  cd ~/internet-monitoring
+  # 1. Put the old definition back. This is your exact old file:
+  cp -p docker-compose.yml.bak.<timestamp> docker-compose.yml
+  # 2. Check the old settings with the old image (it has a shell). The old image
+  #    creates its DNSSEC trust anchor when it starts, so make one first.
+  #    unbound-anchor exits 1 when it creates the file - that is normal.
+  docker compose run --rm --no-deps --entrypoint sh unbound -c \
+      'mkdir -p /opt/unbound/etc/unbound/var; unbound-anchor -a /opt/unbound/etc/unbound/var/root.key; unbound-checkconf /opt/unbound/etc/unbound/unbound.conf'
+  # 3. Recreate Unbound, then restart Pi-hole so it finds the new container:
+  docker compose up -d --force-recreate --no-deps unbound
+  docker restart pihole
+  # 4. Verify (the commands above work for either image).
+
+With no compose backup, put this service definition back by hand (keep the same
+logging lines the other services use) and use the steps above from 2:
+
+  unbound:
+    image: mvance/unbound-rpi:1.22.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+    # The image's own check queries port 53; Unbound listens on 5335
+    healthcheck:
+      test: ["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - back-tier
+
+The old image has a shell, so a CMD-SHELL healthcheck is right for it; the new
+image has none, which is why its healthcheck is CMD. A Pi that was set up with the
+new image has neither the old image nor the old settings: there is nothing to go
+back to, so use the fallback below and fix the new resolver instead.
+
+If the old image is gone it has to be pulled again, and a Pi whose DNS is down
+cannot pull it: run the fallback below first, pull, then switch Pi-hole back.
+
+update.sh runs the swap again whenever the definition names the old image, so
+after a rollback either leave update.sh alone until you are ready or let it
+try again. Once the new resolver has proven itself you can free the space:
+  docker image rm mvance/unbound-rpi:1.22.0
 
 If Unbound cannot be fixed quickly
 ----------------------------------

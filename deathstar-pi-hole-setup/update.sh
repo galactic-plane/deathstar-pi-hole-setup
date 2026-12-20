@@ -52,6 +52,18 @@ else
     exit 1
 fi
 
+# Load the operating-system hardening (persistent journal, SSH, UFW upkeep,
+# Suricata cron jobs, Docker log defaults). Required: update.sh brings an
+# older install forward to the state setup.sh produces. It never changes
+# login behaviour and never touches Raspberry Pi Connect.
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/system_hardening.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/system_hardening.sh"
+else
+    echo "Error: lib/system_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+
 # Initialize logging for this script
 log_init "update"
 
@@ -469,10 +481,71 @@ update_monitoring_stack() {
         UPDATE_ATTENTION+=("Internet Monitoring: ${problems:-could not be updated} (check: cd ${dir} && docker compose ps)")
     fi
 
+    # The old resolver is never stopped before the new one is checked; when the
+    # move did not happen, the old one still answers and this says what to do
+    note_unbound_swap_outcome
+
     if ds_unbound_recreated_hint; then
         UPDATE_ATTENTION+=("Unbound was recreated - if DNS stops answering, run: docker restart pihole")
     fi
     return "${status}"
+}
+
+# Function to add an item to the closing list unless it is there already
+add_attention() {
+    local item
+    for item in "${UPDATE_ATTENTION[@]}"; do
+        [[ "${item}" == "$1" ]] && return 0
+    done
+    UPDATE_ATTENTION+=("$1")
+}
+
+# Function to turn the outcome of the checked Unbound move (ds_unbound_migrate)
+# into a follow-up item when the move did not happen
+note_unbound_swap_outcome() {
+    local dir="${CONFIG_DIR}/internet-monitoring"
+    # shellcheck disable=SC2154  # DS_UNBOUND_SWAP and DS_UNBOUND_IMAGE are defined in lib/security_stack.sh
+    case "${DS_UNBOUND_SWAP}" in
+        blocked | rolled-back)
+            add_attention "Unbound was NOT moved to ${DS_UNBOUND_IMAGE} and still runs its old image (details above; steps and rollback: ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        custom)
+            add_attention "Unbound's definition is not a known pattern, so it was left as it is (to use ${DS_UNBOUND_IMAGE}, see ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        *) ;;
+    esac
+}
+
+# Function to say, once, how many service definitions the hardening pass left
+# alone because they are not a known pattern (each one was reported as it was
+# met). Volumes and settings of your own are never guessed at.
+note_left_alone_definitions() {
+    # shellcheck disable=SC2154  # DS_HARDEN_LEFT_ALONE is defined in lib/stack_hardening.sh
+    if [[ "${DS_HARDEN_LEFT_ALONE:-0}" -gt 0 ]]; then
+        add_attention "${DS_HARDEN_LEFT_ALONE} compose service definition(s) match no known pattern and were left as they are (see the warnings above)"
+    fi
+}
+
+# Function to bring the system hardening forward: persistent journal, SSH X11
+# forwarding off, stale UFW rule for port 3000, ModemManager, diagnostic tools,
+# Docker's log defaults and the Suricata cron jobs. Never asks anything, never
+# changes login behaviour (console autologin) and never enables or disables
+# Raspberry Pi Connect - ./pi-audit.sh reports both.
+apply_system_hardening() {
+    local problem
+    print_status "🛡️  Bringing the system hardening up to date..."
+    if ds_sys_apply_update; then
+        print_success "✅ System hardening is up to date"
+    else
+        # shellcheck disable=SC2154  # DS_SYS_PROBLEMS is defined in lib/system_hardening.sh
+        for problem in "${DS_SYS_PROBLEMS[@]}"; do
+            UPDATE_ATTENTION+=("System hardening: ${problem}")
+        done
+        if [[ ${#DS_SYS_PROBLEMS[@]} -eq 0 ]]; then
+            UPDATE_ATTENTION+=("System hardening: a step failed (see above)")
+        fi
+        print_warning "⚠️ Some system hardening steps need attention (see above)"
+    fi
 }
 
 # Function to refresh Pi-hole's blocklists (gravity)
@@ -530,10 +603,12 @@ cleanup_docker() {
     # are kept - including the locally built ntopng image. That image is in no
     # registry, so it cannot be pulled back, but it can be rebuilt from its
     # Dockerfile (docker compose build ntopng in ~/internet-monitoring, which
-    # the monitoring update above does on every run). (docker system prune
-    # would also delete any stopped containers and unused networks, including
-    # ones you stopped on purpose.)
-    if docker image prune --all -f; then
+    # the monitoring update above does on every run). The image a rollback of
+    # Unbound needs is kept as well (ds_prune_unused_images): with DNS down the
+    # Pi could not pull it again. (docker system prune would also delete any
+    # stopped containers and unused networks, including ones you stopped on
+    # purpose.)
+    if ds_prune_unused_images; then
         print_success "✅ Cleaned up unused Docker images"
     else
         print_warning "⚠️ Some Docker cleanup operations may have failed"
@@ -672,6 +747,18 @@ update_via_playbook() {
         if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
             ds_lock_internet_pi_pihole
         fi
+
+        # The playbook replaces docker-compose.yml with the file it renders from
+        # its own template. An Unbound that the current file declares by hand is
+        # moved to the pinned image FIRST - the checked way, while a definition
+        # to roll back to still exists - and a copy of the file is kept.
+        if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
+            ds_backup_monitoring_base || print_warning "⚠️ Could not copy ${CONFIG_DIR}/internet-monitoring/docker-compose.yml before the playbook"
+            # shellcheck disable=SC2034  # filled and read inside lib/security_stack.sh
+            DS_SECURITY_PROBLEMS=()
+            ds_unbound_migrate || print_warning "⚠️ Unbound was not moved to ${DS_UNBOUND_IMAGE} (see above); the playbook does not change Unbound"
+            note_unbound_swap_outcome
+        fi
         
         # The playbook rewrites the monitoring docker-compose.yml and starts
         # it with "build: never". Set the security services' override aside
@@ -687,6 +774,7 @@ update_via_playbook() {
             # The playbook re-renders Grafana and Shelly files (with default
             # passwords and 0644 permissions) - clean them up again
             ds_apply_stack_hardening --wait || print_warning "⚠️ Some hardening steps need attention (see above)"
+            note_left_alone_definitions
             restore_security_override
             return 0
         else
@@ -906,6 +994,11 @@ main() {
     
     echo
     
+    # The operating-system side of the hardening (see apply_system_hardening).
+    # Independent of the update method, and quick when everything is in place.
+    apply_system_hardening
+    echo
+    
     if [[ "${UPDATE_METHOD}" == "docker" ]]; then
         # Docker Compose update method
         print_status "🐳 Using Docker Compose update method"
@@ -916,10 +1009,14 @@ main() {
         
         # Keep passwords out of config files and Pi-hole hardened before the
         # containers are recreated (safe to run every time; --no-restart
-        # because update_service recreates the containers anyway)
+        # because update_service recreates the containers anyway). The same
+        # pass brings the compose files' known-old definitions forward (pinned
+        # images, log limits, contained exporter ports); a definition it does
+        # not recognise is reported and left alone.
         if ! ds_apply_stack_hardening --no-restart; then
             print_warning "⚠️ Some hardening steps need attention (see above) - continuing with the update"
         fi
+        note_left_alone_definitions
         echo
         
         # Update Pi-hole
@@ -1103,19 +1200,19 @@ main() {
     echo -e "${BLUE}📊 Updated Components:${NC}"
     echo -e "  • System packages (apt update/upgrade)"
     echo -e "  • Ansible (latest version, in its virtual environment)"
+    echo -e "  • System hardening (persistent journal, SSH, UFW upkeep, Suricata cron jobs, Docker log defaults)"
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         echo -e "  • Raspberry Pi 5 optimizations verified"
     fi
     if [[ "${UPDATE_METHOD}" == "docker" ]]; then
         if [[ "${PIHOLE_INSTALLED}" == "true" ]]; then
-            echo -e "  • Pi-hole (latest Docker images)"
+            echo -e "  • Pi-hole (pinned Docker image from lib/stack_versions.sh)"
             echo -e "  • Pi-hole blocklists (gravity)"
         fi
         if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
-            echo -e "  • Grafana (latest Docker images)"
-            echo -e "  • Prometheus (latest Docker images)"
-            echo -e "  • Internet monitoring exporters"
-            echo -e "  • Unbound, Suricata, Alertmanager and ntfy (latest Docker images)"
+            echo -e "  • Grafana and Prometheus (pinned Docker images)"
+            echo -e "  • Internet monitoring exporters (pinned, ports contained, log limits)"
+            echo -e "  • Unbound, Suricata, Alertmanager and ntfy (pinned Docker images)"
             echo -e "  • ntopng (rebuilt locally - it is never pulled)"
         fi
         if [[ "${SHELLY_INSTALLED}" == "true" ]]; then
@@ -1131,7 +1228,7 @@ main() {
         echo -e "  • PADD (Pi-hole Admin Dashboard Display)"
     else
         echo -e "  • Complete system refresh via Ansible"
-        echo -e "  • All components updated to latest versions"
+        echo -e "  • Components refreshed (the security services and exporters stay on their pinned images)"
         echo -e "  • Configuration files refreshed"
         echo -e "  • internet-pi repository updated"
         if [[ "${MONITORING_INSTALLED}" == "true" ]]; then

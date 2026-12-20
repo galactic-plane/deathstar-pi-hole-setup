@@ -1,0 +1,213 @@
+# Fixture: the live Pi's ~/internet-monitoring/docker-compose.yml as it runs
+# after the 2026-12-19 upgrades. All ten monitoring services are defined here
+# by hand and there is no docker-compose.override.yml. The migration must
+# recognise this file as already current and change nothing.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+volumes:
+  prometheus_data: {}
+  grafana_data: {}
+  ntopng_data: {}
+  alertmanager_data: {}
+  ntfy_data: {}
+  unbound_data: {}
+
+networks:
+  front-tier:
+    name: internet-monitoring-front-tier
+  back-tier:
+    name: internet-monitoring-back-tier
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./prometheus/:/etc/prometheus/
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=90d'
+    ports:
+      - 9090:9090
+    links:
+      - ping:ping
+      - speedtest:speedtest
+    networks:
+      - back-tier
+    logging: *logging
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/:/etc/grafana/provisioning/
+    ports:
+      - 3030:3000
+    env_file:
+      - ./grafana/config.monitoring
+    networks:
+      - back-tier
+      - front-tier
+    depends_on:
+      - prometheus
+    logging: *logging
+
+  ping:
+    image: prom/blackbox-exporter:v0.30.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./blackbox/config:/config
+    expose:
+      - 9115
+    tty: true
+    stdin_open: true
+    command:
+      - '--config.file=/config/blackbox.yml'
+    networks:
+      - back-tier
+    logging: *logging
+
+  speedtest:
+    image: miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed
+    restart: always
+    healthcheck:
+      test: "wget --no-verbose --tries=1 --spider http://0.0.0.0:9798/"
+      timeout: 10s
+    expose:
+      - 9798
+    networks:
+      - back-tier
+    logging: *logging
+
+  nodeexp:
+    image: prom/node-exporter:v1.13.1
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro,rslave
+    ports:
+      - "127.0.0.1:9100:9100"
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|rootfs/var/lib/docker/.+)($$|/)'
+    networks:
+      - back-tier
+    logging: *logging
+
+  unbound:
+    image: klutchell/unbound:1.26.3
+    restart: always
+    healthcheck:
+      test: ["CMD", "drill", "-p", "5335", "@127.0.0.1", "cloudflare.com", "A"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./unbound/custom.conf.d:/etc/unbound/custom.conf.d:ro
+    logging: *logging
+    networks:
+      - back-tier
+
+  suricata:
+    image: jasonish/suricata:8.0.9
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    command: ["-i", "${DS_CAPTURE_IFACE:-eth0}"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./suricata/etc:/etc/suricata
+      - ./suricata/lib:/var/lib/suricata
+      - ./suricata/log:/var/log/suricata
+    tmpfs:
+      - /var/run/suricata
+    logging: *logging
+
+  ntopng:
+    build:
+      context: ./ntopng
+      dockerfile: Dockerfile
+    image: ntopng-arm64:7.1
+    pull_policy: never
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    command:
+      - "-i"
+      - "${DS_CAPTURE_IFACE:-eth0}"
+      - "-w"
+      - "127.0.0.1:3000"
+      - "-d"
+      - "/var/lib/ntopng"
+      - "--dont-change-user"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ntopng_data:/var/lib/ntopng
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging: *logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: always
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging: *logging
+    networks:
+      - back-tier
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.4
+    restart: always
+    command: ["serve"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
+      - ntfy_data:/var/cache/ntfy
+    ports:
+      - "${NTFY_BIND_ADDRESS:-127.0.0.1}:8085:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://127.0.0.1:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    logging: *logging
+    networks:
+      - back-tier

@@ -454,7 +454,7 @@ generate_removal_config() {
         "rpi_connect": {
           "enabled": false,
           "description": "RPI Connect console configuration",
-          "details": "Restores rpi-connect and removes rpi-connect-lite if installed"
+          "details": "Only if setup installed it (opt-in): removes rpi-connect-lite and restores a rpi-connect that was there before"
         },
         "pi5_optimizations": {
           "enabled": false,
@@ -1273,6 +1273,72 @@ remove_service() {
     fi
 }
 
+# setup.sh and update.sh install two cron jobs for Suricata, each under a
+# "# deathstar-pi-hole-setup: Suricata ..." marker comment, and both run from
+# the monitoring directory. Once that directory is gone they would fail every
+# night and mail the failure to the local mailbox. Only a marker followed by a
+# job that runs from that directory is removed (after the crontab is saved);
+# every other line stays, and a job of the user's own that still names the
+# directory is reported.
+remove_suricata_cron_jobs() {
+    local dir="$1"
+    local marker="# deathstar-pi-hole-setup: Suricata"
+    local text errfile err backup i n next removed=0 stale=0 rc=0
+    local -a lines=() keep=()
+
+    command -v crontab >/dev/null 2>&1 || return 0
+    errfile="$(mktemp)" || return 0
+    text="$(crontab -l 2>"${errfile}")" || rc=$?
+    err="$(<"${errfile}")"
+    rm -f "${errfile}"
+    if [[ "${rc}" -ne 0 ]]; then
+        # Only "no crontab for <user>" means there is nothing to remove. Any other failure
+        # says nothing about the crontab, and "crontab -" would replace it.
+        if [[ "${err,,}" != *"no crontab for"* ]]; then
+            print_warning "⚠️ Could not read your crontab, so the Suricata cron jobs were left in place"
+            print_status "💡 Remove the lines under '${marker} ...' yourself with: crontab -e"
+        fi
+        return 0
+    fi
+    [[ -n "${text}" ]] || return 0
+
+    mapfile -t lines <<<"${text}"
+    n="${#lines[@]}"
+    for ((i = 0; i < n; i++)); do
+        next="${lines[i + 1]:-}"
+        if [[ "${lines[i]}" == "${marker}"* && "${next}" != "#"* && \
+              ( "${next}" == *"cd '${dir}'"* || "${next}" == *"'${dir}/suricata/rotate-suricata-logs.sh'"* ) ]]; then
+            removed=$((removed + 1))
+            i=$((i + 1))
+            continue
+        fi
+        keep+=("${lines[i]}")
+        if [[ "${lines[i]}" != "#"* && "${lines[i]}" == *"${MONITORING_PROJECT}"* ]]; then
+            stale=$((stale + 1))
+        fi
+    done
+
+    if [[ "${stale}" -gt 0 ]]; then
+        print_warning "⚠️ ${stale} other cron job(s) mention ${MONITORING_PROJECT} and may fail now that ${dir} is gone: crontab -e"
+    fi
+    [[ "${removed}" -gt 0 ]] || return 0
+
+    backup="${DS_BACKUP_DIR:-${HOME}/.deathstar-backups}/crontab.$(date +%Y%m%d-%H%M%S)"
+    if ! mkdir -p "$(dirname "${backup}")" || ! (umask 077; printf '%s\n' "${text}" >"${backup}"); then
+        print_warning "⚠️ Could not save your crontab first, so the Suricata cron jobs were left in place: crontab -e"
+        return 0
+    fi
+    if [[ "${#keep[@]}" -eq 0 ]]; then
+        crontab -r
+    else
+        printf '%s\n' "${keep[@]}" | crontab -
+    fi || {
+        print_warning "⚠️ Could not remove the Suricata cron jobs (they point into ${dir}): crontab -e"
+        return 0
+    }
+    print_success "✅ Removed the ${removed} Suricata cron job(s) that setup added (the crontab before: ${backup})"
+}
+
 # Function to remove the internet-monitoring stack. Its compose project holds
 # the five security services next to Grafana and Prometheus, so
 # "docker compose down -v" removes all of them together with their volumes.
@@ -1293,6 +1359,11 @@ remove_monitoring_stack() {
     fi
 
     remove_service "${dir}" "Internet Monitoring (with ${SECURITY_SERVICES_TEXT})"
+
+    # The Suricata cron jobs run from that directory: only when it is really gone do they have no use
+    if [[ ! -e "${dir}" ]]; then
+        remove_suricata_cron_jobs "${dir}"
+    fi
 
     # "down" errors are not shown above, so check that nothing of the project is left
     if ! command -v docker >/dev/null 2>&1; then
@@ -1505,25 +1576,55 @@ remove_pi5_optimizations() {
     fi
 }
 
+# Function to read one fact (KEY=value) that setup.sh recorded in its state file.
+# Prints the last value recorded for the key, or the default when there is none.
+read_setup_fact() {
+    local key="$1"
+    local default="$2"
+    local state_file="${DS_STATE_FILE:-${HOME}/.deathstar_setup_state}"
+    local line=""
+    local value=""
+
+    if [[ -f "${state_file}" ]]; then
+        line=$(grep "^${key}=" "${state_file}" 2>/dev/null) || line=""
+        # the last line wins when a key was recorded more than once
+        line="${line##*$'\n'}"
+        value="${line#*=}"
+    fi
+    if [[ -z "${value}" ]]; then
+        value="${default}"
+    fi
+    echo "${value}"
+}
+
 # Function to restore RPI Connect configuration
 restore_rpi_connect() {
     print_status "🔄 Restoring RPI Connect configuration..."
     
-    # Get original installation status from state file
-    local state_file="${DS_STATE_FILE:-${HOME}/.deathstar_setup_state}"
-    local originally_installed="false"
-    
-    if [[ -f "${state_file}" ]]; then
-        local grep_output2
-        grep_output2=$(grep "^RPI_CONNECT_ORIGINALLY_INSTALLED=" "${state_file}" 2>/dev/null) || grep_output2=""
-        originally_installed=$(echo "${grep_output2}" | cut -d'=' -f2-)
-        [[ -z "${originally_installed}" ]] && originally_installed="false"
+    # What setup recorded: whether Connect was asked for, and what was installed before.
+    # "legacy" is a state file from before Connect became opt-in: it gets the old behaviour.
+    local opted_in
+    local originally_installed
+    local lite_originally_installed
+    opted_in=$(read_setup_fact "RPI_CONNECT_OPT_IN" "legacy")
+    originally_installed=$(read_setup_fact "RPI_CONNECT_ORIGINALLY_INSTALLED" "false")
+    lite_originally_installed=$(read_setup_fact "RPI_CONNECT_LITE_ORIGINALLY_INSTALLED" "false")
+
+    # Raspberry Pi Connect is opt-in. Unless it was asked for, setup installed and
+    # enabled nothing, so there is nothing to restore - and whatever is there is the
+    # user's own choice to keep or turn off.
+    if [[ "${opted_in}" == "false" ]]; then
+        print_status "ℹ️  Setup did not change Raspberry Pi Connect (it is opt-in and was left off), so nothing is restored"
+        print_status "ℹ️  Check it with ./pi-audit.sh (rpi-connect status can say it is not running while its daemon is connected); turn it off with: rpi-connect off"
+        return 0
     fi
     
-    # Check if rpi-connect-lite is installed and remove it
+    # Check if rpi-connect-lite is installed and remove it (unless it was there before setup)
     local dpkg_output
     dpkg_output=$(dpkg -l) || true
-    if echo "${dpkg_output}" | grep -q "^ii.*rpi-connect-lite[[:space:]]"; then
+    if [[ "${lite_originally_installed}" == "true" ]]; then
+        print_status "ℹ️  rpi-connect-lite was installed before setup, leaving it in place"
+    elif echo "${dpkg_output}" | grep -q "^ii.*rpi-connect-lite[[:space:]]"; then
         print_status "📦 Found rpi-connect-lite package installed, removing..."
         if sudo apt remove -y rpi-connect-lite; then
             print_success "✅ Successfully removed rpi-connect-lite package"
@@ -1537,7 +1638,7 @@ restore_rpi_connect() {
     # Stop and disable rpi-connect-lite service if it exists
     local systemctl_output
     systemctl_output=$(systemctl list-unit-files) || true
-    if echo "${systemctl_output}" | grep -q "rpi-connect-lite\.service"; then
+    if [[ "${lite_originally_installed}" != "true" ]] && echo "${systemctl_output}" | grep -q "rpi-connect-lite\.service"; then
         print_status "🛑 Stopping and disabling rpi-connect-lite service..."
         sudo systemctl stop rpi-connect-lite.service 2>/dev/null || true
         sudo systemctl disable rpi-connect-lite.service 2>/dev/null || true
@@ -1592,7 +1693,9 @@ restore_rpi_connect() {
         fi
     else
         print_status "ℹ️  rpi-connect was not originally installed, skipping installation"
-        print_status "ℹ️  Only removing rpi-connect-lite as requested"
+        if [[ "${lite_originally_installed}" != "true" ]]; then
+            print_status "ℹ️  Only removing rpi-connect-lite as requested"
+        fi
     fi
     
     print_success "✅ RPI Connect configuration restored"

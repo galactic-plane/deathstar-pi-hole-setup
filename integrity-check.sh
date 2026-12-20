@@ -15,10 +15,16 @@
 #
 # 🧩 STACK, DEPLOY SET AND DRIFT CHECKS 🧩
 # Also validates what the Pi setup installs and what push_to_pi.sh deploys:
-# • The shipped Unbound config (tcp-idle-timeout in milliseconds, unbound-checkconf)
-#   and the security compose file (docker compose config); ntopng is built
-#   locally and never pulled
-# • No private key or key file anywhere in the repository
+# • The shipped Unbound settings (custom.conf.d/deathstar.conf: tcp-idle-timeout in
+#   milliseconds, unbound-checkconf) and the security compose file (docker compose
+#   config); ntopng is built locally and never pulled
+# • The container versions: the compose template's tags against the one list in
+#   lib/stack_versions.sh, no floating :latest tag for a pinned image, the
+#   abandoned Unbound image only in the rollback and migration code, a CMD (never
+#   CMD-SHELL) Unbound healthcheck, log limits on every template service
+# • No private key, key file, token, personal email or real network address
+#   anywhere in the repository, and no script that writes a sudoers rule
+# • The unit tests in tests/ (every tests/*-tests.sh; --skip-tests leaves them out)
 # • config.json's file lists against the real deploy set, and a self-test of the
 #   drift logic in drift_check.sh
 # • Optional read-only network checks: --urls (the pinned ntopng package URLs)
@@ -208,6 +214,8 @@ declare -A SCRIPT_STATUS=()
 # Network checks are off by default so a normal run stays offline (see --help)
 CHECK_NTOP_URLS="false"
 CHECK_PI_DRIFT="false"
+# The unit tests in tests/ run by default; --skip-tests leaves them out
+RUN_UNIT_TESTS="true"
 
 # Load scripts from configuration - with fallback
 declare -a SCRIPTS=()
@@ -1152,55 +1160,205 @@ end_category() {
 
 SECURITY_STACK_DIR="deathstar-pi-hole-setup/stack/internet-monitoring"
 
-# The shipped Unbound config: the two TCP values the Pi runs with, the unit of
-# the timeout written down, and unbound-checkconf
+#-------------------------------------------------------------------------------
+# The pinned container images: lib/stack_versions.sh is the one list
+#-------------------------------------------------------------------------------
+
+declare -A STACK_IMAGE=()
+declare -A STACK_BY_REPO=()
+STACK_VERSIONS_LOADED="false"
+
+# Reads the list once into STACK_IMAGE (service -> image) and STACK_BY_REPO (image
+# name without tag -> image). The library is sourced in a subshell, as check_ntop_urls
+# does with security_stack.sh, and only its data comes back
+load_stack_versions() {
+    local listing service image repo
+
+    if [[ "${STACK_VERSIONS_LOADED}" == "true" ]]; then
+        return 0
+    fi
+    if ! listing=$(
+        # shellcheck disable=SC1091
+        source "deathstar-pi-hole-setup/lib/stack_versions.sh" || exit 1
+        while IFS= read -r service; do
+            image=$(ds_stack_image "${service}") || exit 1
+            repo=$(ds_image_repo "${image}") || exit 1
+            printf '%s\t%s\t%s\n' "${service}" "${image}" "${repo}"
+        done < <(ds_stack_services || true)
+    ); then
+        return 1
+    fi
+    while IFS=$'\t' read -r service image repo; do
+        if [[ -n "${service}" ]]; then
+            STACK_IMAGE["${service}"]="${image}"
+            STACK_BY_REPO["${repo}"]="${image}"
+        fi
+    done <<<"${listing}"
+    STACK_VERSIONS_LOADED="true"
+    [[ ${#STACK_IMAGE[@]} -gt 0 ]]
+}
+
+# The image names of the list as one regular expression: a|b|c, dots escaped
+stack_repo_regex() {
+    local repo alt=""
+    for repo in "${!STACK_BY_REPO[@]}"; do
+        alt+="|${repo//./\\.}"
+    done
+    printf '%s\n' "${alt#|}"
+}
+
+# Prints "<service><TAB><line><TAB><image>" for every service of a compose file that has an
+# image: line. Quotes and a trailing comment are dropped
+compose_service_images() {
+    awk '
+        /^services:/ { in_services = 1; next }
+        /^[^[:space:]#]/ { in_services = 0 }
+        in_services && /^  [A-Za-z0-9_.-]+:[[:space:]]*(#.*)?$/ { service = $1; sub(/:$/, "", service); next }
+        in_services && service != "" && /^    image:/ {
+            image = $0
+            sub(/^    image:[[:space:]]*/, "", image)
+            sub(/[[:space:]]+#.*$/, "", image)
+            gsub(/["\047]/, "", image)
+            sub(/[[:space:]]+$/, "", image)
+            print service "\t" NR "\t" image
+        }
+    ' "$1"
+}
+
+# The service names of a compose file, one per line
+compose_service_names() {
+    awk '
+        /^services:/ { in_services = 1; next }
+        /^[^[:space:]#]/ { in_services = 0 }
+        in_services && /^  [A-Za-z0-9_.-]+:[[:space:]]*(#.*)?$/ { name = $1; sub(/:$/, "", name); print name }
+    ' "$1"
+}
+
+# One service of a compose file: from its key to the next service key
+compose_service_block() {
+    awk -v wanted="$2" '
+        /^[^[:space:]#]/ { in_service = 0 }
+        $0 ~ "^  " wanted ":[[:space:]]*(#.*)?$" { in_service = 1; next }
+        in_service && /^  [^ #]/ { exit }
+        in_service { print }
+    ' "$1"
+}
+
+# The files that ship, as an array: everything git would add except the tests (they hold the
+# old compose shapes on purpose) and this script (it names what it hunts for). Binary files
+# are left out
+declare -a SHIPPED_FILES=()
+load_shipped_files() {
+    local file
+
+    if [[ ${#SHIPPED_FILES[@]} -gt 0 ]]; then
+        return 0
+    fi
+    while IFS= read -r -d '' file; do
+        case "${file}" in
+            tests/* | integrity-check.sh) continue ;;
+            *) ;;
+        esac
+        if [[ -f "${file}" ]] && grep -qI . -- "${file}"; then
+            SHIPPED_FILES+=("${file}")
+        fi
+    done < <(list_repository_files || true)
+}
+
+# The shipped Unbound settings: custom.conf.d/deathstar.conf is mounted into the klutchell
+# image, whose own config supplies everything else. The two TCP values the Pi runs with, the
+# unit of the timeout written down, nothing the image owns, and unbound-checkconf
 check_unbound_config() {
-    local conf="${SECURITY_STACK_DIR}/unbound/unbound.conf"
-    local timeout_re='^[[:space:]]*tcp-idle-timeout:[[:space:]]*120000[[:space:]]*$'
-    local tcp_re='^[[:space:]]*incoming-num-tcp:[[:space:]]*100[[:space:]]*$'
-    local timeout_lines tcp_lines tmp_conf output
+    local dir="${SECURITY_STACK_DIR}/unbound/custom.conf.d"
+    local conf="${dir}/deathstar.conf"
+    local owned_re='^[[:space:]]*(root-hints|auto-trust-anchor-file|directory|username|chroot|pidfile):'
+    local lines value commented owned
 
     if [[ ! -f "${conf}" ]]; then
         category_check "Unbound config exists" "FAIL" "${conf} not found"
         return
     fi
 
-    timeout_lines=$(grep -E '^[[:space:]]*tcp-idle-timeout:' "${conf}" || true)
-    if [[ "${timeout_lines}" =~ ${timeout_re} ]]; then
-        category_check "Unbound tcp-idle-timeout is 120000" "PASS" "120000 ms = 2 minutes (the most Unbound 1.22 applies)"
+    lines=$(grep -E '^[[:space:]]*tcp-idle-timeout:' "${conf}" || true)
+    value=$(sed -E 's/^[[:space:]]*tcp-idle-timeout:[[:space:]]*//; s/[[:space:]]*(#.*)?$//' <<<"${lines}")
+    if [[ "${value}" =~ ^[0-9]+$ && "${value}" -ge 120000 ]]; then
+        category_check "Unbound tcp-idle-timeout is in milliseconds" "PASS" \
+            "${value} ms; Unbound caps it at 120000 (2 minutes), which is what the audit expects"
     else
-        category_check "Unbound tcp-idle-timeout is 120000" "FAIL" \
-            "Expected one 'tcp-idle-timeout: 120000' line (milliseconds; 300 would be 300 ms). Found: ${timeout_lines//$'\n'/; }"
+        category_check "Unbound tcp-idle-timeout is in milliseconds" "FAIL" \
+            "Expected one numeric tcp-idle-timeout of at least 120000 (milliseconds; 300 would be 300 ms). Found: ${lines//$'\n'/; }"
     fi
 
-    if grep -Eiq '^[[:space:]]*#.*tcp-idle-timeout.*milliseconds' "${conf}"; then
+    # The comment block right above the setting must name the unit
+    commented=$(awk '/^[[:space:]]*#/ { block = block " " $0; next } /^[[:space:]]*tcp-idle-timeout:/ { print tolower(block); exit } { block = "" }' "${conf}")
+    if [[ "${commented}" == *milliseconds* ]]; then
         category_check "Unbound tcp-idle-timeout unit is commented" "PASS" "The config says the value is in milliseconds"
     else
-        category_check "Unbound tcp-idle-timeout unit is commented" "FAIL" "Add a comment saying the value is in milliseconds"
+        category_check "Unbound tcp-idle-timeout unit is commented" "FAIL" "Add a comment above tcp-idle-timeout saying the value is in milliseconds"
     fi
 
-    tcp_lines=$(grep -E '^[[:space:]]*incoming-num-tcp:' "${conf}" || true)
-    if [[ "${tcp_lines}" =~ ${tcp_re} ]]; then
+    if [[ "$(grep -cE '^[[:space:]]*incoming-num-tcp:[[:space:]]*100[[:space:]]*$' "${conf}" || true)" -eq 1 ]]; then
         category_check "Unbound incoming-num-tcp is 100" "PASS" "100 buffers per thread"
     else
-        category_check "Unbound incoming-num-tcp is 100" "FAIL" "Expected one 'incoming-num-tcp: 100' line. Found: ${tcp_lines//$'\n'/; }"
+        category_check "Unbound incoming-num-tcp is 100" "FAIL" "Expected exactly one 'incoming-num-tcp: 100' line"
+    fi
+    if [[ "$(grep -cE '^[[:space:]]*port:[[:space:]]*5335[[:space:]]*$' "${conf}" || true)" -eq 1 ]]; then
+        category_check "Unbound listens on 5335" "PASS" "Pi-hole's upstream is unbound#5335"
+    else
+        category_check "Unbound listens on 5335" "FAIL" "Expected exactly one 'port: 5335' line: Pi-hole's upstream is unbound#5335"
     fi
 
+    owned=$(grep -nE "${owned_re}" "${conf}" || true)
+    if [[ -z "${owned}" ]]; then
+        category_check "Unbound config carries only our settings" "PASS" "Root hints, trust anchor, user and paths come from the image's own config"
+    else
+        category_check "Unbound config carries only our settings" "FAIL" "The image owns these settings: ${owned//$'\n'/; }"
+    fi
+
+    check_unbound_checkconf "${dir}"
+}
+
+# unbound-checkconf over the shipped folder: in the pinned image when it is already on this
+# machine (the real layout: /etc/unbound/unbound.conf includes custom.conf.d/), otherwise with
+# the host's own tool and a wrapper config that includes the same folder
+check_unbound_checkconf() {
+    local dir
+    local name="Unbound config passes unbound-checkconf"
+    local image output rc tmp_conf
+
+    dir="$(cd "$1" && pwd)"
+    load_stack_versions || true
+    image="${STACK_IMAGE[unbound]:-}"
+    if [[ -n "${image}" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "${image}" >/dev/null 2>&1; then
+        rc=0
+        output=$(timeout 60 docker run --rm --pull=never --network none --entrypoint unbound-checkconf \
+            -v "${dir}:/etc/unbound/custom.conf.d:ro" "${image}" /etc/unbound/unbound.conf 2>&1) || rc=$?
+        case "${rc}" in
+            0)
+                category_check "${name}" "PASS" "No errors (checked in ${image}, as a recreate would load it)"
+                return
+                ;;
+            1)
+                category_check "${name}" "FAIL" "${output//$'\n'/ }"
+                return
+                ;;
+            *) ;; # Docker could not run it: fall back to the host's tool
+        esac
+    fi
     if ! command -v unbound-checkconf >/dev/null 2>&1; then
-        category_check "Unbound config passes unbound-checkconf" "WARN" "unbound-checkconf is not installed - skipped (package: unbound)"
+        category_check "${name}" "WARN" "Neither ${image:-the Unbound image} nor unbound-checkconf is available here - skipped"
         return
     fi
     if ! tmp_conf=$(mktemp "${TMPDIR:-/tmp}/unbound-check.XXXXXX"); then
-        category_check "Unbound config passes unbound-checkconf" "WARN" "Could not create a temporary file - skipped"
+        category_check "${name}" "WARN" "Could not create a temporary file - skipped"
         return
     fi
-    # The image's own paths (chroot, pid file, trust anchor, root hints) do not exist here
-    grep -Ev '^[[:space:]]*(username|chroot|directory|auto-trust-anchor-file|pidfile|logfile|root-hints):' "${conf}" >"${tmp_conf}" || true
+    # The image's own paths (user, chroot, directory) do not exist here
+    printf 'server:\n    username: ""\n    chroot: ""\n    directory: ""\ninclude-toplevel: "%s/*.conf"\n' "${dir}" >"${tmp_conf}"
     if output=$(unbound-checkconf "${tmp_conf}" 2>&1); then
-        category_check "Unbound config passes unbound-checkconf" "PASS" "No errors"
+        category_check "${name}" "PASS" "No errors (checked with the host's unbound-checkconf)"
     else
-        output="${output//${tmp_conf}/unbound.conf}"
-        category_check "Unbound config passes unbound-checkconf" "FAIL" "${output//$'\n'/ }"
+        category_check "${name}" "FAIL" "${output//${tmp_conf}/unbound.conf}"
     fi
     rm -f "${tmp_conf}"
 }
@@ -1218,6 +1376,10 @@ check_security_compose() {
     fi
     if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
         category_check "${name}" "WARN" "docker compose is not installed - skipped"
+        return
+    fi
+    if ! output=$(docker compose -f "${compose}" config -q 2>&1); then
+        category_check "${name}" "FAIL" "${output//$'\n'/ }"
         return
     fi
     if ! output=$(docker compose -f "${compose}" config --services 2>&1); then
@@ -1261,17 +1423,27 @@ check_ntopng_local_build() {
 
 # Every file git would add (tracked, or new and not ignored), NUL separated
 list_repository_files() {
+    local file
     if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         git ls-files -z --cached --others --exclude-standard
     else
-        find . -type f -not -path './.git/*' -print0
+        # Without a usable git (not installed, or another user's checkout) the paths lose their ./
+        # so that the callers see the same names either way
+        while IFS= read -r -d '' file; do
+            printf '%s\0' "${file#./}"
+        done < <(find . -type f -not -path './.git' -not -path './.git/*' -print0 || true)
     fi
 }
 
-# No Fing API key, Bridge CA key or other private key may be committed
+# No private key, key file, token, credential, host key or Tailscale state may be committed, and
+# no password may be written into a file as a literal value
 check_no_secret_files() {
-    local key_re='-----BEGIN [A-Z ]*PRIVATE KEY-----'
-    local file flagged="" scanned=0
+    local key_re='-----BEGIN ([A-Z ]*PRIVATE KEY|CERTIFICATE)-----'
+    local token_re='tskey-[A-Za-z0-9-]{16,}|tk_[a-z0-9]{29}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}'
+    token_re+='|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|[Bb]earer[[:space:]]+[A-Za-z0-9._~+/-]{20,}'
+    local secret_re='(PASSWORD|PASSWD|SECRET|API_?KEY|PASSPHRASE|TOKEN)[A-Za-z0-9_]*["'\'']?[[:space:]]*[=:][[:space:]]*["'\'']?[A-Za-z0-9+/_.!@#%^&*-]{8,}'
+    local placeholder_re='placeholder|changeme|change-me|change_me|example|your[-_]|xxxx|redacted'
+    local file hit flagged="" scanned=0
 
     while IFS= read -r -d '' file; do
         if [[ ! -f "${file}" ]]; then
@@ -1279,22 +1451,486 @@ check_no_secret_files() {
         fi
         scanned=$((scanned + 1))
         case "${file##*/}" in
-            "fing_api_key" | *.key | *.pem)
+            "fing_api_key" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
+                flagged+=" ${file}"
+                continue
+                ;;
+            ssh_host_* | id_rsa* | id_ed25519* | id_ecdsa* | tailscaled.state | authorized_keys | *passkey* | *credential*)
                 flagged+=" ${file}"
                 continue
                 ;;
             *) ;;
         esac
-        if grep -qIE -e "${key_re}" -- "${file}"; then
+        if grep -qIE -e "${key_re}" -e "${token_re}" -- "${file}"; then
+            flagged+=" ${file}"
+            continue
+        fi
+        hit=$(grep -IE -e "${secret_re}" -- "${file}" | grep -Eiv -e "${placeholder_re}" || true)
+        if [[ -n "${hit}" ]]; then
             flagged+=" ${file}"
         fi
     done < <(list_repository_files || true)
 
     if [[ -z "${flagged}" ]]; then
-        category_check "No private keys or key files in the repository" "PASS" "Scanned ${scanned} files"
+        category_check "No secrets, keys or credential files in the repository" "PASS" \
+            "Scanned ${scanned} files for key files, private keys, tokens and literal passwords"
     else
-        category_check "No private keys or key files in the repository" "FAIL" "Remove:${flagged}"
+        category_check "No secrets, keys or credential files in the repository" "FAIL" "Remove:${flagged}"
     fi
+}
+
+# An address that may appear in a public repository: loopback, the network and mask addresses
+# of the private ranges, the reserved documentation ranges (RFC 5737), public resolvers, router
+# examples, and the two addresses that were public before this check existed. The tailnet
+# address of the ntfy bind default may only stay where it already was
+ip_is_allowed() {
+    local ip="$1" file="$2"
+
+    case "${ip}" in
+        127.* | 255.* | 0.0.0.0 | 192.168.0.0 | 169.254.0.0 | 172.16.0.0 | 10.0.0.0) return 0 ;;
+        192.0.2.* | 198.51.100.* | 203.0.113.*) return 0 ;;
+        1.1.1.1 | 1.0.0.1 | 8.8.8.8 | 8.8.4.4 | 9.9.9.9 | 192.168.0.1 | 192.168.1.1 | 192.168.122.159) return 0 ;;
+        100.115.237.31)
+            case "${file}" in
+                "${SECURITY_STACK_DIR}/docker-compose.security.yml" | deathstar-pi-hole-setup/lib/security_stack.sh) return 0 ;;
+                README.md | docs/pi/README.md | integrity-check.sh) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Is the text (a string like host.service.d) a systemd unit name, not an email domain?
+domain_is_unit_name() {
+    case "${1##*.}" in
+        service | socket | timer | target | mount | path | slice | scope | d | conf) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# A public repository must not carry a personal email address, a Tailscale name or a real
+# network address. Placeholders (example.*, *.invalid, documentation ranges) are fine
+check_no_personal_data() {
+    local name="No personal email or real network address in the repository"
+    local email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+'
+    local ip_re='[0-9]+(\.[0-9]+){3,}'
+    local tailnet_re='[.]ts[.]net|fd7a:115c:a1e[0]'
+    local file entry lineno match domain ip octet valid hits="" scanned=0
+    local -a octets=()
+
+    while IFS= read -r -d '' file; do
+        if [[ ! -f "${file}" ]] || ! grep -qI . -- "${file}"; then
+            continue
+        fi
+        scanned=$((scanned + 1))
+        if grep -qE -e "${tailnet_re}" -- "${file}"; then
+            hits+=" ${file}(tailnet name)"
+        fi
+        while IFS= read -r entry; do
+            lineno="${entry%%:*}"
+            match="${entry#*:}"
+            domain="${match#*@}"
+            case "${domain}" in
+                example.* | *.example | *.example.com | *.example.org | *.example.net | *.invalid | *.test | *.local | *.lan) continue ;;
+                github.com | *.github.com) continue ;;
+                [0-9]*.[0-9]*.[0-9]*.[0-9]*) continue ;;
+                *) ;;
+            esac
+            if domain_is_unit_name "${domain}"; then
+                continue
+            fi
+            hits+=" ${file}:${lineno}(email)"
+        done < <(grep -noE -e "${email_re}" -- "${file}" || true)
+        while IFS= read -r entry; do
+            lineno="${entry%%:*}"
+            ip="${entry#*:}"
+            IFS=. read -r -a octets <<<"${ip}"
+            # Only four numbers of at most 255 are an address: 10.1.2.3.4 or 300.1.1.1 are not
+            valid="false"
+            if [[ ${#octets[@]} -eq 4 ]]; then
+                valid="true"
+                for octet in "${octets[@]}"; do
+                    if (( 10#${octet} > 255 )); then
+                        valid="false"
+                    fi
+                done
+            fi
+            if [[ "${valid}" == "true" ]] && ! ip_is_allowed "${ip}" "${file}"; then
+                hits+=" ${file}:${lineno}(${ip})"
+            fi
+        done < <(grep -noE -e "${ip_re}" -- "${file}" || true)
+    done < <(list_repository_files || true)
+
+    if [[ -z "${hits}" ]]; then
+        category_check "${name}" "PASS" "Scanned ${scanned} files: only placeholders, documentation ranges and the addresses that were already public"
+    else
+        category_check "${name}" "FAIL" "Replace with a placeholder or an .env value:${hits}"
+    fi
+}
+
+# No script creates, edits or suggests a sudoers rule, and none passes a password along: a
+# passwordless sudo rule is something its owner writes by hand. pi-audit.sh may read the
+# rules (NOPASSWD is its only appearance); comment lines are not code
+check_no_sudo_automation() {
+    local name="No script writes a sudoers rule or passes a password"
+    local password_re='visudo|sudo[[:space:]]+(-[A-Za-z]*S[A-Za-z]*|--stdin)|chpasswd|passwd[[:space:]]+--stdin'
+    local write_re='(>>?[[:space:]]*[^[:space:]|;&]*|(^|[^A-Za-z])(tee|cp|mv|install|ln)[[:space:]][^|;&]*|sed[[:space:]]+-i[^|;&]*)sudoers'
+    local file found="" scanned=0 hits
+
+    while IFS= read -r -d '' file; do
+        if [[ "${file}" != *.sh || "${file}" == tests/* || "${file}" == integrity-check.sh || ! -f "${file}" ]]; then
+            continue
+        fi
+        scanned=$((scanned + 1))
+        hits=$(grep -nE -e "${password_re}" -e "${write_re}" -- "${file}" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+        if [[ "${file}" != */pi-audit.sh ]]; then
+            hits+=$(grep -n 'NOPASSWD' -- "${file}" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+        fi
+        if [[ -n "${hits}" ]]; then
+            found+=" ${file}"
+        fi
+    done < <(list_repository_files || true)
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "Scanned ${scanned} scripts: none writes sudoers, pipes a password or mentions NOPASSWD outside the audit"
+    else
+        category_check "${name}" "FAIL" "These scripts must not touch sudoers or passwords:${found}"
+    fi
+}
+
+# Nothing opens port 3000 in the firewall: ntopng binds localhost only, so a rule would just
+# wait for something else to claim the port. Removing one (ufw delete) is fine
+check_no_ufw_3000_rule() {
+    local name="No script creates a firewall rule for port 3000"
+    local rule_re='ufw[[:space:]].*(allow|limit|insert).*(^|[^0-9])3000([^0-9]|$)'
+    local file found="" hits
+
+    while IFS= read -r -d '' file; do
+        if [[ "${file}" != *.sh || "${file}" == tests/* || "${file}" == integrity-check.sh || ! -f "${file}" ]]; then
+            continue
+        fi
+        hits=$(grep -nE -e "${rule_re}" -- "${file}" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'delete' || true)
+        if [[ -n "${hits}" ]]; then
+            found+=" ${file}"
+        fi
+    done < <(list_repository_files || true)
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "ntopng binds 127.0.0.1:3000 only; update.sh removes a stale rule"
+    else
+        category_check "${name}" "FAIL" "These scripts open port 3000:${found}"
+    fi
+}
+
+#-------------------------------------------------------------------------------
+# Container versions: the compose template against the one list
+#-------------------------------------------------------------------------------
+
+# The compose template is static YAML and cannot read lib/stack_versions.sh, so each of its
+# image: lines is compared with the list and every service in it must be listed
+check_template_versions() {
+    local compose="${SECURITY_STACK_DIR}/docker-compose.security.yml"
+    local name="Compose template tags match the version list"
+    local service lineno image want service_name bad="" checked=0
+    local -A has_image=()
+
+    if [[ ! -f "${compose}" ]]; then
+        category_check "${name}" "FAIL" "${compose} not found"
+        return
+    fi
+    if ! load_stack_versions; then
+        category_check "${name}" "FAIL" "Could not read the list in deathstar-pi-hole-setup/lib/stack_versions.sh"
+        return
+    fi
+    while IFS=$'\t' read -r service lineno image; do
+        checked=$((checked + 1))
+        has_image["${service}"]="true"
+        want="${STACK_IMAGE[${service}]:-}"
+        if [[ -z "${want}" ]]; then
+            bad+=" ${compose}:${lineno} ${service} is not in lib/stack_versions.sh;"
+        elif [[ "${image}" != "${want}" ]]; then
+            bad+=" ${compose}:${lineno} ${service} runs ${image} but the list pins ${want};"
+        fi
+    done < <(compose_service_images "${compose}" || true)
+    while IFS= read -r service_name; do
+        if [[ -z "${has_image[${service_name}]:-}" ]]; then
+            bad+=" ${service_name} has no image: line;"
+        fi
+    done < <(compose_service_names "${compose}" || true)
+
+    if [[ -z "${bad}" && "${checked}" -gt 0 ]]; then
+        category_check "${name}" "PASS" "${checked} services in the template, every tag is the one in lib/stack_versions.sh"
+    else
+        category_check "${name}" "FAIL" "Make them agree (lib/stack_versions.sh is the list):${bad:- no image lines found}"
+    fi
+}
+
+# No floating tag for an image of the list, anywhere that ships. The speedtest exporter's
+# digest-pinned form (latest@sha256:...) and the Fing agent (not in the list) are the two
+# named exceptions
+check_no_floating_tags() {
+    local name="No :latest tag for a pinned image"
+    local alt floating_re untagged_re file hits found=""
+
+    if ! load_stack_versions; then
+        category_check "${name}" "FAIL" "Could not read the list in deathstar-pi-hole-setup/lib/stack_versions.sh"
+        return
+    fi
+    load_shipped_files
+    alt="$(stack_repo_regex)"
+    floating_re="(${alt}):latest(\$|[^@A-Za-z0-9_.-])"
+    untagged_re="image:[[:space:]]*['\"]?(${alt})['\"]?[[:space:]]*(#.*)?\$"
+    for file in "${SHIPPED_FILES[@]}"; do
+        hits=$(grep -nE -e "${floating_re}" -e "${untagged_re}" -- "${file}" | head -n 3 || true)
+        if [[ -n "${hits}" ]]; then
+            found+=" ${file}:${hits%%:*}"
+        fi
+    done
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "Only the digest-pinned speedtest exporter and the Fing agent float"
+    else
+        category_check "${name}" "FAIL" "Pin them in lib/stack_versions.sh:${found}"
+    fi
+}
+
+# Every image:tag the shipped files write down (docs and rollback notes included) is the pinned one
+check_image_references_agree() {
+    local name="Every image tag written in the repository is the pinned one"
+    local alt ref_re file entry lineno ref base repo found="" checked=0
+
+    if ! load_stack_versions; then
+        category_check "${name}" "FAIL" "Could not read the list in deathstar-pi-hole-setup/lib/stack_versions.sh"
+        return
+    fi
+    load_shipped_files
+    alt="$(stack_repo_regex)"
+    ref_re="(${alt}):[A-Za-z0-9_][A-Za-z0-9_.-]*(@sha256:[0-9a-f]{64})?"
+    for file in "${SHIPPED_FILES[@]}"; do
+        # The list itself (and the retired tags next to it) is the one place that may differ
+        if [[ "${file}" == deathstar-pi-hole-setup/lib/stack_versions.sh ]]; then
+            continue
+        fi
+        while IFS= read -r entry; do
+            lineno="${entry%%:*}"
+            ref="${entry#*:}"
+            # A sentence can end right after a tag ("ntopng-arm64:7.1."): that dot is not part of it
+            ref="${ref%"${ref##*[A-Za-z0-9_]}"}"
+            base="${ref%%@*}"
+            repo="${base%:*}"
+            checked=$((checked + 1))
+            if [[ "${ref}" != "${STACK_BY_REPO[${repo}]:-}" ]]; then
+                found+=" ${file}:${lineno} has ${ref} (the list pins ${STACK_BY_REPO[${repo}]:-nothing});"
+            fi
+        done < <(grep -noE -e "${ref_re}" -- "${file}" || true)
+    done
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "${checked} image references outside lib/stack_versions.sh agree with it"
+    else
+        category_check "${name}" "FAIL" "Update them to the list, or drop the tag:${found}"
+    fi
+}
+
+# The abandoned mvance Unbound image appears only where the migration and rollback need to name
+# it: the code that recognises and swaps it, the audit's old-image notice and the notes
+check_no_mvance() {
+    local name="The abandoned Unbound image is named only where the migration needs it"
+    local file allowed entry found=""
+    local -a allowed_files=(
+        "deathstar-pi-hole-setup/lib/stack_migration.sh"
+        "deathstar-pi-hole-setup/lib/stack_versions.sh"
+        "deathstar-pi-hole-setup/lib/security_stack.sh"
+        "deathstar-pi-hole-setup/pi-audit.sh"
+        "${SECURITY_STACK_DIR}/unbound/ROLLBACK.txt"
+        "docs/pi/README.md"
+        "README.md"
+    )
+
+    load_shipped_files
+    for file in "${SHIPPED_FILES[@]}"; do
+        if ! grep -qi 'mvance' -- "${file}"; then
+            continue
+        fi
+        allowed="false"
+        for entry in "${allowed_files[@]}"; do
+            if [[ "${file}" == "${entry}" ]]; then
+                allowed="true"
+            fi
+        done
+        if [[ "${allowed}" == "false" ]]; then
+            found+=" ${file}"
+        fi
+    done
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "Not in the compose template, setup, update, config or any other file"
+    else
+        category_check "${name}" "FAIL" "The old image must not be shipped or pulled:${found}"
+    fi
+}
+
+# Unbound's healthcheck runs drill directly (the image is distroless: no shell, so a CMD-SHELL
+# check could never run) with -p before @server (this build's drill rejects the reverse)
+check_unbound_healthcheck() {
+    local compose="${SECURITY_STACK_DIR}/docker-compose.security.yml"
+    local name="Unbound healthcheck is a CMD that runs drill"
+    local test_re='test:[[:space:]]*\["CMD",[[:space:]]*"drill",[[:space:]]*"-p",[[:space:]]*"5335",[[:space:]]*"@127\.0\.0\.1"'
+    local block
+
+    block=$(compose_service_block "${compose}" unbound | grep -vE '^[[:space:]]*#' || true)
+    if [[ -z "${block}" ]]; then
+        category_check "${name}" "FAIL" "The unbound service was not found in ${compose}"
+    elif [[ "${block}" == *CMD-SHELL* ]]; then
+        category_check "${name}" "FAIL" "CMD-SHELL needs a shell and the image has none: use [\"CMD\", \"drill\", \"-p\", \"5335\", \"@127.0.0.1\", ...]"
+    elif [[ "${block}" =~ ${test_re} ]]; then
+        category_check "${name}" "PASS" "CMD drill -p 5335 @127.0.0.1: no shell involved, arguments in the order this drill accepts"
+    else
+        category_check "${name}" "FAIL" "Expected test: [\"CMD\", \"drill\", \"-p\", \"5335\", \"@127.0.0.1\", ...] for unbound"
+    fi
+}
+
+# drill takes -p before @server in the klutchell build, and the old order is easy to write back
+check_drill_argument_order() {
+    local name="drill arguments are in the order the image accepts"
+    local wrong_re='drill[^#]*@127\.0\.0\.1[^#]*[ ",]-p[ ",]'
+    local file hits found=""
+
+    load_shipped_files
+    for file in "${SHIPPED_FILES[@]}"; do
+        hits=$(grep -nE -e "${wrong_re}" -- "${file}" | head -n 1 || true)
+        if [[ -n "${hits}" ]]; then
+            found+=" ${file}:${hits%%:*}"
+        fi
+    done
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "Every drill call writes -p 5335 before @127.0.0.1"
+    else
+        category_check "${name}" "FAIL" "Write -p 5335 @127.0.0.1, not @127.0.0.1 -p 5335:${found}"
+    fi
+}
+
+# Every service of the template carries its own log limits. The renderer copies services into
+# the override file, so an anchor at the top of the template would not travel with them
+check_template_log_limits() {
+    local compose="${SECURITY_STACK_DIR}/docker-compose.security.yml"
+    local name="Every template service has log limits"
+    local service block missing="" checked=0 anchors
+
+    while IFS= read -r service; do
+        block=$(compose_service_block "${compose}" "${service}" || true)
+        checked=$((checked + 1))
+        if [[ "${block}" != *"driver: json-file"* || "${block}" != *'max-size: "10m"'* || "${block}" != *'max-file: "3"'* ]]; then
+            missing+=" ${service}"
+        fi
+    done < <(compose_service_names "${compose}" || true)
+    anchors=$(grep -vE '^[[:space:]]*#' "${compose}" | grep -E 'x-logging|\*logging|&logging|<<:' || true)
+
+    if [[ "${checked}" -eq 0 ]]; then
+        category_check "${name}" "FAIL" "No services found in ${compose}"
+    elif [[ -n "${missing}" ]]; then
+        category_check "${name}" "FAIL" "json-file, max-size \"10m\" and max-file \"3\" are missing for:${missing}"
+    elif [[ -n "${anchors}" ]]; then
+        category_check "${name}" "FAIL" "Spell the logging block out per service: the renderer copies services, not the top-level anchor"
+    else
+        category_check "${name}" "PASS" "${checked} services: json-file, max-size 10m, max-file 3, written out per service"
+    fi
+}
+
+check_stack_versions() {
+    print_section "CONTAINER VERSIONS"
+    begin_category
+    check_template_versions
+    check_no_floating_tags
+    check_image_references_agree
+    check_no_mvance
+    check_unbound_healthcheck
+    check_drill_argument_order
+    check_template_log_limits
+    end_category "Container Versions"
+}
+
+#-------------------------------------------------------------------------------
+# The unit tests in tests/
+#-------------------------------------------------------------------------------
+
+# Runs every suite in tests/ and reads the line each prints: "<name>: N passed, M failed",
+# plus " (K skipped)" when a check needed a tool this machine does not have. The suites work
+# in their own scratch directories and change nothing else, so they run side by side
+check_unit_tests() {
+    print_section "UNIT TESTS"
+    begin_category
+
+    local out suite name rc summary line failures i
+    local passed failed skipped
+    local summary_re='^[^:]+: ([0-9]+) passed, ([0-9]+) failed( \(([0-9]+) skipped\))?$'
+    local -a suites=() pids=() runner=(bash)
+
+    while IFS= read -r -d '' suite; do
+        suites+=("${suite}")
+    done < <(find tests -maxdepth 1 -name '*-tests.sh' -print0 | sort -z || true)
+    if [[ ${#suites[@]} -eq 0 ]]; then
+        category_check "Unit tests exist" "FAIL" "No tests/*-tests.sh found"
+        end_category "Unit Tests"
+        return
+    fi
+    if ! out=$(mktemp -d "${TMPDIR:-/tmp}/integrity-tests.XXXXXX"); then
+        category_check "Unit tests run" "WARN" "Could not create a temporary directory - skipped"
+        end_category "Unit Tests"
+        return
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+        runner=(timeout 600 bash)
+    fi
+
+    for suite in "${suites[@]}"; do
+        name="${suite##*/}"
+        name="${name%-tests.sh}"
+        (
+            rc=0
+            "${runner[@]}" "${suite}" >"${out}/${name}.out" 2>&1 || rc=$?
+            echo "${rc}" >"${out}/${name}.rc"
+        ) &
+        pids+=("$!")
+    done
+    for i in "${!pids[@]}"; do
+        wait "${pids[${i}]}" || true
+    done
+
+    for suite in "${suites[@]}"; do
+        name="${suite##*/}"
+        name="${name%-tests.sh}"
+        rc="$(cat "${out}/${name}.rc" 2>/dev/null || echo 1)"
+        summary="$(grep -E "${summary_re}" "${out}/${name}.out" | tail -n 1 || true)"
+        failures="$(grep -m 3 '^  FAIL:' "${out}/${name}.out" || true)"
+        failures="${failures//$'\n'/ }"
+        # Square brackets would be read as markup by the report
+        failures="${failures//\[/(}"
+        failures="${failures//\]/)}"
+        if [[ "${rc}" == "124" ]]; then
+            category_check "Unit tests: ${name}" "FAIL" "Timed out after 600 seconds"
+        elif [[ ! "${summary}" =~ ${summary_re} ]]; then
+            line="$(tail -n 1 "${out}/${name}.out" 2>/dev/null || true)"
+            line="${line//\[/(}"
+            line="${line//\]/)}"
+            category_check "Unit tests: ${name}" "FAIL" "No result line (exit ${rc}). Last line: ${line}"
+        else
+            passed="${BASH_REMATCH[1]}"
+            failed="${BASH_REMATCH[2]}"
+            skipped="${BASH_REMATCH[4]:-0}"
+            if [[ "${failed}" -gt 0 || "${rc}" != "0" ]]; then
+                category_check "Unit tests: ${name}" "FAIL" "${failed} failed, ${passed} passed (exit ${rc}). ${failures}"
+            elif [[ "${skipped}" -gt 0 ]]; then
+                category_check "Unit tests: ${name}" "WARN" "${passed} passed, ${skipped} skipped because a tool is missing here (the suite names them)"
+            else
+                category_check "Unit tests: ${name}" "PASS" "${passed} passed"
+            fi
+        fi
+    done
+    rm -rf "${out:?}"
+    end_category "Unit Tests"
 }
 
 check_security_stack() {
@@ -1304,6 +1940,9 @@ check_security_stack() {
     check_security_compose
     check_ntopng_local_build
     check_no_secret_files
+    check_no_personal_data
+    check_no_sudo_automation
+    check_no_ufw_3000_rule
     end_category "Security Stack"
 }
 
@@ -1419,7 +2058,7 @@ check_drift_classification() {
             leaked+=" ${rel}"
         fi
     done
-    for rel in setup.sh lib/config.json stack/internet-monitoring/unbound/unbound.conf; do
+    for rel in setup.sh lib/config.json stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf; do
         if drift_is_ignored "${rel}"; then
             leaked+=" (wrongly ignored: ${rel})"
         fi
@@ -1707,16 +2346,18 @@ generate_report() {
 
 show_usage() {
     cat <<'EOF'
-Usage: ./integrity-check.sh [--urls] [--drift] [--online] [-h | --help]
+Usage: ./integrity-check.sh [--urls] [--drift] [--online] [--skip-tests] [-h | --help]
 
-Validates the scripts, the shipped security stack and the deploy set. It runs
-offline by default and never changes anything.
+Validates the scripts, the shipped security stack, the container versions, the deploy
+set and the unit tests in tests/. It runs offline by default and never changes
+anything outside its own temporary directories.
 
-  --urls      also check that the pinned ntopng packages can still be downloaded
-  --drift     also compare the scripts on the Pi with this repository (read-only
-              SSH; DEATHSTAR_PI_HOST and DEATHSTAR_PI_USER come from .env)
-  --online    both of the above
-  -h, --help  show this help
+  --urls        also check that the pinned ntopng packages can still be downloaded
+  --drift       also compare the scripts on the Pi with this repository (read-only
+                SSH; DEATHSTAR_PI_HOST and DEATHSTAR_PI_USER come from .env)
+  --online      both of the above
+  --skip-tests  leave out the unit tests in tests/ (about half a minute)
+  -h, --help    show this help
 
 For a drift check with exit codes, use ./push_to_pi.sh --check-drift.
 EOF
@@ -1732,6 +2373,7 @@ parse_args() {
                 CHECK_NTOP_URLS="true"
                 CHECK_PI_DRIFT="true"
                 ;;
+            "--skip-tests") RUN_UNIT_TESTS="false" ;;
             "-h" | "--help")
                 show_usage
                 exit 0
@@ -1767,7 +2409,13 @@ main() {
     check_all_shell_scripts        # NEW - Comprehensive shellcheck validation
     check_vscode_shellcheck        # NEW - VS Code extension compatible validation
     check_security_stack           # NEW - shipped Unbound and compose config, no secrets
+    check_stack_versions           # NEW - compose template vs lib/stack_versions.sh, log limits
     check_deploy_set               # NEW - config.json lists vs the deploy set, drift logic
+
+    # The unit tests in tests/ (--skip-tests leaves them out)
+    if [[ "${RUN_UNIT_TESTS}" == "true" ]]; then
+        check_unit_tests
+    fi
 
     # Optional network checks (see --help)
     if [[ "${CHECK_NTOP_URLS}" == "true" ]]; then

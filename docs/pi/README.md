@@ -15,10 +15,10 @@ The scripts that run on your computer (`push_to_pi.sh`, `connect_to_pi.sh`, `int
 | [`setup.sh`](#setupsh) | Install Pi-hole, monitoring, the security stack and system hardening | Yes | Yes |
 | [`status.sh`](#statussh) | Health check of the whole setup, including the security stack | No | n/a |
 | [`pi-audit.sh`](#pi-auditsh) | Read-only audit that `status.sh` uses for the security stack | No | n/a |
-| [`update.sh`](#updatesh) | Update the OS, Pi-hole, the monitoring and security stack and the Fing agent image | Yes | No |
+| [`update.sh`](#updatesh) | Update the OS, Pi-hole, the monitoring and security stack and the Fing agent image, and bring an older install forward to the current pinned images and system hardening | Yes | No |
 | [`remove.sh`](#removesh) | Remove the setup from a two-step removal plan | Yes | No |
 
-Other parts of this page: [Security Stack](#security-stack) (what the five security services are and how they are installed), [Library Scripts](#library-scripts), [Common System Requirements](#common-system-requirements) and [Important Notes](#important-notes).
+Other parts of this page: [Security Stack](#security-stack) (what the five security services are and how they are installed), [Pinned Images and the Migration](#pinned-images-and-the-migration) (one version list, and how an older install is brought forward), [System Hardening](#system-hardening) (what the scripts set on the system itself, and what they leave to you), [Library Scripts](#library-scripts), [Common System Requirements](#common-system-requirements) and [Important Notes](#important-notes).
 
 `setup.sh`, `update.sh`, `status.sh` and `remove.sh` refuse to run as root: run them as your normal user, and they use `sudo` where needed. `pi-audit.sh` only reads, so it runs as any user.
 
@@ -49,7 +49,9 @@ Environment variables:
 |----------|--------|
 | `DEBUG=true` | Same as `--debug` |
 | `VERBOSE=true` | More output |
-| `DRY_RUN=1` | Skips some of the steps that change the system (Ansible verification, RPi Connect console, stack hardening, the security stack, Tailscale and the Pi hardening). Packages and Docker are still installed, so this is **not** a full dry run |
+| `DRY_RUN=1` | Skips some of the steps that change the system (Ansible verification, the optional RPi Connect step, stack hardening, the security stack, Tailscale, the Docker log defaults and the Pi hardening). Packages and Docker are still installed, so this is **not** a full dry run |
+| `DS_ENABLE_RPI_CONNECT=yes` | Opts in to Raspberry Pi Connect (`y`, `1` and `true` work too). Without it nothing is installed or enabled. `=no` skips the question |
+| `DS_REMOVE_AUTOLOGIN=yes` or `no` | Answers the console-autologin question ahead of time. `yes` still runs the safety checks first (a password, SSH key login); `no` keeps the autologin. See [Console autologin](#console-autologin) |
 
 ### What It Does Exactly
 
@@ -64,12 +66,13 @@ Every step is tied to a state (see [Resumable Installation](#resumable-installat
 #### Phase 2: Docker and Ansible
 
 1. **Docker** (`DOCKER_INSTALL`, `DOCKER_VERIFY`): installed with Docker's convenience script from get.docker.com. Your user is added to the `docker` group. A failed verification is only a warning.
-2. **Ansible** (`ANSIBLE_INSTALL`, `ANSIBLE_VERIFY`): installed into the virtual environment `~/.local/venv-ansible`, so it does not clash with the system Python.
+2. **Docker log defaults** (no state: it runs on every `./setup.sh`): the daemon-wide default log limits (json-file, `max-size` 10m, `max-file` 3) are *merged* into `/etc/docker/daemon.json`, so containers that are not in a compose file (the Fing agent) get capped logs whenever they are recreated. Only keys that are missing are added; any other setting in the file, and a value you chose yourself, stays. The JSON is checked before and after, and Docker is **not** restarted: the default applies at the next daemon start, and running containers keep their configuration until they are recreated.
+3. **Ansible** (`ANSIBLE_INSTALL`, `ANSIBLE_VERIFY`): installed into the virtual environment `~/.local/venv-ansible`, so it does not clash with the system Python.
 
 #### Phase 3: Pi 5 tuning, console and hostname
 
 1. **Pi 5 optimisations** (`PI5_OPTIMIZATIONS`): memory cgroups, 16 MB GPU memory and the console boot target. The boot files are backed up with a timestamp first.
-2. **RPi Connect** (`RPI_CONNECT_CONSOLE`): replaces the desktop `rpi-connect` package with `rpi-connect-lite` for console-only remote access. What was installed before is recorded so `remove.sh` can restore it.
+2. **RPi Connect** (`RPI_CONNECT_CONSOLE`): **off by default.** Raspberry Pi Connect is a remote-access path through Raspberry Pi's cloud, so a fresh install does not grow one unless you ask for it. Without an opt-in nothing is installed or enabled; what was there before is recorded, and a Connect daemon that is already running is reported with the command to turn it off (`rpi-connect off`). To opt in, set `DS_ENABLE_RPI_CONNECT=yes` (the question that is asked on a terminal defaults to no): the desktop `rpi-connect` package is then replaced with `rpi-connect-lite` for console-only access, and you sign in with `rpi-connect on` and `rpi-connect signin`. The step runs once, so on a Pi that has already finished setup install it by hand (`sudo apt install rpi-connect-lite`) rather than re-running setup (`--reset` repeats every step). `remove.sh` restores what was installed before, but only when setup did the swap. `update.sh` never turns Connect on or off; the audit reports its state.
 3. **Hostname** (`HOSTNAME_CHANGE`): changes the hostname to the configured one (`deathstar-core`, from `lib/config.json`) and updates `/etc/hosts`.
 4. **Reboot** (`REBOOT_REQUIRED`): if the Docker group, the Pi 5 memory cgroups or the new hostname need a reboot to take effect, the script shows a reboot notice and reboots the Pi after 10 seconds. Run `./setup.sh` again afterwards; it resumes where it stopped.
 
@@ -89,17 +92,17 @@ Every step is tied to a state (see [Resumable Installation](#resumable-installat
 
 1. **Playbook** (`ANSIBLE_PLAYBOOK`): runs `ansible-playbook -i inventory main.yml` in `~/Repo/internet-pi`. internet-pi owns `~/internet-monitoring/docker-compose.yml` and `~/pi-hole/docker-compose.yml`. The security stack's compose override is set aside while the playbook runs and put back afterwards.
 2. **Containers** (`CONTAINER_DEPLOYMENT`): makes sure the stacks are up.
-3. **Stack hardening** (`STACK_HARDENING`): moves passwords out of compose files into `.env` files (mode 600), removes Grafana's first-start password, puts Pi-hole's listening mode on "all", binds the Pi-hole exporter to localhost and stops the playbook from rewriting Pi-hole's compose file. A failure here stops the setup.
+3. **Stack hardening** (`STACK_HARDENING`): moves passwords out of compose files into `.env` files (mode 600), removes Grafana's first-start password and the template's basic-auth password from Grafana's Prometheus datasource, puts Pi-hole's listening mode on "all", binds the Pi-hole exporter to localhost and stops the playbook from rewriting Pi-hole's compose file. It also brings the services of the stock internet-pi compose file to the pinned images, with log limits and contained ports (see [Pinned Images and the Migration](#pinned-images-and-the-migration)). A failure here stops the setup.
 
 #### Phase 6: Security stack (`SECURITY_STACK`)
 
-Installs and starts Unbound, Suricata, ntopng, Alertmanager and ntfy next to Prometheus and Grafana. This is the only step that is **not** skipped when its state is complete: it runs on every `./setup.sh`, finds out what is missing and adds only that, so a re-run (or a reset state file) never removes or recreates a running security service. It is skipped when monitoring is disabled. Problems here are warnings; the setup carries on and tells you to run `./setup.sh` or `./update.sh` again. Details: [Security Stack](#security-stack).
+Installs and starts Unbound, Suricata, ntopng, Alertmanager and ntfy next to Prometheus and Grafana. This is the only step that is **not** skipped when its state is complete: it runs on every `./setup.sh`, finds out what is missing and adds only that, so a re-run (or a reset state file) never removes or recreates a running security service. The one exception is an old Unbound image: a re-run moves it to the pinned one in the checked order described in [Pinned Images and the Migration](#pinned-images-and-the-migration). The same step installs Suricata's two cron jobs (rule update and log rotation) when you have none, see [Suricata upkeep](#suricata-upkeep). It is skipped when monitoring is disabled. Problems here are warnings; the setup carries on and tells you to run `./setup.sh` or `./update.sh` again. Details: [Security Stack](#security-stack).
 
 #### Phase 7: Finishing
 
 1. **PADD** (`PADD_INSTALL`): installs the Pi-hole dashboard in the Pi-hole container and adds the `padd` and `padd-simple` aliases to `~/.bashrc`.
 2. **Verification** (`VERIFICATION`): checks Docker access, the Pi-hole container and web interface, Grafana, Prometheus, each security container (a missing one is a warning), free disk space (warns under 1 GB) and the Rich library. The state is recorded only if nothing failed.
-3. **System hardening** (`HARDENING`): unattended security upgrades, `fail2ban`, SSH and sysctl hardening, disabling unused services and a UFW reset (deny incoming, allow outgoing) with rules for SSH (22/tcp), the Pi-hole web interface and DNS (80/tcp, 53), Grafana's port (when monitoring is on) and Tailscale (`tailscale0` and `41641/udp`, when installed). The Pi's existing UFW rules for the Death Star Bridge's two ports (8443 for its HTTPS UI, 8080 for the Cast announcement the speakers fetch over plain HTTP) are read before the reset and put back after it exactly as they were, so the Bridge and the announcements stay reachable. Rules are only kept, never created: a Pi with no rule for a port gets none.
+3. **System hardening** (`HARDENING`): unattended security upgrades, `fail2ban`, SSH and sysctl hardening, a persistent journal, ModemManager off, the diagnostic tools, a UFW reset (deny incoming, allow outgoing) with rules for SSH (22/tcp), the Pi-hole web interface and DNS (80/tcp, 53), Grafana's port (when monitoring is on) and Tailscale (`tailscale0` and `41641/udp`, when installed), and the offer to remove the console autologin. Each piece is described in [System Hardening](#system-hardening). Rules for ports that belong to other software are read before the reset and put back after it exactly as they were (the Death Star Bridge's 8443 and 8080, the Tor SOCKS proxy's 9050, the Fing agent's 44444 over tcp and udp). They are only kept, never created: a Pi with no rule for a port gets none, and a fresh install opens none of them. No rule for port 3000 is created or kept (ntopng listens on `127.0.0.1` only).
 4. **Tailscale** (`TAILSCALE_SETUP`): optional (`Set up Tailscale on this Pi? (y/N)`). It asks about Tailscale SSH, advertising your home subnet and acting as an exit node, and runs `tailscale up --accept-dns=false` because this Pi is the DNS server.
 5. **Cleanup** (`CLEANUP`): removes `get-docker.sh`, runs `apt autoremove` and `apt autoclean` and rotates the setup log if it is over 10 MB.
 6. **Summary** (`COMPLETE`): prints the URLs, the security services and what is left for you to do, then offers a reboot (Y/n). The Pi-hole password is **not** printed; the summary shows the command that reads it from `~/pi-hole/.env`.
@@ -113,7 +116,7 @@ Installs and starts Unbound, Suricata, ntopng, Alertmanager and ntfy next to Pro
 
 ### Resumable Installation
 
-The state file `~/.deathstar_setup_state` holds the name of the last completed state. The states are, in order:
+The state file `~/.deathstar_setup_state` holds the name of the last completed state on its first line. Below it can be a few `KEY=value` lines: facts a later step or `remove.sh` needs (what Raspberry Pi Connect packages were there before, and whether you opted in). A new state keeps them. The states are, in order:
 
 | # | State | # | State |
 |---|-------|---|-------|
@@ -140,6 +143,7 @@ A step is skipped when its state is at or before the saved one. If an install st
 |------|-------|
 | State file | `~/.deathstar_setup_state` |
 | Your choices (no passwords) | `~/.deathstar_config` (mode 600) |
+| Backups of what the scripts change on the system | `~/.deathstar-backups/` holds the UFW rules and the crontab. A file under `/etc` (`daemon.json`, a journal or SSH drop-in, the autologin drop-in) is copied next to itself as `<file>.bak.<timestamp>`; compose files and boot files the same way |
 | Pi-hole stack | `~/pi-hole/` (`docker-compose.yml`, `.env` with the admin password) |
 | Monitoring stack | `~/internet-monitoring/` (the security services' files are here too) |
 | Optional stacks | `~/shelly-plug-prometheus/`, `~/airgradient-prometheus/`, `~/starlink-exporter/` |
@@ -183,14 +187,14 @@ cd ~/Repo/deathstar-pi-hole-setup
 | System health | Hardware model, RAM, load, memory use, disk, CPU temperature, internet connection, DNS resolution |
 | Network services | Ports 80, 3030 (Grafana) and 9090 (Prometheus); DNS through Pi-hole |
 | Passwords, Pi-hole configuration and Tailscale | Passwords kept in `.env` files only, Pi-hole's DNS listening mode, the Pi-hole exporter's exposure, whether the internet-pi playbook would overwrite the Pi-hole stack; Tailscale connected, Tailscale DNS off on this DNS server, IP forwarding when routes are advertised, the UFW rule for `tailscale0` |
-| Security services, Fing agent and Bridge | Unbound, Suricata, ntopng, Alertmanager, ntfy, the Fing agent and the Bridge, from [`pi-audit.sh`](#pi-auditsh) |
+| Security services, Fing agent, Bridge and system hardening | Unbound, Suricata, ntopng, Alertmanager, ntfy, the Fing agent, the Bridge, and the system-hardening checks (journal, console autologin, Raspberry Pi Connect, stale firewall rule, SSH X11, ModemManager), from [`pi-audit.sh`](#pi-auditsh) |
 | Logs | Journal errors from the last hour; error lines in the Pi-hole, Grafana and Prometheus container logs |
 
 It finishes with the access URLs and recommendations. The URLs are Pi-hole, Grafana (port 3030), Prometheus and, when they are listening, ntfy (on the address it is bound to, port 8085, with a warning if that is every interface because ntfy has no login), ntopng (`127.0.0.1:3000`, with the SSH tunnel command) and the Bridge (`https://<pi-ip>:8443`).
 
 ### Security Services in status.sh
 
-`status.sh` does not repeat the security checks. It runs `pi-audit.sh --security --no-color` and shows that output in its own format (`PASS`, `WARN`, `FAIL`, `INFO` and `FIX` lines). It looks for `pi-audit.sh` next to `status.sh` first and then in the deployed scripts directory, and gives the script at most 3 minutes.
+`status.sh` does not repeat the security checks. It runs `pi-audit.sh --security --no-color` and shows that output in its own format (`PASS`, `WARN`, `FAIL`, `INFO` and `FIX` lines). It looks for `pi-audit.sh` next to `status.sh` first and then in the deployed scripts directory, and gives the script at most 3 minutes. The vitals (NVMe, throttling, EEPROM), the container, Pi-hole, monitoring, Tailscale and OS-update checks are not part of `--security`: run `./pi-audit.sh` for them.
 
 - If `pi-audit.sh` is missing, the section is a warning that tells you to run `./push_to_pi.sh` from your computer.
 - If it does not finish in 3 minutes, or prints nothing, that is a warning too.
@@ -224,12 +228,12 @@ A read-only audit of the Pi. `status.sh` uses it for the security stack, and you
 ```bash
 cd ~/Repo/deathstar-pi-hole-setup
 ./pi-audit.sh              # all checks
-./pi-audit.sh --security   # only the security services, the Fing agent and the Bridge
+./pi-audit.sh --security   # the security services, the Fing agent, the Bridge and the system hardening
 ./pi-audit.sh --no-color   # plain text, for logs and cron
 ./pi-audit.sh --help
 ```
 
-It needs `bash`, `curl` and Docker. It also uses `dig`, `ss`, `openssl`, `python3` and `sudo` (to read the UFW rules) when they are available, and skips the checks that need them when they are not.
+It needs `bash`, `curl` and Docker. It also uses `dig`, `ss`, `openssl`, `python3` and `sudo` when they are available, and skips the checks that need them when they are not. What only root can read (the UFW rules, the sudoers files, NVMe SMART data) is read with `sudo -n`, which never waits for a password: where that is not possible the check prints a note instead of a verdict. The vitals use `vcgencmd` (`raspi-utils`), `smartctl` (`smartmontools`) or `nvme` (`nvme-cli`) and `rpi-eeprom-update` (`rpi-eeprom`), which setup and update install; a missing tool is a note, never a failure.
 
 ### Output
 
@@ -257,21 +261,32 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 
 | Section | Checks |
 |---------|--------|
-| Unbound | `unbound-checkconf` accepts the configuration; `tcp-idle-timeout` (milliseconds; warns below one second; the applied value is `120000`); `incoming-num-tcp` (warns below the tuned `100`); names resolve and the answer is DNSSEC-validated (`ad` flag), asked **inside the Unbound container** with `drill -p 5335 @127.0.0.1` because Unbound publishes no host port; no published port (a note for loopback, a warning for any other address); warnings in the last hour; whether Pi-hole uses Unbound as its upstream |
-| Suricata | Rules are loaded and no older than 7 days (older means the daily `suricata-update` is not running: see [Suricata upkeep](#suricata-upkeep)); `eve.json` is being written; alerts in the last 24 hours by severity (a high-severity alert is a warning) |
+| Unbound | `unbound-checkconf /etc/unbound/unbound.conf` (the image's own config, which includes `custom.conf.d/`) accepts the configuration; `tcp-idle-timeout` is read as the **effective** value (milliseconds; warns below one second; Unbound caps the configured 300000 at `120000`, which is accepted); `incoming-num-tcp` (warns below the tuned `100`); names resolve and the answer is DNSSEC-validated (`ad` flag), asked **inside the Unbound container** with `drill -p 5335 -D @127.0.0.1` because Unbound publishes no host port; no published port (a note for loopback, a warning for any other address); warnings in the last hour; whether Pi-hole uses Unbound as its upstream. Every `docker exec` runs a binary directly (`unbound-checkconf`, `drill`): the image is distroless and has no shell. A container that still runs the old mvance image is reported with the command that moves it. A note appears if the container still mounts the old audit shim, which this audit no longer needs |
+| Suricata | Rules are loaded and no older than 7 days (older means the daily `suricata-update` is not running: see [Suricata upkeep](#suricata-upkeep)); the sizes of `eve.json`, `fast.log`, `suricata.log` and `stats.log` (a warning above 1024 MiB: nothing is rotating it); `eve.json` is being written; alerts in the last 24 hours by severity (a high-severity alert is a warning) |
 | ntopng | The UI answers on `127.0.0.1:3000`; warns if it listens on more than localhost |
 | Alertmanager | Healthy on `127.0.0.1:9093`; active alerts; Prometheus sends its alerts to it |
 | ntfy | Healthy, checked on the address Docker publishes it on (read from the container with `docker port`, not assumed to be loopback); a warning if it is published on all interfaces (it has no login) or on no address at all |
 | Fing agent | Container state (a missing container is a failure when the API key file exists, because the agent was set up here and is gone, and only a note when there is no key file); the local API on port 49090 answers; the API key file is not readable by others; device and online counts when the key can be read |
 | Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs; certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and, from the Pi's own LAN address, returns 403 for the UI (`/`) and 200 or 404 for `/cast-announce.mp3` (404 only means no announcement is staged; anything else fails); an unauthenticated HTTPS request for `/`, sent with `Host: bridge.empire` to the Pi's tailnet address (its LAN address when it has none), must be redirected (302) to the passkey login, or it fails; `/auth/status` must report a passkey enrolled and enrollment closed (a warning otherwise); the CA key file has mode 600; UFW has an allow rule for port 8443 (a LAN-scoped allow for port 8080 is expected and is not flagged) |
 
+**System hardening** (also with `--security`; `status.sh` shows these lines too):
+
+| Check | What the audit says |
+|-------|---------------------|
+| Journal | Persistent (`Storage=persistent`, `/var/log/journal` present) is a pass; a volatile journal means no log history before the current boot and is a warning |
+| Console autologin and sudo | A tty1 autologin drop-in (`/etc/systemd/system/getty@tty1.service.d/*.conf`) is a **failure**, worded more strongly when any `NOPASSWD` sudoers rule exists too: anyone with a keyboard and a monitor is then one command from root. A `NOPASSWD` rule on its own is only a note (it is yours to keep, and it is what makes autologin dangerous); sudoers files the audit cannot read are a note |
+| Raspberry Pi Connect | Reports its state: a running or enabled Connect is a warning (it holds an outbound cloud connection and is a remote-access path), installed-but-off or not installed is a pass. The audit looks at the `rpi-connectd` process and the user-unit links, because `rpi-connect status` can say "not running" while the daemon is connected |
+| UFW port 3000 | A leftover allow rule for port 3000 (ntopng listens on `127.0.0.1` only) is a warning; `./update.sh` removes it. A note when UFW is missing, inactive or unreadable without a password |
+| SSH | X11 forwarding on is a warning (the setup writes `/etc/ssh/sshd_config.d/99-hardening.conf` with `X11Forwarding no`) |
+| ModemManager | Enabled or active is a warning (there is no modem) |
+
 **Rest of the Pi** (only in a full audit):
 
 | Section | Checks |
 |---------|--------|
-| Pi vitals | CPU temperature, throttling and under-voltage, root filesystem use, available memory, 5-minute load |
+| Pi vitals | CPU temperature; throttling and under-voltage from `vcgencmd get_throttled` (a warning for a flag that is set now or since boot, a note when `raspi-utils` is not installed); the NVMe drive's SMART data from `smartctl` or `nvme` (a **failure** for a critical warning, a health result other than PASSED or spare capacity below its threshold; a warning for media errors or 90% used or more; a note when the tool is missing or root is needed); the EEPROM version, **check-only**: an available update is a note with the command to run yourself (`sudo rpi-eeprom-update -a`), and the audit never applies one; root filesystem use; available memory; 5-minute load |
 | Containers | None stopped, restarting or unhealthy; the Docker restart count of every container (a warning for any that Docker has restarted more than 5 times since it was last started: one restart is not worth a warning on every run) |
-| Pi-hole | Answers DNS on `127.0.0.1:53`; blocking is enabled; the gravity database exists and is no older than 10 days (Pi-hole rebuilds it weekly, so 10 leaves room for a rebuild that is a few days late); the FTL log's "Connection prematurely closed" lines for today (a warning above 0, a failure above 3000) |
+| Pi-hole | Answers DNS on `127.0.0.1:53`; blocking is shown as an **information line** (on or off), never judged: turning it on and off is the owner's own switch, nothing re-enables it, and blocking being off alone still counts as healthy; the gravity database exists and is no older than 10 days (Pi-hole rebuilds it weekly, so 10 leaves room for a rebuild that is a few days late); the FTL log's "Connection prematurely closed" lines for today (a warning above 0, a failure above 3000) |
 | Prometheus, Grafana and the node exporter | Prometheus is ready and all targets are up (a failure when any is down; the message counts failed targets and names their jobs, so three failed ping targets are reported as three); Grafana is healthy on port 3030; the node exporter answers on port 9100 |
 | Tailscale | Connected; this Pi is offered as an exit node (a failure when it is not); no tailnet device is offline unexpectedly (every offline one is named, except the expected-offline devices described in the notes below, which are reported as expected) |
 | OS updates | A reboot is pending; package updates are waiting |
@@ -289,7 +304,9 @@ The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`),
 - The limits of the repo copy are variables at the top of the script: `FTL_CLOSED_WARN=0` and `FTL_CLOSED_FAIL=3000` (the FTL lines per day), `RESTART_WARN=5` (Docker restarts of one container), `GRAVITY_MAX_DAYS=10` and `SURICATA_RULES_MAX_DAYS=7`. If your cron copy uses other limits, set these to match.
 - **Devices that are switched off on purpose.** `TAILNET_EXPECTED_OFFLINE` at the top of the script is a comma-separated list of tailnet device names (the names `tailscale status` shows, in any case). A listed device that is offline is reported as expected, with a `[PASS]` line that names it, instead of a warning on every run. The shipped value is the live Pi's, `stormtrooper`, which Daniel switches off by choice. Any other offline device still warns. Edit that line to change the list. `DS_AUDIT_TAILNET_IGNORE=name,name ./pi-audit.sh` replaces it for one run, and an empty value (`DS_AUDIT_TAILNET_IGNORE=`) lists every offline device. Only the full audit checks Tailscale, and `status.sh` runs `pi-audit.sh --security`, so the list does not change what `status.sh` shows.
 - **Severities.** Three checks are failures here, as they are critical (CRIT) in the cron copy on the live Pi: Prometheus targets that are down, an exit node that is not offered, and a missing `FingAgent` container on a Pi that has the Fing API key file. A Pi with neither the container nor the key file only gets a note for Fing, on purpose: the agent is optional, and a Pi that never had it has nothing to lose.
-- The `DS_AUDIT_*` variables at the top of the script (ports, the Fing URL, the Bridge directory and key file) override its defaults. They exist for testing.
+- The `DS_AUDIT_*` variables at the top of the script (ports, the Fing URL, the Bridge directory and key file, and `DS_AUDIT_ROOT`, a directory under which the system-hardening checks read the files they inspect) override its defaults. They exist for testing.
+- **Blocking is not tracked.** Pi-hole blocking is the owner's own switch: the audit prints whether it is on or off as an information line and never warns about it, and no script re-enables it.
+- **Known noise.** The speedtest target showing "unknown" until its first hourly scrape is not a fault. The small trickle of FTL "connection prematurely closed" lines is counted (and only warned about above the limits at the top of the script), not treated as an outage.
 
 ---
 
@@ -297,7 +314,7 @@ The Fing API key is read from its key file (`~/network-dashboard/fing_api_key`),
 
 ### Purpose
 
-Interactive updater. It updates the operating system, the Docker images of Pi-hole and the optional exporters, the whole monitoring and security stack and the Fing agent image, refreshes Pi-hole's blocklists (gravity) and PADD, and reports at the end anything that needs your attention.
+Interactive updater. It updates the operating system, the Docker images of Pi-hole and the optional exporters, the whole monitoring and security stack and the Fing agent image, refreshes Pi-hole's blocklists (gravity) and PADD, and reports at the end anything that needs your attention. It also **brings an older install forward** to the current pinned images, contained ports, log limits and system hardening, safely and without breaking DNS: see [Pinned Images and the Migration](#pinned-images-and-the-migration) and [System Hardening](#system-hardening). Running it twice changes nothing the second time and recreates no container that does not need it.
 
 ### Usage
 
@@ -321,31 +338,50 @@ There are no command-line options. The script shows a legal disclaimer first (ty
 3. Docker. Without Docker only the updates that do not need it run (the internet-pi `git pull`, Ansible collections, firmware and kernel information, the EEPROM check). If Docker is installed but your user cannot use it, the script exits with `1`.
 4. It detects which stacks are installed (Pi-hole, internet monitoring, Shelly, Starlink, AirGradient) and exits with `1` if there are none.
 
+### After the menu: system hardening
+
+Whichever method you pick, the operating-system side of the hardening is brought up to date first. It never asks a question and never changes how you log in:
+
+- the persistent journal, SSH X11 forwarding off, ModemManager off and the diagnostic tools (`nvme-cli`, `smartmontools`, `raspi-utils`, `rpi-eeprom`), as in [System Hardening](#system-hardening);
+- a stale UFW rule for port 3000 is removed (IPv4 and IPv6; the rules are saved to `~/.deathstar-backups` first). Every other rule, including the ones for the Bridge, Tor and Fing, is left exactly as it is;
+- the Docker log defaults are merged into `/etc/docker/daemon.json` (no Docker restart);
+- the two Suricata cron jobs are installed when you have none (see [Suricata upkeep](#suricata-upkeep));
+- the console autologin is **not** changed on a running system, and Raspberry Pi Connect is **not** turned off if you turned it on: `pi-audit.sh` reports both.
+
+A step that fails lands in the "needs your attention" list as `System hardening: ...`.
+
 ### Option 1: Docker Compose
 
-1. **Pi 5 optimisations** are verified, and the stack hardening is re-applied without restarting anything.
+1. **Pi 5 optimisations** are verified, and the stack hardening is re-applied without restarting anything. The same pass moves the known-old definitions in the compose files forward (pinned images, log limits, contained exporter ports, a node exporter that is not privileged); a definition it does not recognise is reported and left alone.
 2. **Pi-hole**: the image is pulled and Pi-hole is brought up with it, then the script waits for DNS to answer and refreshes gravity (`pihole -g`). If DNS does not answer in time you get an error and gravity is skipped.
 3. **Monitoring stack** (Prometheus, Grafana, the exporters and the five security services): see below.
 4. **Shelly, Starlink and AirGradient** stacks, if installed: `docker compose pull`, then `up -d --no-deps`.
-5. **Docker cleanup**: `docker image prune --all -f` removes images that no container uses and then shows disk usage. The locally built ntopng image stays because its container uses it. If you ever remove it, `update.sh` rebuilds it (it cannot be pulled back: there is no registry image).
-6. **Fing agent**: if a container named `FingAgent` exists, its image `fing/fing-agent:latest` is pulled. The running container is never touched. If it runs an older image than the one just pulled, the "needs your attention" list says to recreate it yourself, because its settings (including the API key) are not something this script knows or prints. This step runs **after** the cleanup on purpose: no container uses the newly pulled image until you recreate the agent, so a cleanup after the pull would delete the update again.
+5. **Docker cleanup**: unused images are removed (like `docker image prune --all -f`) and the disk usage is shown. The locally built ntopng image stays because its container uses it. If you ever remove it, `update.sh` rebuilds it (it cannot be pulled back: there is no registry image). The cleanup never removes the image a rollback of Unbound needs (the old mvance image stays on a Pi that had it): with DNS down the Pi could not pull it again.
+6. **Fing agent**: if a container named `FingAgent` exists, its image `fing/fing-agent:latest` is pulled. The running container is never touched. If it runs an older image than the one just pulled, the "needs your attention" list says to recreate it yourself, because its settings (including the API key) are not something this script knows or prints. This step runs **after** the cleanup on purpose: no container uses the newly pulled image until you recreate the agent, so a cleanup after the pull would delete the update again. The Fing agent is the one image that is deliberately pulled as `:latest` (it is started outside Compose and is not in the version list); the speedtest exporter's `:latest` is the exception that is pinned by digest.
 7. **PADD** is refreshed.
 
 ### Option 2: Ansible playbook
 
-A complete refresh: `git pull` in `~/Repo/internet-pi`, an upgrade of the Ansible collections, the Pi-hole stack's compose file protected from the playbook, the playbook itself, then the stack hardening re-applied and the security stack's compose override put back. A playbook failure exits with `1`. Gravity, the monitoring stack and the Fing agent image are updated afterwards as in option 1 (this method runs no Docker cleanup).
+A complete refresh: `git pull` in `~/Repo/internet-pi`, an upgrade of the Ansible collections, the Pi-hole stack's compose file protected from the playbook, then, in this order:
+
+1. A copy of `~/internet-monitoring/docker-compose.yml` is kept, and an old Unbound is moved to the pinned image **before** the playbook runs (the checked move below): the playbook rewrites that file, and the definition to roll back to has to exist while the move happens.
+2. The playbook itself. A failure exits with `1`.
+3. The stack hardening is re-applied to the file the playbook just wrote (so it cannot undo the pinning, the log limits or the port containment), and the security stack's compose override is put back.
+
+Gravity, the monitoring stack and the Fing agent image are updated afterwards as in option 1 (this method runs no Docker cleanup). A file the playbook renders from its own template defines only what internet-pi ships: a service you added to the base file by hand is not in the file the playbook writes (the copy taken before is where to find it again).
 
 ### How the monitoring stack is updated
 
 The monitoring stack update is built so that one failing service never skips the others:
 
 1. Missing configuration files of the security services are installed (existing ones are never overwritten) and the compose override is made sure of.
-2. **ntopng is built locally, never pulled.** The pinned `.deb` packages are fetched and the image is built with `docker compose build --pull ntopng` (`--pull` refreshes the Debian base image). If the packages cannot be fetched, the rebuild is skipped, the problem is recorded, and the ntopng that is running keeps running. See [ntopng is built locally](#ntopng-is-built-locally).
-3. **Every other service is pulled on its own**, one at a time. A failed pull is recorded and that service keeps its current image.
-4. **Unbound is validated before it is started or recreated.** `unbound-checkconf` checks `unbound/unbound.conf`, in a throwaway container of the Unbound image (or with the host's `unbound-checkconf`). If the configuration is invalid, Unbound is **not** restarted and the problem is reported. If it is valid and was edited after the running container started, Unbound is **recreated** to apply it, because Compose alone would leave the old configuration running when the image is unchanged. An update that changed nothing never recreates Unbound.
-5. The stack is started with `docker compose up -d --no-build`. If that fails, the services are started one by one so one broken service does not block the rest.
-6. If Unbound was recreated and Pi-hole uses it as its upstream, the "needs your attention" list says to run `docker restart pihole` if DNS stops answering.
-7. Prometheus is connected to Alertmanager if it is not already.
+2. **An old Unbound is moved first**, in the checked order described in [The Unbound move](#the-unbound-move) (a no-op when Unbound already runs the pinned image).
+3. **ntopng is built locally, never pulled.** The pinned `.deb` packages are fetched and the image is built with `docker compose build --pull ntopng` (`--pull` refreshes the Debian base image). If the packages cannot be fetched, the rebuild is skipped, the problem is recorded, and the ntopng that is running keeps running. See [ntopng is built locally](#ntopng-is-built-locally).
+4. **Every other service is pulled on its own**, one at a time. A failed pull is recorded and that service keeps its current image.
+5. **Unbound is validated before it is started or recreated.** `unbound-checkconf` checks the files in `unbound/custom.conf.d/` together with the image's own configuration, in a throwaway container of the pinned Unbound image (its `unbound-checkconf` binary is run directly: the image has no shell), or with the host's `unbound-checkconf`. If the configuration is invalid, Unbound is **not** restarted and the problem is reported. If it is valid and a file in `custom.conf.d/` was edited after the running container started, Unbound is **recreated** to apply it, because Compose alone would leave the old configuration running when the image is unchanged. An update that changed nothing never recreates Unbound.
+6. The stack is started with `docker compose up -d --no-build`. If that fails, the services are started one by one so one broken service does not block the rest. A service whose image string was moved to a pinned one is recreated once, because Compose sees a changed definition; the next run finds nothing to do.
+7. If Unbound was recreated by an edit and Pi-hole uses it as its upstream, the "needs your attention" list says to run `docker restart pihole` if DNS stops answering (the checked move restarts Pi-hole itself).
+8. Prometheus is connected to Alertmanager if it is not already.
 
 ### Result
 
@@ -398,7 +434,7 @@ On the second run the script lists what is going to be removed and asks you to t
 | `infrastructure` | `docker`: `remove_completely` | **Danger:** removes Docker itself, and with it every container including the Fing agent. Enabling the whole `infrastructure` category does **not** include this item |
 | `infrastructure` | `ansible` | Removes the Ansible virtual environment, collections and configuration, and the Ansible packages installed from the system |
 | `system_modifications` | `hostname` | Restores the original hostname (default `raspberrypi`) |
-| `system_modifications` | `rpi_connect` | Restores `rpi-connect` and removes `rpi-connect-lite` |
+| `system_modifications` | `rpi_connect` | Only if setup installed Connect (you opted in with `DS_ENABLE_RPI_CONNECT`): removes `rpi-connect-lite` and restores a `rpi-connect` that was there before. If you did not opt in, setup changed nothing and so does this item; a Connect you turned on yourself is yours to turn off (`rpi-connect off`) |
 | `system_modifications` | `pi5_optimizations` | Reverts the boot configuration, GPU memory and boot target changes (Pi 5 only) |
 | `system_modifications` | `padd` | Removes PADD from the Pi-hole container and its aliases from `~/.bashrc` |
 | `system_modifications` | `docker_group` | Removes your user from the `docker` group (log in again afterwards) |
@@ -410,7 +446,7 @@ For Docker, switch on one of the two child items; the `docker` entry itself does
 
 ### The Security Stack Is Removed With the Monitoring Stack
 
-The five security services run inside the monitoring stack, so removing `internet_monitoring` **removes all five**: their containers, volumes (Suricata logs, ntopng data, Alertmanager and ntfy data) and the files in `~/internet-monitoring`, including your edits to `unbound/unbound.conf`. Keep a copy first if you want it. The plan's instructions, its impact text and the confirmation screen all say so.
+The five security services run inside the monitoring stack, so removing `internet_monitoring` **removes all five**: their containers, volumes (Suricata logs, ntopng data, Alertmanager and ntfy data) and the files in `~/internet-monitoring`, including your edits to the files in `unbound/custom.conf.d/`. Keep a copy first if you want it. The plan's instructions, its impact text and the confirmation screen all say so.
 
 - The script checks afterwards that no container of the project is left, and reports `removed`, `incomplete` (with the `docker rm -f` command) or that it could not check because Docker is not reachable.
 - If Pi-hole uses Unbound as its upstream, DNS stops working once Unbound is gone. The script warns about it and prints the command that points Pi-hole at public resolvers, `docker exec pihole pihole-FTL --config dns.upstreams '["1.1.1.1","1.0.0.1"]'`. It never changes Pi-hole's settings itself.
@@ -420,9 +456,12 @@ The five security services run inside the monitoring stack, so removing `interne
 
 `remove.sh` never removes:
 
-- the **Death Star Bridge**: its files, its crontab entries and its firewall rule (the script has no firewall or crontab handling at all),
-- the **Fing agent**: the `FingAgent` container, image and volumes, and
-- **`pi-audit.sh`**.
+- the **Death Star Bridge**: its files, its crontab entries and its firewall rule (the script never touches the Bridge's crontab lines or any firewall rule),
+- the **Fing agent**: the `FingAgent` container, image and volumes,
+- **`pi-audit.sh`**, and
+- the **system hardening** that `setup.sh` and `update.sh` applied: the journal and SSH drop-ins, ModemManager being off, the diagnostic tools, the Docker log defaults in `/etc/docker/daemon.json`, the UFW rules and the removed console autologin. These are safe to keep (they are on a DNS server for good reasons), and each one is a single file or one command to undo: see [System Hardening](#system-hardening).
+
+The exception is the two **Suricata cron jobs**, because they run from `~/internet-monitoring` and would fail every night once `remove.sh` has deleted it. When that directory is gone, `remove.sh` saves your crontab to `~/.deathstar-backups/crontab.<timestamp>` and removes exactly the lines `setup.sh` and `update.sh` added: a `# deathstar-pi-hole-setup: Suricata ...` comment followed by a job that runs from that directory. Every other line stays as it was, a job of your own that names `internet-monitoring` is reported, and a crontab it cannot read (cron not allowed for you, a locked spool) is left alone.
 
 The Docker cleanup is careful with the Fing agent. A running `FingAgent` is never touched by it. If it is stopped, the cleanup only removes unused images, volumes and build cache, so the stopped container, its image and its volumes survive. Only `remove_completely` takes it away, because it removes Docker.
 
@@ -434,13 +473,15 @@ The security stack is five services that `setup.sh` installs, `update.sh` keeps 
 
 | Service | Container | Image | Reachable on | What it does |
 |---------|-----------|-------|--------------|--------------|
-| Unbound | `internet-monitoring-unbound-1` | `mvance/unbound-rpi:1.22.0` | Port 5335 on the Docker network `internet-monitoring-back-tier` only. **No host port** | Validating, recursive DNS resolver with DNSSEC; only Pi-hole talks to it |
-| Suricata | `internet-monitoring-suricata-1` | `jasonish/suricata:8.0` | Host network, on the capture interface | Intrusion **detection**: raises alerts, blocks nothing |
+| Unbound | `internet-monitoring-unbound-1` | `klutchell/unbound:1.26.3` | Port 5335 on the Docker network `internet-monitoring-back-tier` only. **No host port** | Validating, recursive DNS resolver with DNSSEC; only Pi-hole talks to it |
+| Suricata | `internet-monitoring-suricata-1` | `jasonish/suricata:8.0.9` | Host network, on the capture interface | Intrusion **detection**: raises alerts, blocks nothing |
 | ntopng | `internet-monitoring-ntopng-1` | `ntopng-arm64:7.1`, built locally | `127.0.0.1:3000` (host network) | Traffic analysis |
-| Alertmanager | `internet-monitoring-alertmanager-1` | `prom/alertmanager:latest` | `127.0.0.1:9093` | Routes Prometheus alerts to ntfy |
-| ntfy | `internet-monitoring-ntfy-1` | `binwiederhier/ntfy:latest` | Port 8085 on the Pi's **tailnet address only** (`NTFY_BIND_ADDRESS`), no login | Push notifications, topic `deathstar-alerts` |
+| Alertmanager | `internet-monitoring-alertmanager-1` | `prom/alertmanager:v0.35.1` | `127.0.0.1:9093` | Routes Prometheus alerts to ntfy |
+| ntfy | `internet-monitoring-ntfy-1` | `binwiederhier/ntfy:v2.38.4` | Port 8085 on the Pi's **tailnet address only** (`NTFY_BIND_ADDRESS`), no login | Push notifications, topic `deathstar-alerts` |
 
-The template makes the same choices as the live Pi where they matter: Unbound publishes nothing, ntfy is bound to the tailnet address, Suricata keeps its state in the bind mounts `./suricata/etc`, `./suricata/lib` and `./suricata/log`, ntopng's Redis stays on port 6379 with its dump in `/var/lib/ntopng/dump.rdb`, and every container's log is capped at 3 files of 10 MB (Docker's `json-file` driver, `max-size: 10m`, `max-file: 3`) so a chatty container cannot fill the disk.
+Every tag above (and those of the rest of the stack) comes from one list, `lib/stack_versions.sh`: see [Pinned Images and the Migration](#pinned-images-and-the-migration).
+
+The template makes the same choices as the live Pi where they matter: Unbound publishes nothing, ntfy is bound to the tailnet address, Suricata keeps its state in the bind mounts `./suricata/etc`, `./suricata/lib` and `./suricata/log`, ntopng's Redis stays on port 6379 (started with `--dont-change-user`) with its dump in `/var/lib/ntopng/dump.rdb`, Suricata stays detection-only (never inline), and every container's log is capped at 3 files of 10 MB (Docker's `json-file` driver, `max-size: 10m`, `max-file: 3`) so a chatty container cannot fill the disk. The template spells that logging block out for each service instead of using a YAML anchor: the renderer copies single services into the override file, and a top-level anchor would not travel with them.
 
 A complete install runs 10 containers in the `internet-monitoring` project (`prometheus`, `grafana`, `nodeexp`, `ping`, `speedtest` and the five above) and 2 in the Pi-hole project (`pihole`, `pihole-exporter`). The [Fing agent](#fing-agent-and-bridge) is a 13th container that is not part of either project. Check what Compose renders with `cd ~/internet-monitoring && docker compose config --quiet`.
 
@@ -449,18 +490,20 @@ A complete install runs 10 containers in the `internet-monitoring` project (`pro
 internet-pi owns `~/internet-monitoring/docker-compose.yml` and rewrites it on every playbook run, so the security services are not put in that file. Instead:
 
 - `setup.sh` and `update.sh` write the services the base file does not define to `~/internet-monitoring/docker-compose.override.yml`, which Compose merges automatically. The definitions come from `stack/internet-monitoring/docker-compose.security.yml`. The override starts with the line `# Generated by deathstar-pi-hole-setup (lib/security_stack.sh) - do not edit`.
-- A file without that marker line is never modified. A service the base file already defines (as on a Pi where they were added by hand) is never touched, and when the base file defines all five, no override is written.
+- A file without that marker line is never modified. A service the base file already defines (as on a Pi where they were added by hand) is never **added** or replaced: when the base file defines all five, no override is written. The one narrow exception is moving a *known-old* definition forward: see [Pinned Images and the Migration](#pinned-images-and-the-migration).
 - While the Ansible playbook runs, the override is set aside as `docker-compose.override.yml.paused` and put back afterwards. If a run is interrupted, the next run restores it.
 - Six files are copied from `stack/internet-monitoring/` to `~/internet-monitoring/`, **only when they are missing, and only for a service the override defines**. An existing file is never overwritten; one that differs from the repo's is listed once as "Kept your existing ...". A file for a service that the Pi's own `docker-compose.yml` defines is not installed at all. `ntfy/server.yml` is the example: this repo's template mounts it, but the ntfy that a Pi's own compose file defines (as on the live Pi) may not, and then the copy would sit there unused.
 
 | File | Purpose |
 |------|---------|
-| `unbound/unbound.conf` | Unbound configuration |
-| `unbound/ROLLBACK.txt` | How to back up, validate, roll back and verify the Unbound configuration |
+| `unbound/custom.conf.d/deathstar.conf` | Our Unbound settings (the image's own config supplies the root hints and the trust anchor) |
+| `unbound/ROLLBACK.txt` | How to back up, validate, roll back and verify the Unbound configuration, and how to go back to the old image |
 | `alertmanager/alertmanager.yml` | Sends every alert to ntfy |
 | `ntfy/server.yml` | ntfy settings (installed only where this repo's template defines ntfy) |
 | `ntopng/Dockerfile` | Builds the local ntopng image |
 | `ntopng/entrypoint.sh` | Starts ntopng's private Redis (port 6379, data in `/var/lib/ntopng/dump.rdb`), then ntopng |
+
+A seventh file, `suricata/rotate-suricata-logs.sh`, is installed by the Suricata upkeep step (see [Suricata upkeep](#suricata-upkeep)), also only when it is missing.
 
 Two settings live in `~/internet-monitoring/.env`, and `setup.sh` writes each one only when it is not set there already, so a value you changed is kept:
 
@@ -469,31 +512,50 @@ Two settings live in `~/internet-monitoring/.env`, and `setup.sh` writes each on
 
 ### Unbound
 
-The shipped configuration is a validating, recursive resolver with DNSSEC hardening, rebind protection, QNAME minimisation, prefetching and serving expired entries while it refreshes. It answers only the private address ranges, and has logging and remote control switched off.
+The image is `klutchell/unbound:1.26.3`: maintained, multi-arch and **distroless**, which means there is no shell in it. That one fact shapes everything below: nothing in this repo runs `sh` in the container, every `docker exec` names the binary (`drill`, `unbound-checkconf`), and the healthcheck is `CMD`, never `CMD-SHELL` (a shell healthcheck cannot run at all in this image). It replaces `mvance/unbound-rpi:1.22.0`, the last tag its upstream ever published; see [The Unbound move](#the-unbound-move) for how an existing Pi is moved over, and how to go back.
+
+Our settings are one file, `~/internet-monitoring/unbound/custom.conf.d/deathstar.conf` (shipped as `stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf`), mounted read-only at `/etc/unbound/custom.conf.d`. The image's own `/etc/unbound/unbound.conf` supplies the root hints, the DNSSEC trust anchor and the user and logging settings, and ends by including `custom.conf.d/*.conf`, so the file carries only our settings: a validating, recursive resolver on port 5335 with DNSSEC hardening, rebind protection, prefetching and capped caches. It answers any source (`access-control: 0.0.0.0/0 allow`), which is safe only because nothing is published on the host.
 
 **Unbound publishes no port on the Pi**, as on the live Pi. It is reachable only by containers on the Docker network `internet-monitoring-back-tier`, which in practice means Pi-hole (`unbound#5335`). So `dig @127.0.0.1 -p 5335` on the Pi finds nothing; ask Unbound from inside its own container, as its healthcheck does. If you prefer a loopback port for `dig`, publish it yourself in your own override (`127.0.0.1:5335:5335/tcp` and `/udp`): `pi-audit.sh` accepts loopback with a note and warns about any other address.
+
+**The `drill` argument order matters.** The port goes before the server: `drill -p 5335 @127.0.0.1 cloudflare.com A`. The old image's `drill` accepted the reverse order; this build ignores the port when the server comes first and asks port 53, which is not Unbound, so the container looked unhealthy while DNS worked perfectly. The healthcheck, `pi-audit.sh`, `ROLLBACK.txt` and the swap's own checks all use `-p 5335 @127.0.0.1`, and `integrity-check.sh` fails on the reverse.
 
 The two values tuned on the live Pi are:
 
 ```text
-tcp-idle-timeout: 120000    # MILLISECONDS = 2 minutes
+tcp-idle-timeout: 300000    # MILLISECONDS; Unbound applies 120000 (2 minutes)
 incoming-num-tcp: 100
 ```
 
-The unit is milliseconds. An earlier `tcp-idle-timeout: 300` meant 300 milliseconds and caused about 900 warnings a day, so never go back to it. Unbound 1.22 limits `tcp-idle-timeout` to 120000 ms (2 minutes). The live Pi's file says `300000`, which 1.22 clamps to the same `120000` (checked with `unbound-checkconf -o tcp-idle-timeout` on both files), so the two behave identically and the shipped file states the value that is applied.
+The unit is milliseconds. An earlier `tcp-idle-timeout: 300` meant 300 milliseconds and caused about 900 warnings a day, so never go back to it. Unbound itself caps `tcp-idle-timeout` at 120000 ms (2 minutes): the `300000` in the file is applied as `120000`, which is the value the audit wants, so don't fight it. Read the applied value, not the file: `docker exec internet-monitoring-unbound-1 unbound-checkconf -o tcp-idle-timeout /etc/unbound/unbound.conf`. `pi-audit.sh` reads the effective value the same way and accepts anything from one second up.
 
-**`root-hints` is not set.** The live Pi's file has `root-hints: "/opt/unbound/etc/unbound/root.hints"`, but the `mvance/unbound-rpi` image does not ship that file; the live Pi gets it from its whole-directory mount. This repo mounts only `unbound.conf`, so the line would stop Unbound from starting. Without it Unbound uses the root hints built into 1.22. To match the live file, save InterNIC's `named.root` as `unbound/root.hints`, mount it at that path and add the line.
+**There is no `root-hints` line any more.** The old config pointed at a `root.hints` file that only a whole-directory mount supplied (the old image did not ship it, and the line would stop Unbound from starting where the file was missing). The new image ships the root hints and the trust anchor, so the line, the file and the mount are all gone.
 
-**Validated before every restart.** `setup.sh` and `update.sh` run `unbound-checkconf` on `unbound/unbound.conf`, in a throwaway container of the Unbound image (the host's `unbound-checkconf` is the fallback), before Unbound is started or recreated. An invalid file means Unbound is not restarted and the problem is reported. `update.sh` also recreates Unbound when the file is valid and newer than the running container. `unbound/ROLLBACK.txt` has the manual steps:
+**Validated before every restart, without a shell.** `setup.sh` and `update.sh` run the image's own `unbound-checkconf` binary directly as the entrypoint of a throw-away container, against the real config path `/etc/unbound/unbound.conf` (which includes `custom.conf.d/`) and with the same mounts a recreate would load:
 
 ```bash
 cd ~/internet-monitoring
-cp unbound/unbound.conf unbound/unbound.conf.bak-$(date +%Y%m%d)    # back up before changing it
-# edit the file, validate it (the command is in ROLLBACK.txt), then recreate, not just restart:
-docker compose up -d --force-recreate unbound
+docker compose run --rm --no-deps --entrypoint unbound-checkconf unbound /etc/unbound/unbound.conf
+```
+
+The check also requires the config to put Unbound on port 5335 (the image default is 53, which would pass the syntax check and still leave Pi-hole without an upstream). The result has three values: valid, invalid (Unbound is not restarted and the problem is reported), and not checked (Docker could not run it: the host's `unbound-checkconf` is the fallback, run on the custom files inside a minimal config of their own). `update.sh` also recreates Unbound when a file in `custom.conf.d/` is valid and newer than the running container, as before, and it never recreates it when nothing changed. `unbound/ROLLBACK.txt` has the manual steps:
+
+```bash
+cd ~/internet-monitoring
+# keep the backup beside the folder, not in it: Unbound reads every *.conf in custom.conf.d/
+cp unbound/custom.conf.d/deathstar.conf unbound/deathstar.conf.bak-$(date +%Y%m%d)
+# edit the file, validate it (command above), then recreate (not just restart) and restart Pi-hole:
+docker compose up -d --force-recreate --no-deps unbound
+docker restart pihole
 # Unbound publishes no port: ask it inside its own container (the first command is its healthcheck)
-docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com        # answers
-docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 dnssec-failed.org     # SERVFAIL: DNSSEC works
+docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com A       # answers
+docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 dnssec-failed.org      # SERVFAIL: DNSSEC works
+```
+
+**The audit shim.** A Pi that was moved over by hand carries a one-line file mounted at the old path `/opt/unbound/etc/unbound/unbound.conf`, there only so that the audit kept passing. `pi-audit.sh` now reads `/etc/unbound/unbound.conf` and no longer needs it, so it can go. The repo leaves removing it to you on purpose: dropping the mount means recreating Unbound, and an update that recognises a Pi as current must recreate nothing. `update.sh` reports the mount and prints the one-line instruction, and `pi-audit.sh` notes it. To remove it, delete that one line (`...:/opt/unbound/etc/unbound/unbound.conf:ro`) from the `unbound` service's `volumes:` in `~/internet-monitoring/docker-compose.yml`, then recreate Unbound and restart Pi-hole:
+
+```bash
+cd ~/internet-monitoring && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole
 ```
 
 ### Switching Pi-hole to Unbound
@@ -504,7 +566,7 @@ A fresh install runs Unbound but **does not change Pi-hole's upstream**. To swit
 docker exec pihole pihole-FTL --config dns.upstreams '["unbound#5335"]'
 ```
 
-Pi-hole reaches Unbound by name over the shared Docker network `internet-monitoring-back-tier`. Pi-hole's resolver looks that name up once, when it starts, so after Unbound's container is recreated (a new address) run `docker restart pihole`. `update.sh` tells you when that is needed. To go back to public resolvers:
+Pi-hole reaches Unbound by name over the shared Docker network `internet-monitoring-back-tier`. Pi-hole's resolver looks that name up once, when it starts, so after Unbound's container is recreated (a new address) run `docker restart pihole`. `update.sh` does that restart itself when it moves Unbound to the new image (see [The Unbound move](#the-unbound-move)), and tells you when it is needed after a settings change. To go back to public resolvers:
 
 ```bash
 docker exec pihole pihole-FTL --config dns.upstreams '["1.1.1.1","1.0.0.1"]'
@@ -536,9 +598,9 @@ ntopng is never pulled. `setup.sh` and `update.sh` build the image `ntopng-arm64
 
 ### Suricata
 
-Suricata captures on `DS_CAPTURE_IFACE` as an intrusion **detection** system: it writes alerts and blocks nothing. It keeps its state in bind mounts under `~/internet-monitoring/suricata/`, as on the live Pi: `etc` (its configuration, which the image fills in at the first start), `lib` (the rules) and `log` (`eve.json` and the other logs). `setup.sh` creates the three folders as your user.
+The image is `jasonish/suricata:8.0.9`. Suricata captures on `DS_CAPTURE_IFACE` as an intrusion **detection** system: it writes alerts and blocks nothing (it is never inline). It keeps its state in bind mounts under `~/internet-monitoring/suricata/`, as on the live Pi: `etc` (its configuration, which the image fills in at the first start), `lib` (the rules) and `log` (`eve.json` and the other logs). `setup.sh` creates the three folders as your user. The state lives in those bind mounts, so recreating the container (an image change, for example) never touches it, and neither does `update.sh`.
 
-When Suricata has no rules, `setup.sh` loads the Emerging Threats Open ruleset once with `suricata-update` (and restarts a Suricata that was already running). **Nothing in this repo updates the rules or rotates the logs after that, `update.sh` included.** The live Pi does both from cron, so on a fresh install they are your next step: see [Suricata upkeep](#suricata-upkeep). To refresh the rules once by hand:
+When Suricata has no rules, `setup.sh` loads the Emerging Threats Open ruleset once with `suricata-update` (and restarts a Suricata that was already running). From then on two cron jobs keep it up: rule updates at 04:00 and log rotation at 04:30, installed by `setup.sh` and `update.sh` when you have none (see [Suricata upkeep](#suricata-upkeep)). To refresh the rules once by hand:
 
 ```bash
 cd ~/internet-monitoring
@@ -549,40 +611,22 @@ If Suricata is not running yet, use `docker compose run --rm --no-deps suricata 
 
 ### Suricata upkeep
 
-The live Pi runs two cron jobs that this repo does **not** install. Without them a fresh install loads the rules once, lets them go stale, and lets `eve.json` grow without limit.
+Two cron jobs keep Suricata healthy. Without them a Pi loads the rules once, lets them go stale, and lets the logs grow without limit: on the live Pi `stats.log` reached 1.7 GB because the rotation script it had did not list it.
 
-| Job | On the live Pi | On a fresh install |
-|-----|----------------|--------------------|
-| Rule updates | `suricata-update`, daily at 04:00 | A cron line (below) |
-| `eve.json` rotation | Daily at 04:30, by `/home/r2-d2/netscan/suricata-log-rotate.sh` | A logrotate rule (below) |
+| Job | Cron line `setup.sh` and `update.sh` add when missing |
+|-----|------------------------------------------------------|
+| Rule updates, 04:00 | `0 4 * * * cd '<dir>' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null` |
+| Log rotation, 04:30 | `30 4 * * * '<dir>/suricata/rotate-suricata-logs.sh' >/dev/null` |
 
-`setup.sh` prints both steps in its closing summary when it finds no cron job or logrotate rule for them, and `pi-audit.sh` (so `status.sh` too) warns when the rules are more than 7 days old. Nothing installs them on its own.
+`<dir>` is `~/internet-monitoring`, written out as an absolute path. Each line follows a `# deathstar-pi-hole-setup:` comment so you can find it. Both scripts run this step on every run (`setup.sh` as part of the security stack, `update.sh` as part of its system hardening), it is idempotent, and it is skipped when Suricata is not part of the install.
 
-**Rule updates.** `suricata-update` reloads the rules into the running Suricata by itself (the image's `update.yaml` runs `suricatasc -c reload-rules`), so no restart is needed. Add this line with `crontab -e`:
+**The rotation script** is `suricata/rotate-suricata-logs.sh`, shipped in this repo and copied to `~/internet-monitoring/suricata/` when missing (a copy you changed is kept). Inside the container it rotates `eve.json`, `fast.log`, `suricata.log` and `stats.log`: each is renamed to `<log>.<YYYYMMDD>`, Suricata is told to open fresh files with `suricatasc -c reopen-log-files`, and only then are the renamed files gzipped, because Suricata keeps writing to the old file until it reopens. If Suricata does not confirm the reopen, the names are put back and nothing is compressed or deleted. The newest 7 gzipped days of each log are kept; only archives named `<log>.<YYYYMMDD>*.gz` are ever removed. Settings (environment): `DS_SURICATA_KEEP` (7), `DS_SURICATA_LOGS`, `DS_SURICATA_SERVICE` and `DS_MONITORING_DIR`. Run it by hand to rotate now: `~/internet-monitoring/suricata/rotate-suricata-logs.sh`.
 
-```cron
-0 4 * * * cd ~/internet-monitoring && docker compose exec -T suricata suricata-update
-```
+**A job you already have wins.** Before adding anything the scripts look for a rule-update job and a rotation job of any kind: your crontab (including the scripts it runs: the live Pi keeps its two jobs as scripts in `~/netscan/`, where the cron line itself never says "suricata"), `/etc/crontab`, `/etc/cron.d`, `/etc/cron.daily`, `/etc/cron.hourly`, and a logrotate rule for `eve.json`. A match means nothing is added for that job, so nothing is duplicated, and a working setup is left as it is. The one change made to it: a rotation script of yours that does not list `stats.log` gets it added next to `suricata.log` (the old script is kept as `<script>.bak.<timestamp>`, and the edit is undone if `bash -n` rejects the result). A list of any other shape is reported and left alone, and so is a rotation job written straight into the crontab, or a logrotate rule: they must name `stats.log` themselves. Your crontab is saved to `~/.deathstar-backups/crontab.<timestamp>` before it is changed.
 
-**Log rotation.** The live rotation script is not in this repo, so its contents are not reproduced. This logrotate rule does the same job in the standard way: it rotates `eve.json` daily, keeps 7 compressed copies and truncates the file in place, so Suricata keeps writing to it without a restart. `su root root` matters: when your user's umask is 002 (the Debian default for a user with a private group) the folder `suricata/log` is created group-writable, and without `su` logrotate skips such a folder as insecure.
+**Not installed, and reported instead,** when the `crontab` command is missing (`sudo apt install cron`, then re-run `./update.sh`) or when the path contains a `%`, which cron cannot take in a command.
 
-```bash
-sudo tee /etc/logrotate.d/suricata-eve >/dev/null <<EOF
-$HOME/internet-monitoring/suricata/log/eve.json {
-    su root root
-    daily
-    rotate 7
-    compress
-    delaycompress
-    copytruncate
-    missingok
-    notifempty
-}
-EOF
-sudo logrotate -d /etc/logrotate.d/suricata-eve     # dry run: prints what it would do, changes nothing
-```
-
-On a minimal system, `sudo apt install cron logrotate` first. The rule's syntax was checked with `logrotate -d`, and a forced run was tried on a copy of `eve.json`, in the Suricata image's logrotate (3.18); Debian 13 ships a newer logrotate that reads the same directives. It has not been run on a Pi.
+`pi-audit.sh` (so `status.sh` too) warns when the rules are more than 7 days old and when any of the four logs is over 1 GiB, which means nothing rotates it. To undo: remove the two lines with `crontab -e`, and delete the script if you like. `remove.sh` takes them out for you together with the monitoring directory (see [What Is Left in Place](#what-is-left-in-place)).
 
 ### Alerts: Prometheus, Alertmanager and ntfy
 
@@ -600,14 +644,184 @@ On a minimal system, `sudo apt install cron logrotate` first. The rule's syntax 
 
 The Fing agent and the Death Star Bridge exist on the live Pi but are **checked, not managed** by this repo.
 
-- **Fing agent**: a container named `FingAgent` (image `fing/fing-agent:latest`) started by hand outside Compose. Its local API (read-only) is on port 49090. `update.sh` pulls the newest image and tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. If the container is missing, `pi-audit.sh` fails when its API key file exists (the agent was set up here and is gone) and only notes it when there is no key file (a Pi that never had the optional agent). Its API key is never stored in this repo, never printed and never put on a command line.
-- **Bridge**: the web app in `~/network-dashboard`. Its UI is HTTPS only, on port 8443, behind a passkey login: an unauthenticated request is redirected (302) to `/login`, the APIs answer 401, and localhost is exempt, so the Pi's own scripts and the speaker announcements keep working. Plain HTTP on port 8080 is open to the LAN but serves it only the Cast announcement (`/cast-announce.mp3`) that the speakers fetch; the UI and the APIs answer 403 to anything but localhost. A private CA that never leaves the Pi signs its certificate. It is started from your crontab. `pi-audit.sh` checks it, `setup.sh` keeps the Pi's existing firewall rules for ports 8443 and 8080 exactly as they were when it resets UFW (it never creates one: the rules are yours to add), and `remove.sh` leaves it alone. Nothing here changes how it is exposed. The audit's requests to the Pi's own LAN and tailnet addresses never leave the Pi, so they show what the Bridge answers to a client that is not localhost, not whether UFW lets the speakers through.
+- **Fing agent**: a container named `FingAgent`, started by hand outside Compose (image `fing/fing-agent:latest`, one of the two named exceptions to the pinned-images rule: `update.sh` pulls its newest image). Its local API (read-only) is on port 49090. `update.sh` tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. Its log is capped by the Docker daemon default (`/etc/docker/daemon.json`, see [System Hardening](#system-hardening)) whenever it is recreated. If the container is missing, `pi-audit.sh` fails when its API key file exists (the agent was set up here and is gone) and only notes it when there is no key file (a Pi that never had the optional agent). Its API key is never stored in this repo, never printed and never put on a command line. `setup.sh` keeps the Pi's existing firewall rules for the agent (port 44444, tcp and udp) exactly as they were when it resets UFW, and never creates them.
+- **Bridge**: the web app in `~/network-dashboard`. Its UI is HTTPS only, on port 8443, behind a passkey login: an unauthenticated request is redirected (302) to `/login`, the APIs answer 401, and localhost is exempt, so the Pi's own scripts and the speaker announcements keep working. Plain HTTP on port 8080 is open to the LAN but serves it only the Cast announcement (`/cast-announce.mp3`) that the speakers fetch; the UI and the APIs answer 403 to anything but localhost. A private CA that never leaves the Pi signs its certificate. It is started from your crontab by its full path, which is how its watchdog finds the process. `pi-audit.sh` checks it, `setup.sh` keeps the Pi's existing firewall rules for ports 8443 and 8080 exactly as they were when it resets UFW (it never creates one: the rules are yours to add), and `remove.sh` leaves it alone. Nothing here changes how it is exposed. The audit's requests to the Pi's own LAN and tailnet addresses never leave the Pi, so they show what the Bridge answers to a client that is not localhost, not whether UFW lets the speakers through.
+- **Tor SOCKS proxy** (port 9050, tailnet-scoped rule) is also outside this repo; its firewall rule is preserved the same way. See [System Hardening](#system-hardening).
 
 ### Safe to Re-run
 
-- `./setup.sh` can be run again at any time, with or without its state file. Running security services are not recreated (`up -d --no-recreate`), the six files above are never overwritten, and a service that the base Compose file already defines is left alone.
-- `./update.sh` pulls and rebuilds, validates the Unbound configuration before it restarts Unbound, recreates Unbound when you edited `unbound.conf` and the edit passes validation (an invalid edit leaves the running Unbound alone), and carries on when one service fails.
-- Neither script changes Pi-hole's upstream, the Bridge or the Fing agent's container, and neither installs the [Suricata cron jobs](#suricata-upkeep).
+- `./setup.sh` can be run again at any time, with or without its state file. Running security services are not recreated (`up -d --no-recreate`), the files above are never overwritten, and a service that the base Compose file already defines is not added or replaced. The exception is a base-defined Unbound that still runs the old image: it is moved by the checked swap (see [The Unbound move](#the-unbound-move)). The system-hardening steps are idempotent, and the UFW reset keeps the rules it does not own.
+- `./update.sh` pulls and rebuilds (ntopng is built, never pulled), migrates known-old definitions, validates the Unbound configuration before it restarts Unbound, recreates Unbound when you edited a file in `custom.conf.d/` and the edit passes validation (an invalid edit leaves the running Unbound alone), and carries on when one service fails. A second run changes nothing and recreates no container that does not need it.
+- Neither script changes Pi-hole's upstream, whether Pi-hole is blocking, the Bridge or the Fing agent's container. `update.sh` also never changes how anyone logs in to a running system.
+
+---
+
+## Pinned Images and the Migration
+
+Every container image is pinned to the version that was checked on the live Pi on 2026-12-19: each tag resolves to the image that was already running, and exists for arm64. A pin means an update never changes a version under you; you change one on purpose, in one place. And because the pins are what the live Pi runs, an older install that still has floating `:latest` tags is brought forward to the same images.
+
+### One list of versions
+
+`DS_STACK_IMAGES` in `lib/stack_versions.sh` holds one `<compose service>=<image>` line per service. The scripts read it. The compose template is static YAML and cannot, so `integrity-check.sh` compares the two and fails when they disagree.
+
+| Service | Image | Defined in |
+|---------|-------|------------|
+| `pihole` | `pihole/pihole:2026.11.0` | `~/pi-hole/docker-compose.yml` |
+| `pihole-exporter` | `ekofr/pihole-exporter:v1.4.0` | `~/pi-hole/docker-compose.yml` |
+| `prometheus` | `prom/prometheus:v3.17.0` | `~/internet-monitoring/docker-compose.yml` |
+| `grafana` | `grafana/grafana:13.4.0` | `~/internet-monitoring/docker-compose.yml` |
+| `ping` (blackbox exporter) | `prom/blackbox-exporter:v0.30.0` | `~/internet-monitoring/docker-compose.yml` |
+| `nodeexp` | `prom/node-exporter:v1.13.1` | `~/internet-monitoring/docker-compose.yml` |
+| `speedtest` | `miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed` | `~/internet-monitoring/docker-compose.yml` |
+| `alertmanager` | `prom/alertmanager:v0.35.1` | the override file, or the base file when it defines it |
+| `ntfy` | `binwiederhier/ntfy:v2.38.4` | the override file, or the base file |
+| `unbound` | `klutchell/unbound:1.26.3` | the override file, or the base file |
+| `suricata` | `jasonish/suricata:8.0.9` | the override file, or the base file |
+| `ntopng` | `ntopng-arm64:7.1` | built on the Pi from `./ntopng` and **never pulled** |
+
+**The speedtest exporter is pinned by digest.** It is abandoned upstream and stays for now; the digest keeps it from changing under the Pi. Its maintained replacement renames the metrics, which would break the Grafana panels, so swapping it is a separate decision. The digest-pinned speedtest exporter and the Fing agent (`fing/fing-agent:latest`, started by hand and pulled by `update.sh` on purpose) are the two named exceptions to "no floating `:latest`".
+
+**Changing a version** is a one-line change, and a test catches what you miss:
+
+1. Edit the service's line in `DS_STACK_IMAGES` (`lib/stack_versions.sh`).
+2. For the five security services (`alertmanager`, `ntfy`, `unbound`, `suricata`, `ntopng`), edit the same tag in `stack/internet-monitoring/docker-compose.security.yml`.
+3. Optionally add the tag you are replacing to `DS_RETIRED_IMAGES`, so `update.sh` moves base files off it too. Without that, any other explicit tag in a base file is somebody's own choice and is left alone.
+4. Run `./integrity-check.sh`. Its "Container Versions" checks fail, naming the line, when the template and the list disagree, when a `:latest` is back for a listed service, when a log limit is missing or when Unbound's healthcheck is not `CMD`.
+
+### What the migration recognises
+
+internet-pi rewrites `~/internet-monitoring/docker-compose.yml` on every playbook run, and a Pi like the live one defines all of its services in that file by hand. The override renderer only ever **adds** services the base file lacks. Moving a service the base file already defines is a different job, done by `lib/stack_migration.sh`, and only when the definition matches a **known-old pattern**. `update.sh` runs it on both methods, and the post-playbook hardening runs it again after every playbook run, so a playbook cannot undo it. `setup.sh` runs it too.
+
+| Where it shows | What it becomes |
+|----------------|-----------------|
+| A floating image tag (`:latest`, or none) on a service in the table | The pinned image |
+| `mvance/unbound-rpi:*` Unbound, when the block has the old template's shape | The `klutchell/unbound:1.26.3` block, by the checked move below |
+| `ping` or `speedtest` publishing 9115 or 9798 on every interface | `expose:` only (Prometheus reaches them on the Docker network) |
+| `nodeexp` publishing 9100 on every interface | `127.0.0.1:9100:9100` |
+| `pihole-exporter` publishing 9617 on every interface | `127.0.0.1:9617:9617` |
+| `nodeexp` with `privileged: true` | Not privileged: `/proc`, `/sys` and `/:/rootfs:ro,rslave` are all it needs |
+| `nodeexp` with the deprecated `--collector.filesystem.ignored-mount-points` | `--collector.filesystem.mount-points-exclude` (and `--path.rootfs=/rootfs`), with the `$$` escaping Compose needs |
+| Prometheus with the `--web.console.*` flags | The flags removed (they are gone in Prometheus 3): the command is the config file, the TSDB path and 90d retention |
+| A service of ours with no log limits (Unbound aside, see the rules below) | `logging: *logging` (json-file, 3 files of 10 MB) and the `x-logging: &logging` anchor it points at |
+| Grafana's provisioned datasource with the template's `basicAuthPassword: foobar` | The line removed, as the first-start password is (the playbook copies it back on every run, so the post-playbook hardening removes it again) |
+
+The rules that keep it safe:
+
+- **Known patterns only.** Anything else is reported ("left alone") and not guessed at: a tag of your own (a different Grafana version, say), an extra node-exporter flag, a changed port list, other log options, a layout the line-based parser does not understand. A definition that matches a known-old or a known-current shape is handled; one that matches neither is yours. `update.sh` ends with a line in "needs your attention" saying how many definitions were left alone.
+- **Only the services this repo manages** (the table above) are ever edited or reported. A service it does not know is never touched; the Docker daemon's log default caps its logs whenever it is recreated.
+- **Unbound is edited only inside its checked move.** Any change to its definition makes Compose recreate the resolver, and a recreate without the checks below could leave Pi-hole talking to a resolver address that no longer exists. So a custom Unbound image, or a current one that has no log limits, is reported ("left alone") and not edited; give it the same `logging: *logging` line by hand, then recreate it the way the move does (`docker compose up -d --force-recreate --no-deps unbound && docker restart pihole`). A floating `klutchell/unbound` tag is pinned, with its log limits, by the move itself.
+- **Volumes are never renamed or removed**, because a renamed volume is an empty one. The live Pi's ntfy volume is `ntfy_data` where the template says `ntfy_cache`, and its base file still declares an unused `unbound_data`: both stay exactly as they are.
+- **Prometheus (9090), Grafana (3030) and Pi-hole (53/80/443) are never touched.** They stay reachable from the LAN and the tailnet, as you use them; no authentication is added and no `DOCKER-USER` firewall ruleset either.
+- **Back up, validate, restore.** A compose file is copied to `<file>.bak.<timestamp>` before it is rewritten, `docker compose config -q` checks the result, and the copy is put back when Compose rejects it. This is the same path every other compose edit takes.
+- **Idempotent.** A migrated file is a known-current file, so a second run changes nothing and recreates no container. A service whose `image:` string changed is recreated once, because Compose sees a changed definition.
+- **The old resolver stays available.** `update.sh` never pulls ntopng and never prunes the old Unbound image, and Docker cleanup keeps the rollback image for good.
+- **A Pi that is already current is left alone.** The live Pi is recognised as current: no rewrite, no recreation, DNS untouched.
+
+### The Unbound move
+
+An update that left an abandoned DNS resolver running because the base file defines it would not be an update, so this is the one place the "never touch a base-defined service" rule gives way. The move is the order below, and **DNS is never debugged live**: everything the new resolver needs is checked before anything stops.
+
+1. **Prepare, with nothing stopped.** `custom.conf.d/deathstar.conf` is installed when missing, `klutchell/unbound:1.26.3` is pulled (the old Unbound keeps answering meanwhile), and the image's own `unbound-checkconf` checks the settings against the real config. If any of it fails, nothing is rewritten and the report says "Unbound was NOT changed".
+2. **Rewrite the definition** that declares the old image: a timestamped backup, the new block, `docker compose config -q`. If Compose rejects the result the file is put back and nothing else has happened. The backup (which holds the previous definition) and the old `unbound/unbound.conf` stay in place.
+3. **Recreate Unbound** (`up -d --force-recreate --no-deps unbound`) and wait up to 90 seconds for its healthcheck.
+4. **Restart Pi-hole**, so it looks up the name `unbound` again (it resolves the name only when it starts), unless its upstream is known not to use Unbound.
+5. **Verify.** Unbound answers `cloudflare.com`, `dnssec-failed.org` SERVFAILs (DNSSEC fails closed), Pi-hole answers, and when Unbound is Pi-hole's only upstream Pi-hole passes that SERVFAIL on. Blocking is not tested: it is your own switch.
+6. **Roll back by itself if step 3, 4 or 5 fails.** The copies are put back, the old Unbound is recreated, Pi-hole is restarted, and the rollback only requires that DNS answers. If even that fails, the script says so loudly and points at `unbound/ROLLBACK.txt`, which also has a way to answer DNS from a public resolver meanwhile.
+
+On success it prints the exact command to go back:
+
+```bash
+cp -p <backup> <target> && cd ~/internet-monitoring && docker compose up -d --force-recreate --no-deps unbound && docker restart pihole
+```
+
+and refreshes `unbound/ROLLBACK.txt` (an older, mvance-era copy is kept as `ROLLBACK.txt.pre-klutchell`). A brief blip while Unbound is recreated is expected: Docker's first healthcheck runs after 30 seconds, so Pi-hole may see about 30 to 50 seconds without its upstream.
+
+**The outcomes** (what the run reports): *already current* (nothing to do); *not a known pattern* (an Unbound definition of your own: left alone, and its settings are not checked); *blocked* (prepare or rewrite failed: nothing changed; or Unbound still runs the old image although no compose file declares it any more, so there is no definition to roll back to: it is left running, with the command to move it when DNS can spare a few seconds); *moved*; *rolled back*.
+
+**When it runs.** `update.sh` does it on both methods; on the Ansible method it does it **before** the playbook, because the playbook rewrites the base file and the definition to roll back to has to exist while the move happens. A `setup.sh` re-run does it too. Neither the move nor the pinning touches Pi-hole's upstream setting.
+
+---
+
+## System Hardening
+
+`harden_pi_security` in `setup.sh` already managed UFW, sshd, sysctl, fail2ban and the journal's size. It now also owns the rest below. `lib/system_hardening.sh` holds the code; `setup.sh` applies it, `update.sh` applies the part that needs no question, and `pi-audit.sh` checks it. Each step is idempotent, saves what it changes and undoes a change its validator rejects.
+
+| Setting | `setup.sh` | `update.sh` | `pi-audit.sh` |
+|---------|-----------|-------------|---------------|
+| Persistent journal | applies | applies | warns when volatile |
+| SSH X11 forwarding off | applies | applies | warns when on |
+| No UFW rule for port 3000 | creates none | removes a stale one | warns when one is there |
+| Suricata log rotation and rule updates | installs the cron jobs | installs them | warns when rules or logs are stale |
+| ModemManager off, diagnostic tools | applies | applies | warns when ModemManager runs; checks NVMe, throttling and EEPROM |
+| Docker log defaults (`daemon.json`) | merges | merges | n/a |
+| Console autologin | offers to remove (guarded) | never changes login | **fails** when present |
+| Raspberry Pi Connect | off unless you ask | never touches it | reports its state |
+| Passwordless sudo | never | never | notes that a rule exists |
+
+### Persistent journal
+
+The journal was volatile: `journald.conf` itself said `Storage=volatile`, so there was no log history from before the current boot, which is a bad property on a DNS server. `clean.conf` (100M, 7 days) could not fix that on its own. The scripts write the drop-in `/etc/systemd/journald.conf.d/99-persistent.conf` (`Storage=persistent`, `SystemMaxUse=500M`, `MaxRetentionSec=30day`), make sure `/var/log/journal` exists as `root:systemd-journal` with mode 2755, restart journald and run `journalctl --flush`: a restart alone does not move the volatile logs. A drop-in, not an edit of `journald.conf`, so undo is deleting one file. journald reads drop-ins in name order and the later value wins, so a `clean.conf` that an earlier `setup.sh` wrote (recognised byte for byte) would override the new limits: it is retired to `clean.conf.bak.<timestamp>`. One you edited is only reported.
+
+### SSH X11 forwarding
+
+`/etc/ssh/sshd_config.d/99-hardening.conf` contains `X11Forwarding no`. The `Include` sits at the top of `sshd_config` and sshd keeps the first value it reads, so the drop-in wins over the main file. The scripts run `sshd -t` before reloading ssh and put the file back when sshd rejects it. Password authentication is never touched: it stays whatever you set. If another file read earlier still sets `X11Forwarding yes`, the scripts say which setting is in force.
+
+### UFW: what the reset keeps
+
+`ufw --force reset` deletes every rule, including the ones other software on the Pi relies on. `setup.sh` snapshots the rules first and puts back, **exactly as written** (comment included), every rule whose destination ports are all on this preserve list:
+
+| Port | Owner |
+|------|-------|
+| 8443, 8080 | The Death Star Bridge (HTTPS UI, and the plain HTTP port for the Cast announcement) |
+| 9050 | The Tor SOCKS proxy (its rule is tailnet-scoped) |
+| 44444 (tcp and udp) | The Fing agent |
+
+The rule is **preserve-only: nothing here is ever created**, so a fresh install opens none of these ports. Ports are matched as whole words after the comment is stripped, so `18080` is not `8080` and a comment that mentions a port does not count; a combined list such as `8443,8080/tcp` is read port by port. A rule that mixes a listed port with an unlisted one is not kept (it cannot be replayed as written without carrying the others); the script reports it with the command to add the ports back. Anything else the reset drops is reported the same way, with the command to restore it. The rules, and `/etc/ufw/user.rules` and `user6.rules`, are saved to `~/.deathstar-backups/` first.
+
+**Why an explicit list rather than "keep everything this repo did not create".** A list says exactly what survives and why, so a rule that nobody can explain is reported instead of silently copied, and it cannot keep the stale port 3000 rule. The cost is that a new service's rule has to be added to `ds_ufw_preserve_ports` in `lib/system_hardening.sh`; the report on the next reset is what tells you.
+
+**The stale port 3000 rule.** ntopng binds `127.0.0.1` only, so an allow rule for 3000 is waiting for something else to claim the port. `setup.sh` never creates one and does not preserve one (3000 is not on the list); `update.sh` deletes an inbound allow rule whose ports are all 3000 (IPv4 and IPv6 together), after saving the rules. A rule that names 3000 together with other ports is reported and left alone, and a forwarding or an outbound rule is never touched. The audit warns if the rule reappears.
+
+### Suricata upkeep
+
+See [Suricata upkeep](#suricata-upkeep): the rule-update job at 04:00 and the rotation job at 04:30 (which includes `stats.log`), installed when missing, and an existing setup of yours wins.
+
+### ModemManager and the diagnostic tools
+
+ModemManager is disabled and stopped: there is no modem. `nvme-cli`, `smartmontools`, `raspi-utils` and `rpi-eeprom` are installed from the normal repositories (one `apt-get update` retry when a package is not found). Without them the audit could not check NVMe SMART, throttling or the EEPROM version. The EEPROM is **check-only**: the audit reports that an update is available and never applies one, because an update stages for the next reboot and changes boot behaviour.
+
+### What stays on purpose
+
+- **avahi-daemon stays.** It handles mDNS discovery for the printer and for the Cast devices the Bridge announces to, so it is not on the disable list.
+- **CUPS, wpa_supplicant and exim4 stay** too, for the reasons in the audit: a configured printer, a Wi-Fi fallback and localhost cron mail.
+- **Pi-hole blocking is your own switch.** You turn it on and off yourself and it is not tracked: the audit prints its state as an informational line, no script turns it back on, and blocking being off alone still counts as healthy.
+
+### Docker log defaults
+
+`/etc/docker/daemon.json` gets `log-driver` `json-file` with `max-size` `10m` and `max-file` `3`, so containers outside Compose (the Fing agent) are capped whenever they are recreated. The keys are **merged** into the existing file: only missing keys are added, a value you set deliberately differently is kept, and a file that is not valid JSON is left untouched and reported. The JSON is validated before and after, the old file is kept as `daemon.json.bak.<timestamp>`, and **Docker is not restarted**: the default applies at the next daemon start, and a running container keeps its own settings until it is recreated.
+
+### Console autologin
+
+The Pi logged its user in on tty1 with no password. Once passwordless sudo exists for maintenance, anyone with a keyboard and a monitor is one command from root. So `setup.sh` offers to remove the drop-in `/etc/systemd/system/getty@tty1.service.d/autologin.conf`, and only when the user cannot be locked out:
+
+- the user has a **usable password** (`passwd -S` shows `P`; a hash is never read or printed);
+- the user has an SSH public key, sshd has public-key authentication on, and an accepted key login of the user is in the log (or you confirm at the prompt that you logged in with your key from another computer and it worked).
+
+If either is missing the script says which, changes nothing and prints the command. When it goes ahead it enables **linger** for the user first (`loginctl enable-linger`, so user services such as PipeWire still start at boot without a console session), backs the drop-in up as `autologin.conf.bak.<timestamp>`, removes it and prints the undo command. The change lands **at the next boot**: a live session is never killed. Set `DS_REMOVE_AUTOLOGIN=yes` to remove it without the question (the checks still apply) or `no` to keep it. A run without a terminal and without the variable changes nothing and prints the command.
+
+`update.sh` never changes login behaviour on a running system. `pi-audit.sh` **fails** when the autologin drop-in is present, louder when a `NOPASSWD` sudoers rule exists too.
+
+### Raspberry Pi Connect
+
+Connect is opt-in and off by default. A fresh install must not grow a remote-access path nobody watches: on the live Pi its daemon held an outbound cloud connection while `rpi-connect status` claimed it was not running. `setup.sh` neither installs nor enables it unless you ask: set `DS_ENABLE_RPI_CONNECT=yes`, or answer `y` at the prompt (which defaults to no and only appears on a terminal). What was installed before is recorded in `~/.deathstar_setup_state`, so `remove.sh` can restore it. `update.sh` never disables a Connect you turned on. `pi-audit.sh` reports Connect's state by looking for its daemon process (`rpi-connectd`) and for enabled user units, not by asking `rpi-connect status`, which can say it is not running while the daemon is connected. It warns when Connect is running or enabled and passes when it is off or absent. Turn it off with `rpi-connect off`.
+
+### Passwordless sudo
+
+**No script in this repo ever creates or edits a sudoers rule, or suggests piping a password anywhere.** If you want passwordless sudo for maintenance, create the rule yourself, by hand, with `sudo visudo -f /etc/sudoers.d/<name>`. Revoke it by deleting that file (`sudo rm /etc/sudoers.d/<name>`). A rule changes what console autologin means, so `pi-audit.sh` reports that a `NOPASSWD` rule exists (as a note: it is not a fault by itself) and fails loudly when it finds autologin next to one. Raspberry Pi OS images may ship such a rule for the first user already, so the note can appear on a stock install.
+
+### Outside this repo
+
+Tor, the Bridge, the Tailscale identity and the Fing agent's account stay outside this repo. The one interaction that matters is the firewall: see [UFW: what the reset keeps](#ufw-what-the-reset-keeps).
 
 ---
 
@@ -620,8 +834,11 @@ The files in `lib/` are sourced by the scripts above; you do not run them yourse
 | [`lib/config_loader.sh`](#libconfig_loadersh) | all scripts | Loads `lib/config.json` into `DS_*` variables |
 | [`lib/log_handler.sh`](#liblog_handlersh) | all scripts | Logging |
 | [`lib/rich_helper.py`](#librich_helperpy) and [`lib/rich_installer.sh`](#librich_installersh) | all scripts | Formatted terminal output, with a plain fallback |
-| [`lib/stack_hardening.sh`](#libstack_hardeningsh) | `setup.sh`, `update.sh`, `status.sh` | Keeps passwords out of compose files |
-| [`lib/security_stack.sh`](#libsecurity_stacksh) | `setup.sh`, `update.sh` | Installs and updates the [security stack](#security-stack) |
+| [`lib/stack_versions.sh`](#libstack_versionssh) | the libraries below, `integrity-check.sh` | The one list of container images and their pinned versions |
+| [`lib/stack_hardening.sh`](#libstack_hardeningsh) | `setup.sh`, `update.sh`, `status.sh` | Keeps passwords out of compose files and applies the post-playbook hardening |
+| [`lib/stack_migration.sh`](#libstack_migrationsh) | `stack_hardening.sh` and `security_stack.sh` | Brings base compose files forward when they match a known-old pattern |
+| [`lib/security_stack.sh`](#libsecurity_stacksh) | `setup.sh`, `update.sh` | Installs and updates the [security stack](#security-stack), including the Unbound swap |
+| [`lib/system_hardening.sh`](#libsystem_hardeningsh) | `setup.sh`, `update.sh` | The operating-system side of [System Hardening](#system-hardening) |
 
 ### lib/config_loader.sh
 
@@ -655,13 +872,25 @@ A small Python program that draws the formatted output (headers, panels, tables,
 
 `ensure_rich_available` makes sure Python 3, pip and Rich are installed and up to date (`pip3 install --break-system-packages`), installing what is missing with `sudo apt`. `install_rich_with_fallback` tries `pip3`, then the `python3-rich` package, then `pip3 --user`. If everything fails the scripts carry on with the plain output.
 
+### lib/stack_versions.sh
+
+The one list of container images the Pi runs, `DS_STACK_IMAGES` (`<compose service>=<image>`), with every tag checked against what was already running on the live Pi on 2026-12-19. It also holds `DS_RETIRED_IMAGES` (images an update may replace with the pinned one of the same service) and `DS_FING_IMAGE`, and answers `ds_stack_image`, `ds_image_repo`, `ds_image_tag` and `ds_image_state` (current, old or custom). Nothing is hard-coded elsewhere in the scripts: see [Pinned Images and the Migration](#pinned-images-and-the-migration) for how a version is changed.
+
 ### lib/stack_hardening.sh
 
-Keeps the stacks that internet-pi deploys free of plain-text passwords and in a hardened layout. Every function can be run any number of times. It keeps Pi-hole's admin password only in `~/pi-hole/.env` (mode 600), sets Pi-hole's DNS listening mode to "all" (so Tailscale and other clients are answered), binds the Pi-hole exporter to localhost, removes Grafana's first-start password once Grafana has stored it, keeps the Shelly password in its own `.env`, and sets `pihole_enable: false` in internet-pi's `config.yml` so the playbook never overwrites `~/pi-hole`. `status.sh` uses its checks.
+Keeps the stacks that internet-pi deploys free of plain-text passwords and in a hardened layout. Every function can be run any number of times. It keeps Pi-hole's admin password only in `~/pi-hole/.env` (mode 600), sets Pi-hole's DNS listening mode to "all" (so Tailscale and other clients are answered), binds the Pi-hole exporter to localhost, removes Grafana's first-start password once Grafana has stored it, removes the leftover template basic-auth password from Grafana's provisioned datasource (the playbook copies it back on every run), keeps the Shelly password in its own `.env`, and sets `pihole_enable: false` in internet-pi's `config.yml` so the playbook never overwrites `~/pi-hole`. `ds_apply_stack_hardening` runs all of that and then the migration of both stacks, after every playbook run. It also owns the safe-rewrite path every compose edit goes through: a timestamped backup, `docker compose config -q` to validate, and restore on rejection. `status.sh` uses its checks.
+
+### lib/stack_migration.sh
+
+Brings the base `docker-compose.yml` files (`~/internet-monitoring` and `~/pi-hole`) forward when a service matches a **known-old pattern**, and leaves everything else alone and says so. It is a line-based rewriter, not a YAML library: comments, quoting and key order in your file survive. See [Pinned Images and the Migration](#pinned-images-and-the-migration) for the patterns and the rules. `tests/migration-tests.sh` feeds it a fresh internet-pi base, an old hand-edited base, the current live base and a custom one it must refuse to guess at.
 
 ### lib/security_stack.sh
 
-Installs, updates and validates the five services of the [Security Stack](#security-stack). It renders the compose override, installs the six configuration files, builds ntopng, loads Suricata's rules, validates Unbound's configuration (and recreates Unbound when an edited file passes), connects Prometheus to Alertmanager, updates the stack service by service and the Fing agent image, and refreshes Pi-hole's gravity. At the end of an install it prints what is left for you to do: switching Pi-hole to Unbound, and the Suricata cron job and log rotation. A failed image pull never stops the other services from starting. Every function can be run any number of times. `setup.sh` and `update.sh` stop with a message if the file is missing; run `./push_to_pi.sh` from your computer.
+Installs, updates and validates the five services of the [Security Stack](#security-stack). It renders the compose override, installs the six configuration files, builds ntopng, loads Suricata's rules, validates Unbound's configuration (and recreates Unbound when an edited file passes), runs the checked Unbound swap, connects Prometheus to Alertmanager, updates the stack service by service and the Fing agent image, and refreshes Pi-hole's gravity. At the end of an install it prints what is left for you to do, such as switching Pi-hole to Unbound. A failed image pull never stops the other services from starting. Every function can be run any number of times. `setup.sh` and `update.sh` stop with a message if the file is missing; run `./push_to_pi.sh` from your computer.
+
+### lib/system_hardening.sh
+
+The operating-system side of [System Hardening](#system-hardening): the persistent journal, SSH X11 forwarding off, the UFW rule preservation and stale-rule removal, Suricata's cron jobs, ModemManager and the diagnostic tools, the Docker log defaults in `daemon.json`, and the guarded console-autologin offer. Each function is idempotent, makes a backup before it changes a file and undoes a change that its validator rejects (`sshd -t`, JSON parsing). `ds_sys_apply_update` is the subset `update.sh` applies; it never changes how anyone logs in.
 
 ---
 
@@ -675,7 +904,7 @@ Installs, updates and validates the five services of the [Security Stack](#secur
 
 ### Tools
 
-`setup.sh` installs the ones it needs: `git`, `curl`, `wget`, `dnsutils`, `python3-pip`, `net-tools`, `vim`, `unzip`, `htop` (and `iotop` on a Pi 5), Rich, Docker with the Compose plugin, and Ansible in a virtual environment.
+`setup.sh` installs the ones it needs: `git`, `curl`, `wget`, `dnsutils`, `python3-pip`, `net-tools`, `vim`, `unzip`, `htop` (and `iotop` on a Pi 5), Rich, Docker with the Compose plugin, and Ansible in a virtual environment. It and `update.sh` also install the diagnostic tools the audit's hardware checks need, `nvme-cli`, `smartmontools`, `raspi-utils` and `rpi-eeprom` (from the normal repositories; a package that is not available is reported and its check degrades to a note). `cron` is needed for the Suricata jobs.
 
 ```text
 bash, coreutils, grep, sed, awk, find
@@ -684,7 +913,7 @@ docker with the compose plugin
 systemctl, journalctl, ufw
 ```
 
-Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss`, `ip`, `openssl`, `python3` with `rich`, `tailscale` and `vcgencmd`. `pi-audit.sh` skips the checks that need a tool it does not find.
+Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss`, `ip`, `openssl`, `python3` with `rich`, `tailscale`, `vcgencmd`, `nvme`, `smartctl` and `rpi-eeprom-update`. `pi-audit.sh` skips the checks that need a tool it does not find.
 
 ### Network requirements
 
@@ -695,14 +924,18 @@ Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss
 | Port | What | Notes |
 |------|------|-------|
 | 22/tcp | SSH | Allowed by UFW |
-| 53, 80 | Pi-hole DNS and web interface | Allowed by UFW |
-| 3030 | Grafana | Allowed by UFW when monitoring is enabled |
-| 9090 | Prometheus | Published by the monitoring stack, no login |
+| 53, 80 | Pi-hole DNS and web interface | Allowed by UFW; reachable from the LAN and the tailnet by design |
+| 3030 | Grafana | Allowed by UFW when monitoring is enabled; reachable from the LAN and the tailnet by design |
+| 9090 | Prometheus | Published by the monitoring stack, no login, reachable from the LAN and the tailnet by design (the Bridge and `status.sh` use it). Authentication was considered and declined, and no `DOCKER-USER` ruleset is added: the Pi is behind NAT with no global IPv6 |
+| 9100, 9617 | Node exporter, Pi-hole exporter | `127.0.0.1` only (Prometheus scrapes them over the Docker network) |
+| 9115, 9798 | Blackbox (`ping`) and speedtest exporters | Not published: `expose:` only, Prometheus reaches them on the Docker network |
 | 8085 | ntfy | The Pi's tailnet address only (`NTFY_BIND_ADDRESS`), no login |
 | 8443 | Death Star Bridge | HTTPS only, behind a passkey login (localhost exempt); the firewall rule is yours; `setup.sh` keeps an existing one as it is and never creates it |
-| 3000, 9093 | ntopng, Alertmanager | `127.0.0.1` only |
+| 3000, 9093 | ntopng, Alertmanager | `127.0.0.1` only. No firewall rule for 3000 is created, and `update.sh` removes a stale one |
 | 5335 | Unbound | Not published: reachable only by containers on the `internet-monitoring-back-tier` network (Pi-hole) |
 | 8080 | Bridge plain HTTP | Open to the LAN for `/cast-announce.mp3` only (the UI and the APIs answer 403 to anything but localhost); the firewall rule is yours; `setup.sh` keeps an existing one as it is and never creates it; `pi-audit.sh` fails if the UI answers on the LAN address or the announcement does not |
+| 9050 | Tor SOCKS proxy | Not managed here. Its tailnet-scoped firewall rule is kept, not created, when `setup.sh` resets UFW |
+| 44444 tcp/udp | Fing agent | Not managed here. Its firewall rules are kept, not created, when `setup.sh` resets UFW |
 | 49090 | Fing agent local API | Read-only; checked on `127.0.0.1` |
 
 ---
@@ -718,15 +951,19 @@ Used when available: `jq` (`remove.sh` installs it if it is missing), `dig`, `ss
 
 ### Data and configuration persistence
 
-- **Pi-hole** settings live in `~/pi-hole`; `update.sh` pulls the new image and keeps them.
-- **Security stack files** (`unbound.conf`, `alertmanager.yml`, `ntfy/server.yml` and the ntopng build files) are only created when missing, so `setup.sh` and `update.sh` never overwrite your edits. `remove.sh` deletes them together with the monitoring stack.
+- **Pi-hole** settings live in `~/pi-hole`; `update.sh` pulls the new image and keeps them. Its database and gravity, Suricata's state, ntopng's data, Alertmanager's and ntfy's data and the Grafana and Prometheus history live in bind mounts and named volumes that `setup.sh` and `update.sh` never delete, rename or prune (a rewritten compose file keeps every volume name, `ntfy_data` included); only `remove.sh`, when you ask it to, deletes them.
+- **Security stack files** (`unbound/custom.conf.d/deathstar.conf`, `alertmanager.yml`, `ntfy/server.yml`, the ntopng build files and `suricata/rotate-suricata-logs.sh`) are only created when missing, so `setup.sh` and `update.sh` never overwrite your edits. `remove.sh` deletes them together with the monitoring stack.
+- **Backups the scripts make**: a compose file is copied to `<file>.bak.<timestamp>` before it is rewritten (and the old `unbound/unbound.conf` stays in place after the Unbound swap); files under `/etc` that are changed get `<file>.bak.<timestamp>` next to the original; the UFW rules and the crontab are saved in `~/.deathstar-backups/`.
 - **Passwords**: Pi-hole's admin password is in `~/pi-hole/.env`, the Shelly password in `~/shelly-plug-prometheus/.env`. Once Grafana has started, only a hash of its password remains, in Grafana's own database. `~/.deathstar_config` never holds a password.
 - **State**: `~/.deathstar_setup_state` and `~/.deathstar_config`.
 
 ### Security considerations
 
 - `setup.sh`, `update.sh`, `status.sh` and `remove.sh` refuse to run as root and use `sudo` for the steps that need it. `pi-audit.sh` only reads, so it runs as any user.
-- `setup.sh` turns on UFW (incoming traffic denied; SSH, Pi-hole, Grafana and Tailscale allowed; the Bridge's existing rules kept), enables unattended security upgrades and `fail2ban`, turns off SSH root login and turns on public-key login (password login stays on so you cannot lock yourself out), and applies sysctl hardening.
+- `setup.sh` turns on UFW (incoming traffic denied; SSH, Pi-hole, Grafana and Tailscale allowed; the rules for the Bridge (8443, 8080), Tor (9050) and the Fing agent (44444) kept as they were, never created; no rule for port 3000), enables unattended security upgrades and `fail2ban`, turns off SSH root login and X11 forwarding, turns on public-key login (password login stays whatever you set, so you cannot lock yourself out), and applies sysctl hardening. It also makes the journal persistent. See [System Hardening](#system-hardening).
+- **Console autologin** is offered for removal only by `setup.sh`, and only after your account has a usable password and SSH key login works; `update.sh` never changes how anyone logs in, and `pi-audit.sh` fails if autologin is present. See [Console autologin](#console-autologin).
+- **Passwordless sudo is never scripted.** No script in this repo creates or edits a sudoers rule or asks for a password to be piped anywhere: see [Passwordless sudo](#passwordless-sudo).
+- **Raspberry Pi Connect is opt-in.** A fresh install does not install or enable it; `pi-audit.sh` reports its state so a forgotten, enabled daemon cannot hide.
 - No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
-- Prometheus, ntfy and the exporters have no login, as on the live Pi, and ntfy is bound to the Pi's tailnet address only. The Bridge's UI is HTTPS only, behind a passkey login (localhost exempt), and its plain HTTP port serves the LAN only the Cast announcement. Keep these ports on a network you trust.
+- Prometheus, Grafana and Pi-hole are reachable from the LAN and the tailnet on purpose, and Prometheus has no login (authentication was considered and declined). The other exporters are not reachable from the network: `nodeexp` and `pihole-exporter` bind `127.0.0.1`, and `ping` and `speedtest` publish nothing. ntfy is bound to the Pi's tailnet address only. The Bridge's UI is HTTPS only, behind a passkey login (localhost exempt), and its plain HTTP port serves the LAN only the Cast announcement. Keep these ports on a network you trust.
 - Everything the scripts log is in the files under `lib/` (see [lib/log_handler.sh](#liblog_handlersh)).
