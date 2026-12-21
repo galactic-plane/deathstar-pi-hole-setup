@@ -9,7 +9,7 @@
 #              drift_check.sh).
 #
 # Development Environment:
-#   OS: Fedora Linux 42 (KDE Plasma Desktop Edit4)
+#   Host: runs from your own computer, not the Pi (the owner's are Windows 11 and Omarchy/Arch)
 #   Shell: bash
 #   Dependencies: rsync, ssh, config_loader.sh, drift_check.sh
 #
@@ -135,7 +135,6 @@ get_pi_config() {
             print_error "❌ Pi IP address not configured!"
             print_error "Set DEATHSTAR_PI_HOST in .env (copy .env.example), or update config.json:"
             print_error "  \"network\" -> \"pi\" -> \"default_ip\""
-            print_error "Or provide it as a command line argument: $0 username ip-address"
             exit 1
         fi
         
@@ -237,8 +236,8 @@ check_ssh_access() {
         
         echo
         print_warning "🔒 REQUIRED: SSH key authentication is mandatory for Death Star deployment"
-        echo -e "${YELLOW}The Death Star Pi setup includes security hardening that disables SSH password authentication.${NC}"
-        echo -e "${YELLOW}SSH keys are required for secure file transfer and automated deployment.${NC}"
+        echo -e "${YELLOW}These tools log in with an SSH key only (no password prompts), so a key has to be set up first.${NC}"
+        echo -e "${YELLOW}The Pi's hardening turns key login on; it leaves password login as you set it.${NC}"
         echo
         
         # Check if SSH keys exist
@@ -857,7 +856,7 @@ show_help() {
     echo
     echo "Options:"
     echo "  (none)          Interactive deployment with preview"
-    echo "  --quick         Quick deployment without prompts (stops if the Pi has changes)"
+    echo "  --quick         Quick deployment: no preview or confirmation (still asks the Pi's address and user; stops if the Pi has changes)"
     echo "  --force         Replace files changed on the Pi without asking (copies kept in backups/)"
     echo "  --check-drift   Compare the Pi's scripts with this repository, change nothing"
     echo "                  (exit 0 they match, 1 they differ, 2 the Pi could not be checked)"

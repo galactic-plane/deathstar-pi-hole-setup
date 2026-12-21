@@ -2,12 +2,17 @@
 #===============================================================================
 # File: pi-audit.sh
 # Project: Death Star Pi-hole Setup
-# Description: Read-only audit of the Death Star Pi. Checks the Pi's vitals,
-#              all containers (and how often Docker restarted them), Pi-hole
-#              (DNS, blocking, gravity age, FTL errors) and Unbound,
+# Description: Read-only audit of the Death Star Pi. Checks the Pi's vitals
+#              (temperature, throttling, NVMe SMART, the EEPROM version, disk,
+#              memory, load), all containers (and how often Docker restarted
+#              them), Pi-hole (DNS, gravity age, FTL errors; blocking is shown
+#              but never judged: it is the owner's own switch) and Unbound,
 #              Prometheus, Grafana and the node exporter, the security
 #              services (Suricata, ntopng, Alertmanager, ntfy), the Fing
-#              agent, the Death Star Bridge, Tailscale (exit node, devices
+#              agent, the Death Star Bridge, the system hardening (persistent
+#              journal, console autologin and NOPASSWD sudo, Raspberry Pi
+#              Connect, a stale firewall rule for port 3000, SSH X11
+#              forwarding, ModemManager), Tailscale (exit node, devices
 #              offline) and OS updates.
 #
 #              It changes nothing: no restarts, no configuration, firewall or
@@ -37,7 +42,12 @@
 # Target Environment:
 #   OS: Raspberry Pi OS / Debian 13 (trixie) aarch64
 #   Dependencies: bash, curl, docker
-#   Optional: dig, ss, ip, ps, openssl, python3, tailscale, sudo (UFW rule check)
+#   Optional: dig, ss, ip, ps, openssl, python3, tailscale, vcgencmd (raspi-utils),
+#             smartctl (smartmontools) or nvme (nvme-cli), rpi-eeprom-update
+#             (rpi-eeprom), sshd, ufw, and sudo for what only root can read (the
+#             firewall rules, sudoers, NVMe SMART, the throttling flags, the
+#             EEPROM version). It is only ever called as "sudo -n", so it never
+#             waits for a password; what it cannot read is reported as a note.
 #
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -50,31 +60,59 @@ export LC_ALL=C
 set -o pipefail
 # The Fing API key is handled in this script: never let a trace print it
 set +x
+# smartctl, sshd, ufw and friends live in the sbin directories, which a user's
+# (and cron's) PATH may lack. Appended, so nothing is ever shadowed.
+export PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 
 #===============================================================================
 # Settings. The DS_AUDIT_* variables override the defaults (used by the tests).
 #===============================================================================
 MONITORING_PROJECT="internet-monitoring"
-UNBOUND_CONF="/opt/unbound/etc/unbound/unbound.conf"
+# The klutchell/unbound image's own config. It includes /etc/unbound/custom.conf.d/*.conf,
+# which is ~/internet-monitoring/unbound/custom.conf.d/deathstar.conf on the Pi.
+UNBOUND_CONF="/etc/unbound/unbound.conf"
+# shellcheck disable=SC2088  # shown to the user in fix hints, never expanded
+UNBOUND_CONF_FILE="~/internet-monitoring/unbound/custom.conf.d/deathstar.conf"
+# Where the retired mvance/unbound-rpi image kept its config (and where an old
+# audit shim was mounted). Read only while that image still runs, or to notice the shim.
+UNBOUND_MVANCE_CONF="/opt/unbound/etc/unbound/unbound.conf"
+# shellcheck disable=SC2088  # shown to the user in fix hints, never expanded
+UNBOUND_MVANCE_CONF_FILE="~/internet-monitoring/unbound/unbound.conf"
 SURICATA_EVE="/var/log/suricata/eve.json"
 SURICATA_RULES="/var/lib/suricata/rules/suricata.rules"
+# The logs the rotation script handles. A log that grows past SURICATA_LOG_WARN_MB
+# (MiB) is not being rotated: stats.log reached 1.7 GB on the live Pi that way.
+SURICATA_LOG_DIR="/var/log/suricata"
+SURICATA_LOGS="eve.json fast.log suricata.log stats.log"
+SURICATA_LOG_WARN_MB=1024
 PROMETHEUS_PORT="${DS_AUDIT_PROMETHEUS_PORT:-9090}"
 GRAFANA_PORT="${DS_AUDIT_GRAFANA_PORT:-3030}"
 NODE_EXPORTER_PORT="${DS_AUDIT_NODE_EXPORTER_PORT:-9100}"
 # Pi-hole (inside its container)
 PIHOLE_FTL_LOG="/var/log/pihole/FTL.log"
 PIHOLE_GRAVITY_DB="/etc/pihole/gravity.db"
-# FTL lines "Connection prematurely closed" logged today: a warning above the
-# first number, a failure above the second
-FTL_CLOSED_WARN=0
+# FTL lines "Connection prematurely closed" logged today. A few dozen a day are
+# background noise (a client that opens a DNS connection over TCP and closes it
+# without asking), so a warning starts well above that trickle, and a failure at
+# the thousands that a resolver closing its connections too early produces.
+FTL_CLOSED_WARN=100
 FTL_CLOSED_FAIL=3000
 # Docker restarts of one container (its RestartCount): a warning above this number
 RESTART_WARN=5
+# Seconds a Prometheus that has scraped none of its targets is given before that is a warning. Each target is
+# first scraped within one scrape interval of the start, and internet-pi renders 15 s for the global interval
+# (5 s for Prometheus itself), so only the speedtest, scraped hourly, can still be unknown after a few minutes
+PROM_FIRST_SCRAPE_GRACE=600
 # Pi-hole rebuilds gravity weekly: warn when the database is more than this many
 # days old, so a rebuild that is a day or two late does not warn
 GRAVITY_MAX_DAYS=10
 # suricata-update should run daily from cron: warn when the rules are older
 SURICATA_RULES_MAX_DAYS=7
+# What setup.sh writes to /etc/systemd/journald.conf.d/99-persistent.conf (SystemMaxUse and
+# MaxRetentionSec, lib/system_hardening.sh): an effective journal limit below it is reported,
+# one above it is the owner's choice
+JOURNAL_MIN_USE="500M"
+JOURNAL_MIN_KEEP="30day"
 NTOPNG_URL="http://127.0.0.1:3000"
 ALERTMANAGER_URL="http://127.0.0.1:9093"
 # Unbound publishes no host port and ntfy is published on the Pi's tailnet
@@ -104,6 +142,20 @@ TAILNET_IGNORE="${DS_AUDIT_TAILNET_IGNORE-${TAILNET_EXPECTED_OFFLINE}}"
 # Newest part of eve.json that is scanned for alerts (bytes)
 EVE_TAIL_BYTES=16777216
 
+# The files the system-hardening checks read. DS_AUDIT_ROOT puts them under a
+# scratch directory (the tests); on a Pi it is empty.
+AUDIT_ROOT="${DS_AUDIT_ROOT:-}"
+AUTOLOGIN_DIR="${AUDIT_ROOT}/etc/systemd/system/getty@tty1.service.d"
+SUDOERS_FILE="${AUDIT_ROOT}/etc/sudoers"
+SUDOERS_DIR="${AUDIT_ROOT}/etc/sudoers.d"
+SSHD_CONFIG="${AUDIT_ROOT}/etc/ssh/sshd_config"
+JOURNAL_DIR="${AUDIT_ROOT}/var/log/journal"
+MACHINE_ID_FILE="${AUDIT_ROOT}/etc/machine-id"
+NVME_DEVICE_GLOB="${AUDIT_ROOT}/dev/nvme[0-9]"
+PROC_DIR="${AUDIT_ROOT}/proc"
+# ntopng listens on 127.0.0.1 only, so an allow rule for its port is stale
+UFW_STALE_PORT=3000
+
 SECURITY_ONLY=false
 COLOR_MODE="auto"
 USE_COLOR=false
@@ -121,6 +173,10 @@ C_STATE=""
 C_STATUS=""
 # Set by find_bridge_pids
 BRIDGE_PIDS=()
+BRIDGE_RELATIVE_PIDS=()
+# Set by connect_find_links
+CONNECT_LINKS=()
+CONNECT_OTHERS_UNREAD=false
 
 # Counts the alerts of the last 24 hours in eve.json lines read from stdin.
 # Prints: total high medium low (Suricata severity 1, 2, 3)
@@ -179,9 +235,42 @@ try:
     targets = json.load(sys.stdin)["data"]["activeTargets"]
 except (KeyError, TypeError, ValueError):
     sys.exit(1)
-down = [t for t in targets if t.get("health") != "up"]
-jobs = sorted({t.get("labels", {}).get("job", "?") for t in down})
-print(len(targets), len(down), ",".join(jobs))
+# A target is up, down or unknown. Unknown is a target that has not been scraped yet: one scraped
+# hourly (the speedtest) stays unknown from a Prometheus start until its first scrape.
+down = [t for t in targets if t.get("health") not in ("up", "unknown")]
+waiting = [t for t in targets if t.get("health") == "unknown"]
+
+
+def jobs(items):
+    return ",".join(sorted({t.get("labels", {}).get("job", "?") for t in items})) or "-"
+
+
+print(len(targets), len(down), len(waiting), jobs(down), jobs(waiting))
+'
+
+# How long Prometheus has been up (stdin: the /api/v1/status/runtimeinfo answer). Prints whole seconds, 0 for
+# a start time in the future (a clock that moved), and exits 1 when there is no readable start time. Go writes
+# it as RFC 3339: optional fractional seconds, then "Z" or an offset. It is parsed by hand: before Python 3.11
+# fromisoformat takes only three or six fractional digits and no "Z".
+PROM_UPTIME_PY='
+import calendar
+import json
+import re
+import sys
+import time
+
+try:
+    started = json.load(sys.stdin)["data"]["startTime"]
+    m = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:Z|([+-])(\d\d):(\d\d))", started)
+    if m is None:
+        sys.exit(1)
+    epoch = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+if m.group(7):
+    offset = int(m.group(8)) * 3600 + int(m.group(9)) * 60
+    epoch += offset if m.group(7) == "-" else -offset
+print(max(0, int(time.time() - epoch)))
 '
 
 # Tailnet state (stdin: tailscale status --json; argument 1: the device names
@@ -213,6 +302,157 @@ print(", ".join(sorted(offline)))
 print(", ".join(sorted(expected)))
 '
 
+# The last value of the journald setting named by the awk variable "key" in
+# journald configuration text (stdin). Comment lines do not count.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+JOURNAL_AWK='
+/^[[:space:]]*[#;]/ { next }
+index($0, "=") == 0 { next }
+{
+    k = substr($0, 1, index($0, "=") - 1)
+    v = substr($0, index($0, "=") + 1)
+    gsub(/^[[:space:]]+/, "", k); gsub(/[[:space:]]+$/, "", k)
+    gsub(/^[[:space:]]+/, "", v); gsub(/[[:space:]]+$/, "", v)
+    if (k == key) val = v
+}
+END { print val }
+'
+
+# Whether one journald limit is below a minimum. The awk variables: kind (size or
+# time), v (the effective value) and min (the minimum), both written the way
+# journald.conf writes them. Prints low or ok, and nothing when either is not a
+# size or a time span. A size takes K, M, G, T, P and E (powers of 1024) and no
+# suffix is bytes; a time span takes a number and a unit (30day, 1month, 2w 3d,
+# 3600) and a bare number is seconds. A retention of 0 turns time-based cleanup
+# off, so it is never low. Done in awk, so that a huge value cannot overflow.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+JOURNAL_LIMIT_AWK='
+function bytes(s,    n, u, p, i) {
+    if (match(s, /^[0-9]+(\.[0-9]+)?[BKMGTPE]?$/) == 0) return -1
+    n = s + 0
+    u = substr(s, length(s))
+    p = index("KMGTPE", u)
+    if (u ~ /[KMGTPE]/) { for (i = 0; i < p; i++) n *= 1024 }
+    return n
+}
+function seconds(s,    total, seen, tok, num, name, mult) {
+    total = 0; seen = 0
+    while (s ~ /[^ \t]/) {
+        if (match(s, /^[ \t]*[0-9]+(\.[0-9]+)?[ \t]*[A-Za-z]*/) == 0) return -1
+        tok = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+        sub(/^[ \t]+/, "", tok)
+        match(tok, /^[0-9]+(\.[0-9]+)?/)
+        num = substr(tok, 1, RLENGTH) + 0
+        name = substr(tok, RLENGTH + 1); sub(/^[ \t]+/, "", name)
+        if (name == "") { mult = 1 } else if (name in unit) { mult = unit[name] } else { return -1 }
+        total += num * mult; seen = 1
+    }
+    return seen ? total : -1
+}
+BEGIN {
+    unit["s"] = 1; unit["sec"] = 1; unit["second"] = 1; unit["seconds"] = 1
+    unit["m"] = 60; unit["min"] = 60; unit["minute"] = 60; unit["minutes"] = 60
+    unit["h"] = 3600; unit["hr"] = 3600; unit["hour"] = 3600; unit["hours"] = 3600
+    unit["d"] = 86400; unit["day"] = 86400; unit["days"] = 86400
+    unit["w"] = 604800; unit["week"] = 604800; unit["weeks"] = 604800
+    unit["M"] = 2629800; unit["month"] = 2629800; unit["months"] = 2629800
+    unit["y"] = 31557600; unit["year"] = 31557600; unit["years"] = 31557600
+    if (kind == "size") { have = bytes(v); want = bytes(min) } else { have = seconds(v); want = seconds(min) }
+    if (have < 0 || want < 0) exit
+    if (kind != "size" && have == 0) { print "ok"; exit }
+    print (have < want) ? "low" : "ok"
+}
+'
+
+# The user agetty logs in without a password in a getty drop-in (stdin):
+# --autologin <user>, --autologin=<user> or -a <user>. Comment lines do not count.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+AUTOLOGIN_AWK='
+/^[[:space:]]*[#;]/ { next }
+{
+    n = split($0, w, /[[:space:]=]+/)
+    for (i = 1; i < n; i++) {
+        if (w[i] == "--autologin" || w[i] == "-a") {
+            print w[i + 1]
+            exit
+        }
+    }
+}
+'
+
+# The sudoers rules (files given as arguments) that skip the password. Prints
+# "<file>: <who>" once per file and who, who being the first word of the rule (a user,
+# %group or alias) or "Defaults !authenticate". "#" starts a comment, except "#<digits>",
+# which is a user ID; a trailing backslash continues the rule on the next line.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+NOPASSWD_AWK='
+function rule(text,   n, w, i, who, key) {
+    if (text ~ /^[[:space:]]*#([^0-9]|$)/) return
+    sub(/[[:space:]]+#[^0-9].*$/, "", text)
+    n = split(text, w, /[[:space:]]+/)
+    i = (w[1] == "") ? 2 : 1
+    who = w[i]
+    if (who ~ /^Defaults/) {
+        if (text !~ /![[:space:]]*authenticate/) return
+        who = who " !authenticate"
+    } else if (text !~ /NOPASSWD[[:space:]]*:/) {
+        return
+    }
+    key = FILENAME ": " who
+    if (!(key in seen)) {
+        seen[key] = 1
+        print key
+    }
+}
+{
+    line = $0
+    if (pending != "") { line = pending " " line; pending = "" }
+    if (line ~ /\\[[:space:]]*$/) {
+        sub(/\\[[:space:]]*$/, "", line)
+        pending = line
+        next
+    }
+    rule(line)
+}
+END { if (pending != "") rule(pending) }
+'
+
+# The inbound ALLOW and LIMIT rules of "ufw status" (stdin) that open the port named by the
+# awk variable "port": it counts as a whole word in the To column, alone or in a list
+# (3000,9050/tcp), not as part of 13000. With kind=range it is the rules that open it through
+# a range (3000:3010/tcp, 2000:3000/tcp) instead. Forwarded and outbound rules (ALLOW FWD,
+# ALLOW OUT) are about other traffic. Prints each rule on one line.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+UFW_PORT_AWK='
+{
+    for (a = 1; a <= NF; a++) if ($a == "ALLOW" || $a == "LIMIT") break
+    if (a > NF || a == 1) next
+    if ($(a + 1) == "OUT" || $(a + 1) == "FWD") next
+    n = 0
+    for (i = 1; i < a; i++) {
+        if ($i == "(v6)") continue
+        if ($i == "on") { i++; continue }
+        t[++n] = $i
+    }
+    if (n == 0) next
+    spec = t[n]
+    sub(/\/.*$/, "", spec)
+    m = split(spec, p, ",")
+    for (j = 1; j <= m; j++) {
+        hit = 0
+        if (kind == "range") {
+            if (p[j] ~ /^[0-9]+:[0-9]+$/) {
+                split(p[j], r, ":")
+                if (r[1] + 0 <= port + 0 && port + 0 <= r[2] + 0) hit = 1
+            }
+        } else if (p[j] == port) {
+            hit = 1
+        }
+        if (hit) { $1 = $1; print; next }
+    }
+}
+'
+
 #===============================================================================
 # Output
 #===============================================================================
@@ -224,12 +464,16 @@ Usage: pi-audit.sh [OPTIONS]
 
 Options:
   --security   Only the security services (Unbound, Suricata, ntopng,
-               Alertmanager, ntfy), the Fing agent and the Bridge
+               Alertmanager, ntfy), the Fing agent, the Bridge and the system
+               hardening checks (journal, autologin, Raspberry Pi Connect,
+               firewall, SSH, ModemManager)
   --no-color   Plain output (always plain when not run in a terminal)
   -h, --help   Show this help
 
-It changes nothing on the Pi.
-Exit status: 0 all checks passed, 1 warnings, 2 failures.
+It changes nothing on the Pi. What only root can read (firewall rules,
+sudoers, NVMe SMART) is read with "sudo -n", which never asks for a password:
+without it those checks print a note instead.
+Exit status: 0 all checks passed, 1 warnings, 2 failures, 64 unknown option.
 
 Environment:
   DS_AUDIT_TAILNET_IGNORE  Comma-separated tailnet device names that are expected
@@ -282,6 +526,41 @@ section() {
 
 have() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# A number of seconds as the audit says it: "less than a minute", "5 minutes", "1 hour", "3 days"
+duration_text() {
+    local seconds="$1" count unit
+    if ((seconds < 60)); then
+        printf 'less than a minute'
+        return 0
+    elif ((seconds < 3600)); then
+        count=$((seconds / 60))
+        unit="minute"
+    elif ((seconds < 86400)); then
+        count=$((seconds / 3600))
+        unit="hour"
+    else
+        count=$((seconds / 86400))
+        unit="day"
+    fi
+    if ((count == 1)); then
+        printf '1 %s' "${unit}"
+    else
+        printf '%d %ss' "${count}" "${unit}"
+    fi
+}
+
+# Runs a read-only command as root: directly when this is root, else through
+# "sudo -n", which never asks for a password. Fails when neither works.
+run_root() {
+    if [[ "${EUID}" -eq 0 ]]; then
+        "$@"
+    elif have sudo; then
+        timeout 20 sudo -n "$@"
+    else
+        return 1
+    fi
 }
 
 #===============================================================================
@@ -469,14 +748,20 @@ project_present() {
     return 1
 }
 
-# The PIDs of the processes that run the Bridge, into BRIDGE_PIDS: a Python
-# interpreter started on ${BRIDGE_DIR}/app.py, by absolute path or from the
-# Bridge's own directory (how its crontab entry starts it). A shell wrapper
-# around it does not count. Returns 1 when ps is missing.
+# The processes that run the Bridge: a Python interpreter on ${BRIDGE_DIR}/app.py.
+# BRIDGE_PIDS gets the ones started by the full path. That is the only form the
+# crontab watchdog can see: it looks for the path in the process list and starts
+# another copy when it finds none. BRIDGE_RELATIVE_PIDS gets the ones started by a
+# relative path (python3 app.py from the Bridge's own directory): they do run the
+# Bridge, but the watchdog is blind to them. Working out where such a process was
+# started from its directory is only how it is recognised as the Bridge; it never
+# makes it count as started by the full path. A shell wrapper around the Bridge
+# does not count. Returns 1 when ps is missing.
 find_bridge_pids() {
     local ps_out pid comm args word script dir bridge_app
     local -a words
     BRIDGE_PIDS=()
+    BRIDGE_RELATIVE_PIDS=()
     have ps || return 1
     ps_out=$(ps -ww -eo pid=,comm=,args= 2>/dev/null) || return 1
     bridge_app=$(readlink -m "${BRIDGE_DIR}/app.py" 2>/dev/null) || bridge_app="${BRIDGE_DIR}/app.py"
@@ -491,14 +776,17 @@ find_bridge_pids() {
             fi
         done
         [[ -n "${script}" ]] || continue
-        if [[ "${script}" != /* ]]; then
-            # A relative script path is relative to the process's directory
-            dir=$(readlink "/proc/${pid}/cwd" 2>/dev/null) || continue
-            script="${dir}/${script}"
-        fi
-        script=$(readlink -m "${script}" 2>/dev/null) || continue
-        if [[ "${script}" == "${bridge_app}" ]]; then
-            BRIDGE_PIDS+=("${pid}")
+        if [[ "${script}" == /* ]]; then
+            script=$(readlink -m "${script}" 2>/dev/null) || continue
+            if [[ "${script}" == "${bridge_app}" ]]; then
+                BRIDGE_PIDS+=("${pid}")
+            fi
+        else
+            dir=$(readlink "${PROC_DIR}/${pid}/cwd" 2>/dev/null) || continue
+            script=$(readlink -m "${dir}/${script}" 2>/dev/null) || continue
+            if [[ "${script}" == "${bridge_app}" ]]; then
+                BRIDGE_RELATIVE_PIDS+=("${pid}")
+            fi
         fi
     done <<<"${ps_out}"
 }
@@ -529,8 +817,197 @@ check_container() {
 #===============================================================================
 # Pi vitals, containers, Pi-hole, Prometheus and Grafana
 #===============================================================================
+
+# The names of the vcgencmd get_throttled flags that are set in the four bits
+# from bit $2 up: 0 for what is happening now, 16 for what has happened since
+# boot. $1 is the 0x value.
+throttle_flags() {
+    local value="$1" first="$2" i names=""
+    local -a labels=("under-voltage" "Arm frequency capped" "throttled" "soft temperature limit")
+    for i in 0 1 2 3; do
+        if (((value >> (first + i)) & 1)); then
+            names+="${names:+, }${labels[i]}"
+        fi
+    done
+    printf '%s' "${names}"
+}
+
+check_throttling() {
+    local out value now_flags since_flags
+    if ! have vcgencmd; then
+        note "Throttling and under-voltage were not checked: vcgencmd is not installed (sudo apt install raspi-utils)"
+        return 0
+    fi
+    # vcgencmd reads /dev/vcio, which is root-only on the live Pi (a user in the video group can read it). Like
+    # the EEPROM check, it is asked bare first and, when that gives nothing, again through run_root.
+    out=$(timeout 10 vcgencmd get_throttled 2>/dev/null) || out=""
+    value="${out#throttled=}"
+    if [[ ! "${value}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        out=$(run_root vcgencmd get_throttled 2>/dev/null) || out=""
+        value="${out#throttled=}"
+    fi
+    if [[ ! "${value}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        note "Could not read the throttling flags (vcgencmd get_throttled needs root here: run the audit with sudo, or allow vcgencmd through sudo -n)"
+        return 0
+    fi
+    now_flags=$(throttle_flags "${value}" 0)
+    since_flags=$(throttle_flags "${value}" 16)
+    if [[ -n "${now_flags}" ]]; then
+        warn "The Pi is throttled right now: ${now_flags} (${value})"
+        fix "Check the power supply and the cooling (vcgencmd get_throttled)"
+    elif [[ -n "${since_flags}" ]]; then
+        warn "Since boot the Pi has had: ${since_flags} (${value}); it is not happening now"
+        fix "Check the power supply and the cooling (vcgencmd get_throttled); the flags clear at the next reboot"
+    else
+        pass "No under-voltage or throttling since boot"
+    fi
+}
+
+# Reads the "name : value" lines of smartctl or "nvme smart-log" (stdin) and
+# prints health=, critical=, used=, media=, spare=, sparemin= and temp= for the
+# values found. Only numbers and verdicts are kept: no model or serial number.
+# smartctl groups the digits of its counters ("1,234"), so the commas go: a
+# count of a thousand or more must still be a number.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+NVME_SMART_AWK='
+index($0, ":") == 0 { next }
+{
+    key = tolower(substr($0, 1, index($0, ":") - 1))
+    gsub(/[^a-z0-9]/, "", key)
+    val = substr($0, index($0, ":") + 1)
+    sub(/^[[:space:]]+/, "", val)
+    split(val, part, /[[:space:]]+/)
+    first = part[1]
+    gsub(/,/, "", first)
+}
+key == "smartoverallhealthselfassessmenttestresult" { print "health=" first }
+key == "criticalwarning" { print "critical=" first }
+key == "percentageused" { print "used=" first }
+key == "mediaanddataintegrityerrors" || key == "mediaerrors" { print "media=" first }
+key == "availablespare" { print "spare=" first }
+key == "availablesparethreshold" { print "sparemin=" first }
+key == "temperature" { print "temp=" first }
+'
+
+# SMART health of one NVMe device. Reading it needs root, so smartctl (or
+# nvme-cli) runs through run_root; without either, or without root, the check
+# degrades to a note. A reading that lacks a value the verdict rests on (cut
+# short, or a counter that is not a number) is a warning, never a pass: a
+# healthy drive is only reported when every value was seen.
+check_nvme_device() {
+    local dev="$1" name out="" parsed="" via="" key val missing=""
+    local health="" critical="" used="" media="" spare="" sparemin="" crit_n=0
+    name="${dev##*/}"
+    if have smartctl; then
+        # smartctl's exit status is a bitmask that is not zero for many harmless reasons: its text counts
+        out=$(run_root smartctl -H -A "${dev}" 2>/dev/null) || true
+        parsed=$(awk "${NVME_SMART_AWK}" <<<"${out}")
+        via="smartctl"
+    fi
+    if [[ -z "${parsed}" ]] && have nvme; then
+        out=$(run_root nvme smart-log "${dev}" 2>/dev/null) || true
+        parsed=$(awk "${NVME_SMART_AWK}" <<<"${out}")
+        via="nvme-cli"
+    fi
+    if [[ -z "${parsed}" ]]; then
+        if have smartctl || have nvme; then
+            note "Could not read ${name}'s SMART data - it needs root (run the audit with sudo, or allow smartctl through sudo -n)"
+        else
+            note "NVMe SMART was not checked: neither smartctl nor nvme is installed (sudo apt install smartmontools nvme-cli)"
+        fi
+        return 0
+    fi
+    while IFS='=' read -r key val; do
+        case "${key}" in
+            health) health="${val}" ;;
+            critical) critical="${val}" ;;
+            used) used="${val%\%}" ;;
+            media) media="${val}" ;;
+            spare) spare="${val%\%}" ;;
+            sparemin) sparemin="${val%\%}" ;;
+            *) ;;
+        esac
+    done <<<"${parsed}"
+
+    # smartctl prints the critical warning in hex (0x00), nvme-cli in decimal
+    if [[ "${critical}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        crit_n=$((critical))
+    elif [[ "${critical}" =~ ^[0-9]+$ ]]; then
+        crit_n=$((10#${critical}))
+    else
+        missing+="${missing:+, }critical warning"
+    fi
+    # Only smartctl prints an overall health verdict; nvme-cli's log has none
+    if [[ "${via}" == "smartctl" && -z "${health}" ]]; then
+        missing+="${missing:+, }health assessment"
+    fi
+    [[ "${used}" =~ ^[0-9]+$ ]] || missing+="${missing:+, }percentage used"
+    [[ "${spare}" =~ ^[0-9]+$ ]] || missing+="${missing:+, }available spare"
+    [[ "${sparemin}" =~ ^[0-9]+$ ]] || missing+="${missing:+, }spare threshold"
+    [[ "${media}" =~ ^[0-9]+$ ]] || missing+="${missing:+, }media errors"
+    if ((crit_n != 0)); then
+        fail "NVMe ${name} reports a critical warning (${critical}): spare capacity, temperature, reliability or a read-only drive"
+        fix "sudo smartctl -a ${dev} (and back up what matters)"
+    elif [[ -n "${health}" && "${health^^}" != "PASSED" ]]; then
+        fail "NVMe ${name} SMART health assessment: ${health}"
+        fix "sudo smartctl -a ${dev} (and back up what matters)"
+    elif [[ "${spare}" =~ ^[0-9]+$ && "${sparemin}" =~ ^[0-9]+$ && "${spare}" -lt "${sparemin}" ]]; then
+        fail "NVMe ${name}'s available spare (${spare}%) is below its threshold (${sparemin}%)"
+        fix "sudo smartctl -a ${dev} (and back up what matters)"
+    elif [[ "${media}" =~ ^[0-9]+$ && "${media}" -gt 0 ]]; then
+        warn "NVMe ${name} has logged ${media} media and data integrity errors"
+        fix "sudo smartctl -a ${dev}"
+    elif [[ "${used}" =~ ^[0-9]+$ && "${used}" -ge 90 ]]; then
+        warn "NVMe ${name} has used ${used}% of its rated endurance"
+        fix "Plan a replacement: sudo smartctl -a ${dev}"
+    elif [[ -n "${missing}" ]]; then
+        warn "NVMe ${name}'s SMART reading (via ${via}) is incomplete - missing: ${missing} - so its health is not judged"
+        fix "sudo smartctl -a ${dev}"
+    else
+        pass "NVMe ${name} SMART is healthy (via ${via}): ${used}% of its endurance used, ${media} media errors, available spare ${spare}%"
+    fi
+}
+
+check_nvme() {
+    local dev found=false
+    while IFS= read -r dev; do
+        found=true
+        check_nvme_device "${dev}"
+    done < <(compgen -G "${NVME_DEVICE_GLOB}" || true)
+    if [[ "${found}" != "true" ]]; then
+        note "No NVMe drive found - NVMe SMART was not checked"
+    fi
+}
+
+# The EEPROM bootloader version. Check-only: it runs the bare rpi-eeprom-update,
+# which reports and changes nothing. Applying an update (-a) stages it for the
+# next reboot and changes boot behaviour, so no script of this repo ever does.
+check_eeprom() {
+    local out="" line current latest
+    if ! have rpi-eeprom-update; then
+        note "The EEPROM version was not checked: rpi-eeprom-update is not installed (sudo apt install rpi-eeprom)"
+        return 0
+    fi
+    out=$(timeout 30 rpi-eeprom-update 2>&1) || true
+    if [[ "${out}" != *"BOOTLOADER:"* ]]; then
+        out=$(run_root rpi-eeprom-update 2>&1) || true
+    fi
+    line=$(awk '/^[[:space:]]*BOOTLOADER:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${out}")
+    current=$(awk '/^[[:space:]]*CURRENT:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${out}")
+    latest=$(awk '/^[[:space:]]*LATEST:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' <<<"${out}")
+    case "${line,,}" in
+        *"up to date"*) pass "The EEPROM bootloader is up to date${current:+ (${current})}" ;;
+        *update*)
+            note "An EEPROM bootloader update is available${current:+ (installed: ${current}${latest:+, latest: ${latest}})}"
+            fix "Read the release notes, then apply it by hand: sudo rpi-eeprom-update -a (it stages for the next reboot and changes boot behaviour; no script here applies it)"
+            ;;
+        "") note "Could not read the EEPROM state from rpi-eeprom-update (some releases need root: run the audit with sudo)" ;;
+        *) note "The EEPROM bootloader state is: ${line}" ;;
+    esac
+}
+
 check_vitals() {
-    local temp_raw temp_c throttled value pct total avail load cores df_out
+    local temp_raw temp_c pct total avail load cores df_out
     section "Pi vitals"
 
     if [[ -r /sys/class/thermal/thermal_zone0/temp ]]; then
@@ -549,16 +1026,7 @@ check_vitals() {
         fi
     fi
 
-    if have vcgencmd; then
-        throttled=$(vcgencmd get_throttled 2>/dev/null) || throttled=""
-        value="${throttled#throttled=}"
-        if [[ "${value}" == "0x0" ]]; then
-            pass "No under-voltage or throttling since boot"
-        elif [[ "${value}" =~ ^0x[0-9a-fA-F]+$ ]]; then
-            warn "Throttling or under-voltage flags are set (${value})"
-            fix "Check the power supply and the cooling (vcgencmd get_throttled)"
-        fi
-    fi
+    check_throttling
 
     df_out=$(df -P / 2>/dev/null) || df_out=""
     pct=$(awk 'NR==2 {gsub("%", "", $5); print $5}' <<<"${df_out}")
@@ -596,6 +1064,9 @@ check_vitals() {
             pass "The 5-minute load average is ${load} on ${cores} cores"
         fi
     fi
+
+    check_nvme
+    check_eeprom
 }
 
 check_containers() {
@@ -686,18 +1157,18 @@ check_pihole() {
 }
 
 # Blocking, the gravity database and today's FTL errors of the running Pi-hole
-# container $1 (Pi-hole v6: pihole-FTL --config, /var/log/pihole/FTL.log)
+# container $1 (Pi-hole v6: pihole-FTL --config, /var/log/pihole/FTL.log).
+# Blocking is the owner's own switch: they turn it on and off themselves and do
+# not want it tracked. It is shown for information, on or off, and is never a
+# warning, a failure or a fix: nothing here re-enables it.
 check_pihole_details() {
     local name="$1" state rc mtime now days today closed
     state=$(timeout 20 docker exec "${name}" pihole-FTL --config dns.blocking.active 2>/dev/null) || state=""
     state="${state//[[:space:]]/}"
     case "${state}" in
-        true) pass "Pi-hole blocking is enabled" ;;
-        false)
-            warn "Pi-hole blocking is switched off - nothing is being blocked"
-            fix "docker exec ${name} pihole enable"
-            ;;
-        *) note "Could not read whether Pi-hole blocking is enabled" ;;
+        true) note "Pi-hole blocking is on (your own switch: shown, never judged or changed)" ;;
+        false) note "Pi-hole blocking is off (your own switch: shown, never judged or changed)" ;;
+        *) note "Could not read whether Pi-hole blocking is on or off" ;;
     esac
 
     rc=0
@@ -737,15 +1208,39 @@ check_pihole_details() {
         fail "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (more than ${FTL_CLOSED_FAIL})"
         fix "Look at Unbound's TCP settings (tcp-idle-timeout is in milliseconds) - see unbound/ROLLBACK.txt"
     elif ((closed > FTL_CLOSED_WARN)); then
-        warn "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (the target is ${FTL_CLOSED_WARN})"
+        warn "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (a warning above ${FTL_CLOSED_WARN})"
         fix "docker exec ${name} grep 'Connection prematurely closed' ${PIHOLE_FTL_LOG}"
+    elif ((closed > 0)); then
+        pass "Pi-hole FTL logged ${closed} \"Connection prematurely closed\" lines today (the usual trickle: a warning above ${FTL_CLOSED_WARN})"
     else
         pass "Pi-hole FTL logged no \"Connection prematurely closed\" lines today"
     fi
 }
 
+# Every Prometheus target is "unknown", so nothing has been scraped (argument 1: how many targets, 2: their
+# jobs, comma separated). Just after a start that is a note, because a target is first scraped within one
+# scrape interval of the start. Past PROM_FIRST_SCRAPE_GRACE, or when the start time cannot be read, it is a
+# warning: a Prometheus that never scrapes would otherwise stay quiet in every audit.
+check_prometheus_unscraped() {
+    local total="$1" job_list="${2//,/, }" body up_seconds age grace
+    body=$(http_body "http://127.0.0.1:${PROMETHEUS_PORT}/api/v1/status/runtimeinfo")
+    up_seconds=$(python3 -c "${PROM_UPTIME_PY}" <<<"${body}" 2>/dev/null) || up_seconds=""
+    if [[ "${up_seconds}" =~ ^[0-9]+$ ]]; then
+        age=$(duration_text "${up_seconds}")
+        if ((up_seconds < PROM_FIRST_SCRAPE_GRACE)); then
+            grace=$(duration_text "${PROM_FIRST_SCRAPE_GRACE}")
+            note "${total} of ${total} Prometheus targets have not been scraped yet (jobs: ${job_list}): Prometheus started ${age} ago, which is normal; this becomes a warning after ${grace}"
+            return 0
+        fi
+        warn "None of the ${total} Prometheus targets has been scraped (jobs: ${job_list}) although Prometheus has been up for ${age}: scraping has not started"
+    else
+        warn "None of the ${total} Prometheus targets has been scraped (jobs: ${job_list}) and Prometheus's start time could not be read, so a start a moment ago cannot be ruled out"
+    fi
+    fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see why, or: cd ~/internet-monitoring && docker compose logs --tail 50 prometheus"
+}
+
 check_monitoring() {
-    local code body summary targets down names
+    local code body summary targets down waiting down_names waiting_names
     section "Prometheus, Grafana and the node exporter"
     code=$(http_code "http://127.0.0.1:${PROMETHEUS_PORT}/-/ready")
     if [[ "${code}" == "200" ]]; then
@@ -754,12 +1249,20 @@ check_monitoring() {
             body=$(http_body "http://127.0.0.1:${PROMETHEUS_PORT}/api/v1/targets?state=active")
             summary=$(python3 -c "${PROM_TARGETS_PY}" <<<"${body}" 2>/dev/null) || summary=""
             if [[ -n "${summary}" ]]; then
-                read -r targets down names <<<"${summary}"
-                if [[ "${down}" == "0" ]]; then
-                    pass "All ${targets} Prometheus targets are up"
-                else
-                    fail "${down} of ${targets} Prometheus targets are down (jobs: ${names//,/, })"
+                read -r targets down waiting down_names waiting_names <<<"${summary}"
+                if [[ "${down}" != "0" ]]; then
+                    fail "${down} of ${targets} Prometheus targets are down (jobs: ${down_names//,/, })"
                     fix "Open http://<pi>:${PROMETHEUS_PORT}/targets to see which and why"
+                elif [[ "${waiting}" == "0" ]]; then
+                    pass "All ${targets} Prometheus targets are up"
+                elif ((waiting < targets)); then
+                    pass "All $((targets - waiting)) Prometheus targets that have been scraped are up"
+                fi
+                if ((waiting > 0 && waiting == targets)); then
+                    check_prometheus_unscraped "${targets}" "${waiting_names}"
+                elif [[ "${waiting}" != "0" ]]; then
+                    # Known noise, not a fault: a target scraped hourly has no health until its first scrape
+                    note "${waiting} of ${targets} Prometheus targets have not been scraped yet (jobs: ${waiting_names//,/, }): normal for a target scraped hourly, like the speedtest"
                 fi
             fi
         fi
@@ -789,26 +1292,41 @@ check_monitoring() {
 # Security services
 #===============================================================================
 check_unbound() {
-    local out rc last value tcp_conns answer ad_re logs log_lines bindings
+    local out rc last value tcp_conns answer ad_re logs log_lines bindings image mounts conf conf_file
     section "Unbound"
     check_container unbound "Unbound" || return 0
 
-    out=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf "${UNBOUND_CONF}" 2>&1)
+    # Every docker exec below runs a binary directly (unbound-checkconf, drill):
+    # the klutchell/unbound image is distroless and has no shell
+    conf="${UNBOUND_CONF}"
+    conf_file="${UNBOUND_CONF_FILE}"
+    image=$(timeout 10 docker inspect --format '{{.Config.Image}}' "${C_NAME}" 2>/dev/null) || image=""
+    if [[ "${image}" == *mvance/unbound* ]]; then
+        warn "Unbound still runs ${image}, an image that is no longer maintained (klutchell/unbound replaces it)"
+        fix "./update.sh moves it over: the new image and config are checked before anything stops, and the old config stays for a rollback (docs/pi/README.md, Unbound)"
+        conf="${UNBOUND_MVANCE_CONF}"
+        conf_file="${UNBOUND_MVANCE_CONF_FILE}"
+    fi
+
+    out=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf "${conf}" 2>&1)
     rc=$?
     if [[ "${rc}" -eq 0 ]]; then
         pass "Unbound configuration is valid (unbound-checkconf)"
     else
         last="${out##*$'\n'}"
         fail "Unbound configuration is not valid: ${last}"
-        fix "Edit ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt), then run unbound-checkconf again"
+        fix "Edit ${conf_file} (see unbound/ROLLBACK.txt), then run: docker exec ${C_NAME} unbound-checkconf ${conf}"
     fi
 
-    value=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o tcp-idle-timeout "${UNBOUND_CONF}" 2>/dev/null) || value=""
+    # Unbound caps tcp-idle-timeout at 120000 ms (2 minutes), so deathstar.conf's 300000 is
+    # applied as 120000. That is the value wanted: the effective one is read here, and anything
+    # from one second up is accepted.
+    value=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o tcp-idle-timeout "${conf}" 2>/dev/null) || value=""
     value="${value//[[:space:]]/}"
     if [[ "${value}" =~ ^[0-9]+$ ]]; then
         if ((value < 1000)); then
-            warn "Unbound tcp-idle-timeout is ${value} - the unit is milliseconds, so this is under one second (the tuned value is 120000, 2 minutes)"
-            fix "Set tcp-idle-timeout: 120000 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
+            warn "Unbound tcp-idle-timeout is ${value} - the unit is milliseconds, so this is under one second (the applied value is normally 120000, 2 minutes)"
+            fix "Remove or fix tcp-idle-timeout in ${conf_file} (see unbound/ROLLBACK.txt)"
         else
             pass "Unbound tcp-idle-timeout is ${value} ms ($((value / 1000)) s)"
         fi
@@ -816,19 +1334,21 @@ check_unbound() {
         note "Could not read Unbound's tcp-idle-timeout"
     fi
 
-    tcp_conns=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o incoming-num-tcp "${UNBOUND_CONF}" 2>/dev/null) || tcp_conns=""
+    tcp_conns=$(timeout 20 docker exec "${C_NAME}" unbound-checkconf -o incoming-num-tcp "${conf}" 2>/dev/null) || tcp_conns=""
     tcp_conns="${tcp_conns//[[:space:]]/}"
     if [[ "${tcp_conns}" =~ ^[0-9]+$ ]]; then
         if ((tcp_conns < 100)); then
             warn "Unbound incoming-num-tcp is ${tcp_conns} (the tuned value is 100)"
-            fix "Set incoming-num-tcp: 100 in ~/internet-monitoring/unbound/unbound.conf (see unbound/ROLLBACK.txt)"
+            fix "Set incoming-num-tcp: 100 in ${conf_file} (see unbound/ROLLBACK.txt)"
         else
             pass "Unbound incoming-num-tcp is ${tcp_conns}"
         fi
     fi
 
     # Unbound publishes no host port: only containers on its Docker network (Pi-hole) can reach
-    # it, so it is asked from inside its own container, as its healthcheck does
+    # it, so it is asked from inside its own container, as its healthcheck does. The order matters
+    # to this drill build: the options (-p, -D) come before @server. With the server first,
+    # the port is silently ignored and port 53 is asked instead.
     answer=$(timeout 15 docker exec "${C_NAME}" drill -p "${UNBOUND_PORT}" -D @127.0.0.1 cloudflare.com A 2>&1)
     # drill prints "flags: qr rd ra ad ;" when the answer was DNSSEC-validated
     ad_re='flags:[^;]*[[:space:]]ad([[:space:];]|$)'
@@ -856,6 +1376,13 @@ check_unbound() {
             fix "Remove the ports: lines of the unbound service in ~/internet-monitoring/docker-compose.yml, then docker compose up -d unbound"
             ;;
     esac
+
+    # An older Pi carries a one-line file mounted at the mvance config path so that this
+    # audit kept passing. It no longer needs it; removing the mount is left to the owner.
+    mounts=$(timeout 10 docker inspect --format '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "${C_NAME}" 2>/dev/null) || mounts=""
+    if [[ "${image}" != *mvance/unbound* && "${mounts}" == *"${UNBOUND_MVANCE_CONF}"* ]]; then
+        note "Unbound's container still mounts the old audit shim at ${UNBOUND_MVANCE_CONF} - this audit no longer needs it (docs/pi/README.md, Unbound)"
+    fi
 
     logs=$(timeout 20 docker logs --since 1h "${C_NAME}" 2>&1) || logs=""
     log_lines=$(grep -ciE 'warn|error|fail' <<<"${logs}") || log_lines=0
@@ -886,6 +1413,41 @@ check_pihole_upstream() {
     fi
 }
 
+# Whether Suricata's logs are being rotated, told by their sizes (stat, run
+# inside the container): a log beyond SURICATA_LOG_WARN_MB means nothing rotates it.
+# stats.log is the one that reached 1.7 GB on the live Pi when a rotation script did
+# not list it.
+check_suricata_log_sizes() {
+    local name="$1" out size file mib biggest=0 biggest_name="" big=false log
+    local -a logs paths=()
+    read -ra logs <<<"${SURICATA_LOGS}"
+    for log in "${logs[@]}"; do
+        paths+=("${SURICATA_LOG_DIR}/${log}")
+    done
+    # stat prints the logs that exist and fails for the ones that do not
+    out=$(timeout 20 docker exec "${name}" stat -c '%s %n' "${paths[@]}" 2>/dev/null) || true
+    if [[ -z "${out}" ]]; then
+        note "Could not read the sizes of Suricata's logs"
+        return 0
+    fi
+    while read -r size file; do
+        [[ "${size}" =~ ^[0-9]+$ ]] || continue
+        mib=$((size / 1048576))
+        if ((mib > SURICATA_LOG_WARN_MB)); then
+            warn "Suricata's ${file##*/} is ${mib} MiB - nothing is rotating it"
+            fix "Rotate now with ~/internet-monitoring/suricata/rotate-suricata-logs.sh and schedule it daily (docs/pi/README.md, Suricata upkeep); a script of your own must list ${file##*/}"
+            big=true
+        fi
+        if ((size > biggest)); then
+            biggest="${size}"
+            biggest_name="${file##*/}"
+        fi
+    done <<<"${out}"
+    if [[ "${big}" != "true" ]]; then
+        pass "Suricata's logs are all under ${SURICATA_LOG_WARN_MB} MiB (the largest is ${biggest_name}, $((biggest / 1048576)) MiB)"
+    fi
+}
+
 check_suricata() {
     local rules summary total high medium low mtime now days
     section "Suricata"
@@ -910,6 +1472,8 @@ check_suricata() {
         warn "Suricata has no rules loaded - it runs without detections"
         fix "cd ~/internet-monitoring && docker compose run --rm --no-deps suricata suricata-update, then docker compose restart suricata"
     fi
+
+    check_suricata_log_sizes "${C_NAME}"
 
     if ! timeout 20 docker exec "${C_NAME}" test -r "${SURICATA_EVE}" >/dev/null 2>&1; then
         warn "Suricata has not written ${SURICATA_EVE} yet"
@@ -1217,6 +1781,7 @@ check_bridge_login() {
 
 check_bridge() {
     local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out pid_list lan_addr login_addr
+    local -a all_pids=()
     section "Death Star Bridge"
     if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
         note "No Bridge found at ${BRIDGE_DIR} - skipped"
@@ -1231,9 +1796,15 @@ check_bridge() {
         pass "The Bridge answers on HTTPS port ${BRIDGE_HTTPS_PORT} (HTTP ${code})"
     fi
 
-    # Exactly one copy: the watchdog starts a new one when none runs, and a second one cannot bind the port
+    # Exactly one copy, started by its full path. The crontab watchdog looks for ${BRIDGE_DIR}/app.py in
+    # the process list and starts a new copy when it finds none, and a second copy cannot bind the port
     if find_bridge_pids; then
-        case "${#BRIDGE_PIDS[@]}" in
+        all_pids=("${BRIDGE_PIDS[@]}" "${BRIDGE_RELATIVE_PIDS[@]}")
+        if ((${#BRIDGE_RELATIVE_PIDS[@]} > 0)); then
+            warn "The Bridge (PID ${BRIDGE_RELATIVE_PIDS[*]}) was started by a relative path (app.py), not ${BRIDGE_DIR}/app.py: the crontab watchdog cannot see it and starts another copy"
+            fix "Stop it and start it again by its full path (the crontab line, or ${BRIDGE_DIR}/restart.sh); check: ps -fp ${BRIDGE_RELATIVE_PIDS[*]}"
+        fi
+        case "${#all_pids[@]}" in
             0)
                 if [[ "${code}" == "000" ]]; then
                     note "No Bridge process is running (looked for python on ${BRIDGE_DIR}/app.py)"
@@ -1241,13 +1812,17 @@ check_bridge() {
                     warn "The Bridge answers, but no Python process running ${BRIDGE_DIR}/app.py was found - it may be started another way"
                 fi
                 ;;
-            1) pass "Exactly one Bridge process is running (PID ${BRIDGE_PIDS[0]})" ;;
+            1)
+                if ((${#BRIDGE_PIDS[@]} == 1)); then
+                    pass "Exactly one Bridge process is running, started by its full path (PID ${BRIDGE_PIDS[0]})"
+                fi
+                ;;
             *)
                 pid_list=$(
                     IFS=,
-                    printf '%s' "${BRIDGE_PIDS[*]}"
+                    printf '%s' "${all_pids[*]}"
                 )
-                warn "${#BRIDGE_PIDS[@]} copies of the Bridge are running (PIDs ${BRIDGE_PIDS[*]}) - there must be exactly 1"
+                warn "${#all_pids[@]} copies of the Bridge are running (PIDs ${all_pids[*]}) - there must be exactly 1"
                 fix "ps -fp ${pid_list} and stop the extra copies (the crontab watchdog starts one if none is left)"
                 ;;
         esac
@@ -1325,6 +1900,397 @@ check_bridge() {
             fi
         fi
     fi
+}
+
+#===============================================================================
+# System hardening
+#===============================================================================
+# What setup.sh and update.sh set on the system itself, and the one thing they only
+# leave to the owner (the console autologin). The checks that need root run through
+# run_root ("sudo -n") and say so when they could not.
+
+# The effective value of a journald setting, empty when nothing sets it. journald
+# reads journald.conf and then its drop-ins in name order, the later value winning;
+# systemd-analyze reads them the same way, the files are the fallback.
+journal_setting() {
+    local key="$1" text="" f
+    if [[ -z "${AUDIT_ROOT}" ]] && have systemd-analyze; then
+        text=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null) || text=""
+    fi
+    if [[ -z "${text}" ]]; then
+        for f in "${AUDIT_ROOT}/etc/systemd/journald.conf" "${AUDIT_ROOT}"/etc/systemd/journald.conf.d/*.conf; do
+            if [[ -f "${f}" ]]; then
+                text+="$(<"${f}")"$'\n'
+            fi
+        done
+    fi
+    awk -v key="${key}" "${JOURNAL_AWK}" <<<"${text}"
+}
+
+# One effective journald limit against the minimum setup.sh writes: low, ok, or odd when the
+# value is not a size or time span this audit can read. Nothing for a limit that is not set:
+# journald's own defaults are generous (10% of the file system up to 4G, no time limit).
+journal_limit_verdict() {
+    local kind="$1" value="$2" min="$3" verdict
+    [[ -n "${value}" ]] || return 0
+    verdict=$(awk -v kind="${kind}" -v v="${value}" -v min="${min}" "${JOURNAL_LIMIT_AWK}") || verdict=""
+    printf '%s\n' "${verdict:-odd}"
+}
+
+# Whether the journal survives a reboot, and for how long. Persistence is judged from Storage and
+# from the directory, the limits from what journald applies after every file is read: a drop-in
+# that sorts later (the old clean.conf: 100M, 7day) can cut them below what setup.sh wrote.
+check_journal() {
+    local storage id="" persisted=false size keep fix_text limits_fix verdict low="" odd=""
+    storage=$(journal_setting Storage)
+    storage="${storage,,}"
+    if [[ -r "${MACHINE_ID_FILE}" ]]; then
+        read -r id <"${MACHINE_ID_FILE}" || id=""
+    fi
+    if [[ -n "${id}" && -d "${JOURNAL_DIR}/${id}" ]]; then
+        persisted=true
+    elif [[ -z "${id}" && -d "${JOURNAL_DIR}" ]]; then
+        persisted=true
+    fi
+    size=$(journal_setting SystemMaxUse)
+    keep=$(journal_setting MaxRetentionSec)
+    fix_text="./update.sh writes /etc/systemd/journald.conf.d/99-persistent.conf (Storage=persistent); by hand: write it, sudo systemctl restart systemd-journald, then sudo journalctl --flush"
+    limits_fix="Find what sets them: grep -rn -e '^SystemMaxUse=' -e '^MaxRetentionSec=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/"
+    limits_fix+=" (the old clean.conf, 100M and 7day, wins over 99-persistent.conf; ./update.sh retires it while it is unedited)"
+
+    case "${storage}" in
+        volatile | none)
+            warn "The journal is not persistent (Storage=${storage}): there is no log history from before the current boot"
+            fix "${fix_text}"
+            ;;
+        persistent | auto | "")
+            if [[ "${persisted}" == "true" ]]; then
+                verdict=$(journal_limit_verdict size "${size}" "${JOURNAL_MIN_USE}")
+                case "${verdict}" in
+                    low) low="SystemMaxUse=${size} (setup.sh writes ${JOURNAL_MIN_USE})" ;;
+                    odd) odd="SystemMaxUse=${size}" ;;
+                    *) ;;
+                esac
+                verdict=$(journal_limit_verdict time "${keep}" "${JOURNAL_MIN_KEEP}")
+                case "${verdict}" in
+                    low) low+="${low:+, }MaxRetentionSec=${keep} (setup.sh writes ${JOURNAL_MIN_KEEP})" ;;
+                    odd) odd+="${odd:+, }MaxRetentionSec=${keep}" ;;
+                    *) ;;
+                esac
+                if [[ -n "${low}" ]]; then
+                    warn "The journal is persistent, but its effective limits are below what setup.sh sets: ${low}"
+                    fix "${limits_fix}"
+                else
+                    pass "The journal is persistent (/var/log/journal; limit ${size:-default}, kept ${keep:-default})"
+                fi
+                if [[ -n "${odd}" ]]; then
+                    note "The journal's ${odd} is not a size or time span this audit can compare with setup.sh's"
+                fi
+            elif [[ "${storage}" == "persistent" ]]; then
+                warn "The journal is set to persistent, but journald has no /var/log/journal directory for this machine yet"
+                fix "sudo systemctl restart systemd-journald, then sudo journalctl --flush (it moves the logs from memory to disk)"
+            else
+                warn "The journal is in memory only (Storage=auto and no /var/log/journal): there is no log history from before the current boot"
+                fix "${fix_text}"
+            fi
+            ;;
+        *) note "The journal's Storage setting is ${storage}: not one this audit knows" ;;
+    esac
+}
+
+# The user a getty drop-in logs in on tty1 without a password, if any
+autologin_users() {
+    local f
+    for f in "${AUTOLOGIN_DIR}"/*.conf; do
+        if [[ -f "${f}" ]]; then
+            awk "${AUTOLOGIN_AWK}" "${f}"
+        fi
+    done
+}
+
+# The sudo rules that skip the password, as "<file>: <who>" lines. Returns 1 when
+# the files could not be read (they need root). A sudoers file or directory that does not
+# exist has no rules, which is not the same as one that cannot be read.
+nopasswd_rules() {
+    local -a paths=()
+    if [[ -f "${SUDOERS_FILE}" ]]; then
+        paths+=("${SUDOERS_FILE}")
+    fi
+    if [[ -d "${SUDOERS_DIR}" ]]; then
+        paths+=("${SUDOERS_DIR}")
+    fi
+    [[ "${#paths[@]}" -gt 0 ]] || return 0
+    run_root find "${paths[@]}" -maxdepth 1 -type f ! -name '*~' ! -name '*.*' \
+        -exec awk "${NOPASSWD_AWK}" {} + 2>/dev/null
+}
+
+# Console autologin is what makes passwordless sudo dangerous: anyone with a keyboard and
+# monitor would be root. The audit only reports. Passwordless sudo is the owner's own
+# rule, made by hand, so it is shown and never judged; the autologin is what fails.
+check_login_posture() {
+    local user rules="" list rules_known=true
+    user=$(autologin_users)
+    user="${user%%$'\n'*}"
+    if ! rules=$(nopasswd_rules); then
+        rules_known=false
+    fi
+    list="${rules//$'\n'/; }"
+
+    if [[ -n "${user}" ]]; then
+        if [[ -n "${rules}" ]]; then
+            fail "Console autologin is on for ${user} on tty1 and sudo needs no password (${list}): anyone with a keyboard and monitor is root"
+        elif [[ "${rules_known}" == "true" ]]; then
+            fail "Console autologin is on for ${user} on tty1: anyone with a keyboard and monitor is logged in with no password"
+        else
+            fail "Console autologin is on for ${user} on tty1: anyone with a keyboard and monitor is logged in (sudoers could not be read, so passwordless sudo is unknown)"
+        fi
+        fix "sudo passwd ${user}, check your SSH key login, then sudo rm /etc/systemd/system/getty@tty1.service.d/autologin.conf (setup.sh offers it); lands at the next boot"
+    else
+        pass "No console autologin: tty1 asks for a login"
+    fi
+
+    if [[ -n "${rules}" ]]; then
+        note "Passwordless sudo is set up by hand (${list}): fine as it is, but it is why the console autologin must stay off (docs/pi/README.md, Passwordless sudo)"
+    elif [[ "${rules_known}" != "true" ]]; then
+        note "Could not read the sudoers files, so passwordless sudo was not checked (needs sudo without a password)"
+    else
+        pass "No sudo rule skips the password"
+    fi
+}
+
+# The links that switch Connect on: rpi-connect*.service, and the .path unit that watches for a
+# screen-sharing session, linked under a user's ~/.config/systemd/user (the units are per user)
+# or under /etc/systemd/user (every user). They go into CONNECT_LINKS. Other users' home
+# directories are private (mode 0700), so they are read as root; without root only the readable
+# ones are seen, and CONNECT_OTHERS_UNREAD says so.
+connect_find_links() {
+    local f dir out=""
+    local -a dirs=()
+    CONNECT_LINKS=()
+    CONNECT_OTHERS_UNREAD=false
+    for f in "${HOME}"/.config/systemd/user/*.wants/rpi-connect*; do
+        if [[ -e "${f}" || -L "${f}" ]]; then
+            CONNECT_LINKS+=("${f}")
+        fi
+    done
+    for dir in "${AUDIT_ROOT}/home" "${AUDIT_ROOT}/root" "${AUDIT_ROOT}/etc/systemd/user"; do
+        if [[ -d "${dir}" ]]; then
+            dirs+=("${dir}")
+        fi
+    done
+    if ((${#dirs[@]} == 0)); then
+        return 0
+    fi
+    if ! out=$(run_root find "${dirs[@]}" -maxdepth 6 \( -type l -o -type f \) -path '*/systemd/user/*.wants/rpi-connect*' 2>/dev/null); then
+        CONNECT_OTHERS_UNREAD=true
+        out=$(find "${dirs[@]}" -maxdepth 6 \( -type l -o -type f \) -path '*/systemd/user/*.wants/rpi-connect*' 2>/dev/null || true)
+    fi
+    while IFS= read -r f; do
+        case "${f}" in
+            *.service | *.path) CONNECT_LINKS+=("${f}") ;;
+            *) ;;
+        esac
+    done <<<"${out}"
+}
+
+# Whose link it is, as the text that follows the unit's name: nothing for this user's own
+connect_link_owner() {
+    local rest
+    case "$1" in
+        "${HOME}"/*) ;;
+        "${AUDIT_ROOT}"/etc/systemd/user/*) printf ' for all users' ;;
+        "${AUDIT_ROOT}"/root/*) printf ' for root' ;;
+        "${AUDIT_ROOT}"/home/*)
+            rest="${1#"${AUDIT_ROOT}"/home/}"
+            printf ' for %s' "${rest%%/*}"
+            ;;
+        *) ;;
+    esac
+}
+
+# Raspberry Pi Connect is opt-in: setup.sh neither installs nor enables it. One that is
+# running or enabled, for any user, is shown, so a forgotten daemon (an outbound connection to the
+# cloud) cannot hide. Its own "rpi-connect status" is not trusted: on the live Pi it
+# said "not running" while the daemon held a connection, so the process is looked at.
+check_rpi_connect() {
+    local pkg state installed="" running=false enabled="" what unit
+    for pkg in rpi-connect rpi-connect-lite; do
+        # shellcheck disable=SC2016  # dpkg-query's own ${db:...} syntax, not a shell variable
+        state=$(dpkg-query -W -f='${db:Status-Status}' "${pkg}" 2>/dev/null) || state=""
+        if [[ "${state}" == "installed" ]]; then
+            installed+="${installed:+ }${pkg}"
+        fi
+    done
+    if have pgrep && pgrep -x rpi-connectd >/dev/null 2>&1; then
+        running=true
+    fi
+    connect_find_links
+    if ((${#CONNECT_LINKS[@]} > 0)); then
+        enabled="${CONNECT_LINKS[0]##*/}$(connect_link_owner "${CONNECT_LINKS[0]}")"
+    fi
+    if [[ -z "${enabled}" ]] && have systemctl; then
+        for unit in rpi-connect.service rpi-connect-lite.service rpi-connect-wayvnc-watcher.path; do
+            state=$(systemctl is-enabled "${unit}" 2>/dev/null || true)
+            if [[ "${state}" == enabled* ]]; then
+                enabled="${unit}"
+                break
+            fi
+        done
+    fi
+
+    if [[ "${running}" == "true" || -n "${enabled}" ]]; then
+        what=""
+        if [[ -n "${enabled}" ]]; then
+            what="enabled (${enabled})"
+        fi
+        if [[ "${running}" == "true" ]]; then
+            what+="${what:+ and }running (rpi-connectd)"
+        fi
+        warn "Raspberry Pi Connect is ${what}: a remote-access path with an outbound cloud connection"
+        fix "If you did not turn it on: rpi-connect off (as the user it is on for), or sudo apt remove rpi-connect rpi-connect-lite. If you did, this is only a reminder."
+    elif [[ -n "${installed}" ]]; then
+        if [[ "${CONNECT_OTHERS_UNREAD}" == "true" ]]; then
+            pass "Raspberry Pi Connect is installed (${installed}) but off for this user and system-wide (other users' homes need root: run the audit with sudo)"
+        else
+            pass "Raspberry Pi Connect is installed (${installed}) but off"
+        fi
+    else
+        pass "Raspberry Pi Connect is not installed"
+    fi
+}
+
+# ntopng listens on 127.0.0.1 only, so an allow rule for its port opens nothing today and
+# would open whatever claims the port tomorrow. A range that includes the port is the same rule
+# in a wider coat (3000:3010/tcp), so it is flagged too; update.sh only deletes a rule for the
+# port alone, because deleting a range would close the other ports in it.
+check_ufw_stale_port() {
+    local out rules ranges
+    if ! have ufw; then
+        note "ufw is not installed - no firewall rule was checked for port ${UFW_STALE_PORT}"
+        return 0
+    fi
+    if ! out=$(run_root ufw status 2>/dev/null); then
+        note "Could not read the firewall rules, so port ${UFW_STALE_PORT} was not checked (needs sudo without a password)"
+        return 0
+    fi
+    if [[ "${out}" != *"Status: active"* ]]; then
+        note "UFW is not active, so no firewall rule was checked for port ${UFW_STALE_PORT}"
+        return 0
+    fi
+    rules=$(awk -v port="${UFW_STALE_PORT}" "${UFW_PORT_AWK}" <<<"${out}")
+    ranges=$(awk -v port="${UFW_STALE_PORT}" -v kind=range "${UFW_PORT_AWK}" <<<"${out}")
+    if [[ -n "${rules}" ]]; then
+        warn "UFW has an allow rule for port ${UFW_STALE_PORT}, which ntopng does not need (it listens on 127.0.0.1 only): ${rules//$'\n'/; }"
+        fix "./update.sh removes a rule for port ${UFW_STALE_PORT} alone, backing the rules up first; by hand: sudo ufw status numbered, then sudo ufw delete <number>"
+    fi
+    if [[ -n "${ranges}" ]]; then
+        warn "UFW has an allow rule for a port range that includes ${UFW_STALE_PORT}, which ntopng does not need (it listens on 127.0.0.1 only): ${ranges//$'\n'/; }"
+        fix "./update.sh leaves a range alone (deleting it would close the other ports in it); by hand: sudo ufw status numbered, sudo ufw delete <number>, then allow back the ports you need"
+    fi
+    if [[ -z "${rules}" && -z "${ranges}" ]]; then
+        pass "No UFW rule opens port ${UFW_STALE_PORT} (ntopng listens on 127.0.0.1 only)"
+    fi
+}
+
+# Set by sshd_scan: the X11Forwarding value found, and whether the search is over
+SSHD_VALUE=""
+SSHD_DONE=false
+
+# Reads one sshd configuration file the way sshd does: the first value of a keyword wins,
+# an Include is read where it stands, and a Match block ends the global part.
+sshd_scan() {
+    local file="$1" line key value pattern inc
+    local -a patterns
+    [[ "${SSHD_DONE}" == "true" || ! -r "${file}" ]] && return 0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${SSHD_DONE}" == "true" ]]; then
+            return 0
+        fi
+        line="${line%%#*}"
+        # "keyword value" and "keyword=value" are both valid
+        read -r key value <<<"${line//=/ }"
+        case "${key,,}" in
+            x11forwarding)
+                SSHD_VALUE="${value%% *}"
+                SSHD_VALUE="${SSHD_VALUE,,}"
+                SSHD_DONE=true
+                ;;
+            match) SSHD_DONE=true ;;
+            include)
+                read -ra patterns <<<"${value}"
+                for pattern in "${patterns[@]}"; do
+                    # a relative path is relative to /etc/ssh
+                    if [[ "${pattern}" != /* ]]; then
+                        pattern="/etc/ssh/${pattern}"
+                    fi
+                    while IFS= read -r inc; do
+                        sshd_scan "${inc}"
+                    done < <(compgen -G "${AUDIT_ROOT}${pattern}" || true)
+                done
+                ;;
+            *) ;;
+        esac
+    done <"${file}"
+}
+
+# X11 forwarding is a way for a program on the Pi to reach the display of whoever
+# connects, and nothing here needs it
+check_ssh_x11() {
+    local value="" out
+    if ! have sshd && [[ ! -r "${SSHD_CONFIG}" ]]; then
+        note "sshd is not installed - SSH X11 forwarding was not checked"
+        return 0
+    fi
+    # sshd -T prints the settings it would use, but only for root; the files are the fallback
+    if have sshd && out=$(run_root sshd -T 2>/dev/null); then
+        value=$(awk '$1 == "x11forwarding" { print $2; exit }' <<<"${out}")
+    fi
+    if [[ -z "${value}" ]]; then
+        if [[ ! -r "${SSHD_CONFIG}" ]]; then
+            note "Could not read ${SSHD_CONFIG}, so SSH X11 forwarding was not checked"
+            return 0
+        fi
+        SSHD_VALUE=""
+        SSHD_DONE=false
+        sshd_scan "${SSHD_CONFIG}"
+        # sshd's own default is no, when no file sets it
+        value="${SSHD_VALUE:-no}"
+    fi
+    case "${value}" in
+        no) pass "SSH X11 forwarding is off" ;;
+        yes)
+            warn "SSH X11 forwarding is on (X11Forwarding yes)"
+            fix "./update.sh writes /etc/ssh/sshd_config.d/99-hardening.conf (X11Forwarding no); by hand: write that file, check it with sudo sshd -t, then sudo systemctl reload ssh"
+            ;;
+        *) note "SSH X11Forwarding is ${value}: not one this audit knows" ;;
+    esac
+}
+
+# There is no modem, so ModemManager has nothing to manage
+check_modemmanager() {
+    local enabled active
+    have systemctl || return 0
+    # is-enabled and is-active print their answer and still exit non-zero
+    enabled=$(systemctl is-enabled ModemManager.service 2>/dev/null || true)
+    active=$(systemctl is-active ModemManager.service 2>/dev/null || true)
+    if [[ -z "${enabled}" ]]; then
+        pass "ModemManager is not installed"
+    elif [[ "${enabled}" == enabled* || "${active}" == "active" ]]; then
+        warn "ModemManager is ${active:-enabled} (${enabled}), and this Pi has no modem"
+        fix "sudo systemctl disable --now ModemManager (./update.sh does this)"
+    else
+        pass "ModemManager is off (${enabled})"
+    fi
+}
+
+check_system_hardening() {
+    section "System hardening"
+    check_journal
+    check_login_posture
+    check_rpi_connect
+    check_ufw_stale_port
+    check_ssh_x11
+    check_modemmanager
 }
 
 #===============================================================================
@@ -1442,7 +2408,7 @@ main() {
         USE_COLOR=true
     fi
     if [[ "${SECURITY_ONLY}" == "true" ]]; then
-        scope="security services, Fing agent and Bridge"
+        scope="security services, Fing agent, Bridge and system hardening"
     fi
     now=$(date '+%Y-%m-%d %H:%M:%S')
     printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
@@ -1458,6 +2424,7 @@ main() {
     check_security_services
     check_fing
     check_bridge
+    check_system_hardening
     if [[ "${SECURITY_ONLY}" != "true" ]]; then
         check_tailscale
         check_os_updates

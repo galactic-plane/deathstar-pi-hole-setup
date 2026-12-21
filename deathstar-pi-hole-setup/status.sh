@@ -895,7 +895,7 @@ check_deathstar_scripts() {
                 fi
             else
                 print_error "${script} is missing"
-                print_fix "Re-run the deployment script from your Fedora machine"
+                print_fix "Run ./push_to_pi.sh again from your computer"
             fi
         done
     else

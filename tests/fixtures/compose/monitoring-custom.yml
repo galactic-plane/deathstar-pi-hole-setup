@@ -1,0 +1,106 @@
+# Fixture: a base file customised in ways this repo does not recognise. The
+# migration must say so and leave those pieces alone; it only rewrites what it
+# knows. Nothing here may be renamed: ntfy_data stays ntfy_data.
+---
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+volumes:
+  prometheus_data: {}
+  ntfy_data: {}
+  unbound_data: {}
+
+networks:
+  back-tier:
+    name: internet-monitoring-back-tier
+
+services:
+  # An older Prometheus the owner holds back on purpose: its console flags are
+  # still valid there, so they stay.
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    restart: always
+    volumes:
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    ports:
+      - 9090:9090
+    networks:
+      - back-tier
+    logging: *logging
+
+  # 9115 is mentioned in a comment and 19115 is another port: neither is the
+  # all-interface 9115 mapping. The combined list keeps its other entries.
+  ping:
+    image: prom/blackbox-exporter:v0.30.0
+    restart: always
+    expose:
+      - 9115
+    # ports:
+    #   - 9115:9115
+    ports:
+      - 19115:9115
+      - 127.0.0.1:9116:9116
+    networks:
+      - back-tier
+    logging: *logging
+
+  # A mirror image the repo has never heard of
+  speedtest:
+    image: registry.example.net/mirror/speedtest-exporter:1.2.3
+    restart: always
+    expose:
+      - 9798
+    networks:
+      - back-tier
+    logging: *logging
+
+  # privileged and the extra flag are the owner's: privileged stays
+  nodeexp:
+    image: prom/node-exporter:v1.13.1
+    restart: always
+    privileged: true
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro,rslave
+      - /var/lib/node_exporter/textfile:/textfiles:ro
+    ports:
+      - "127.0.0.1:9100:9100"
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      - '--collector.textfile.directory=/textfiles'
+    networks:
+      - back-tier
+    logging: *logging
+
+  # A resolver of the owner's own
+  unbound:
+    image: ghcr.io/example/unbound:custom
+    restart: always
+    volumes:
+      - ./unbound/my.conf:/etc/unbound/unbound.conf:ro
+    networks:
+      - back-tier
+    logging: *logging
+
+  # Logs go to syslog on purpose
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: always
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - back-tier
+    logging:
+      driver: syslog
+      options:
+        tag: alertmanager

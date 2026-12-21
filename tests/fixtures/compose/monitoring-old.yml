@@ -1,0 +1,193 @@
+# Fixture: the live Pi's ~/internet-monitoring/docker-compose.yml as it was
+# before the 2026-12-19 upgrades, hand-edited long before the override file
+# existed. All ten monitoring services are defined here, floating tags, no log
+# limits, exporters published on every interface and the abandoned mvance
+# Unbound image. The migration must bring every one of them to the current
+# state (monitoring-current.yml, minus its audit shim and with a block-style
+# anchor, which are the live Pi's own spelling) and keep the volume names as
+# they are.
+---
+volumes:
+  prometheus_data: {}
+  grafana_data: {}
+  ntopng_data: {}
+  alertmanager_data: {}
+  ntfy_data: {}
+  unbound_data: {}
+
+networks:
+  front-tier:
+    name: internet-monitoring-front-tier
+  back-tier:
+    name: internet-monitoring-back-tier
+
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./prometheus/:/etc/prometheus/
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=90d'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    ports:
+      - 9090:9090
+    links:
+      - ping:ping
+      - speedtest:speedtest
+    networks:
+      - back-tier
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/:/etc/grafana/provisioning/
+    ports:
+      - 3030:3000
+    env_file:
+      - ./grafana/config.monitoring
+    networks:
+      - back-tier
+      - front-tier
+    depends_on:
+      - prometheus
+
+  ping:
+    image: prom/blackbox-exporter:latest
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./blackbox/config:/config
+    expose:
+      - 9115
+    ports:
+      - 9115:9115
+    tty: true
+    stdin_open: true
+    command:
+      - '--config.file=/config/blackbox.yml'
+    networks:
+      - back-tier
+
+  speedtest:
+    image: miguelndecarvalho/speedtest-exporter:latest
+    restart: always
+    healthcheck:
+      test: "wget --no-verbose --tries=1 --spider http://0.0.0.0:9798/"
+      timeout: 10s
+    expose:
+      - 9798
+    ports:
+      - 9798:9798
+    networks:
+      - back-tier
+
+  nodeexp:
+    image: prom/node-exporter:latest
+    restart: always
+    privileged: true
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    ports:
+      - 9100:9100
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - --collector.filesystem.ignored-mount-points
+      - "^/(sys|proc|dev|host|etc|rootfs/var/lib/docker/containers|rootfs/var/lib/docker/overlay2|rootfs/run/docker/netns|rootfs/var/lib/docker/aufs)($$|/)"
+    networks:
+      - back-tier
+
+  # Recursive DNS resolver with DNSSEC; Pi-hole's only upstream (unbound#5335).
+  # Publishes no host port.
+  unbound:
+    image: mvance/unbound-rpi:1.22.0
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+    # The image's own check queries port 53; Unbound listens on 5335
+    healthcheck:
+      test: ["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - back-tier
+
+  suricata:
+    image: jasonish/suricata:8.0
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    command: ["-i", "${DS_CAPTURE_IFACE:-eth0}"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./suricata/etc:/etc/suricata
+      - ./suricata/lib:/var/lib/suricata
+      - ./suricata/log:/var/log/suricata
+
+  ntopng:
+    build:
+      context: ./ntopng
+      dockerfile: Dockerfile
+    image: ntopng-arm64:7.1
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    command:
+      - "-i"
+      - "${DS_CAPTURE_IFACE:-eth0}"
+      - "-w"
+      - "127.0.0.1:3000"
+      - "-d"
+      - "/var/lib/ntopng"
+      - "--dont-change-user"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ntopng_data:/var/lib/ntopng
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    restart: always
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - back-tier
+
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    restart: always
+    command: ["serve"]
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./ntfy/server.yml:/etc/ntfy/server.yml:ro
+      - ntfy_data:/var/cache/ntfy
+    ports:
+      - "${NTFY_BIND_ADDRESS:-127.0.0.1}:8085:80"
+    networks:
+      - back-tier

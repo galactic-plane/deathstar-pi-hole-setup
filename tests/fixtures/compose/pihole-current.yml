@@ -1,0 +1,60 @@
+# Fixture: the live Pi's ~/pi-hole/docker-compose.yml as it runs after the
+# 2026-12-19 upgrades and the post-playbook hardening: pinned images, the
+# password read from .env, listening mode "all", no DHCP port, the exporter on
+# loopback, and the same FLOW-style logging anchor as the monitoring file.
+# The migration must recognise it as current: no change, nothing left alone.
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+
+networks:
+  back-tier:
+    name: internet-monitoring-back-tier
+    external: true
+
+
+# More info at https://github.com/pi-hole/docker-pi-hole/ and https://docs.pi-hole.net/
+services:
+  pihole:
+    container_name: pihole
+    image: pihole/pihole:2026.11.0
+    restart: unless-stopped
+    hostname: 'pihole'
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "80:80/tcp"
+      - "443:443/tcp"
+    environment:
+      TZ: 'Etc/UTC'
+      FTLCONF_webserver_api_password: '${PIHOLE_PASSWORD}'
+      FTLCONF_dns_reply_host_IPv4: '192.0.2.10'
+      FTLCONF_dns_listeningMode: 'all'
+    networks:
+      - back-tier
+    dns:
+      - 127.0.0.1
+      - 8.8.8.8
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - './etc-pihole/:/etc/pihole/'
+      - './etc-dnsmasq.d/:/etc/dnsmasq.d/'
+    cap_add:
+      - NET_ADMIN
+    logging: *logging
+
+  pihole-exporter:
+    container_name: pihole-exporter
+    image: ekofr/pihole-exporter:v1.4.0
+    restart: unless-stopped
+    hostname: 'pihole-exporter'
+    networks:
+      - back-tier
+    ports:
+      - "127.0.0.1:9617:9617"
+    environment:
+      PIHOLE_HOSTNAME: 'pihole'
+      PIHOLE_PASSWORD: '${PIHOLE_PASSWORD}'
+      INTERVAL: '30s'
+      PORT: 9617
+    logging: *logging

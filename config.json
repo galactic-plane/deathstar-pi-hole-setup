@@ -56,6 +56,9 @@
         "deathstar-pi-hole-setup/lib/rich_installer.sh",
         "deathstar-pi-hole-setup/lib/security_stack.sh",
         "deathstar-pi-hole-setup/lib/stack_hardening.sh",
+        "deathstar-pi-hole-setup/lib/stack_migration.sh",
+        "deathstar-pi-hole-setup/lib/stack_versions.sh",
+        "deathstar-pi-hole-setup/lib/system_hardening.sh",
         "deathstar-pi-hole-setup/pi-audit.sh",
         "deathstar-pi-hole-setup/remove.sh",
         "deathstar-pi-hole-setup/setup.sh",
@@ -64,8 +67,9 @@
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntfy/server.yml",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/Dockerfile",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh",
         "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/ROLLBACK.txt",
-        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf",
         "deathstar-pi-hole-setup/status.sh",
         "deathstar-pi-hole-setup/update.sh"
       ],
@@ -89,6 +93,9 @@
         "deathstar-pi-hole-setup/lib/rich_installer.sh",
         "deathstar-pi-hole-setup/lib/security_stack.sh",
         "deathstar-pi-hole-setup/lib/stack_hardening.sh",
+        "deathstar-pi-hole-setup/lib/stack_migration.sh",
+        "deathstar-pi-hole-setup/lib/stack_versions.sh",
+        "deathstar-pi-hole-setup/lib/system_hardening.sh",
         "deathstar-pi-hole-setup/pi-audit.sh",
         "deathstar-pi-hole-setup/remove.sh",
         "deathstar-pi-hole-setup/setup.sh",
@@ -97,8 +104,9 @@
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntfy/server.yml",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/Dockerfile",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh",
         "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/ROLLBACK.txt",
-        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/unbound.conf",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf",
         "deathstar-pi-hole-setup/status.sh",
         "deathstar-pi-hole-setup/update.sh"
       ],
@@ -117,7 +125,11 @@
         "deathstar-pi-hole-setup/pi-audit.sh",
         "deathstar-pi-hole-setup/lib/security_stack.sh",
         "deathstar-pi-hole-setup/lib/stack_hardening.sh",
-        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh"
+        "deathstar-pi-hole-setup/lib/stack_migration.sh",
+        "deathstar-pi-hole-setup/lib/stack_versions.sh",
+        "deathstar-pi-hole-setup/lib/system_hardening.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
+        "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh"
       ]
     }
   },
@@ -132,7 +144,7 @@
     },
     "shellcheck": {
       "enabled": true,
-      "auto_install": true,
+      "auto_install": false,
       "severity_levels": ["error", "warning", "info", "style"]
     },
     "expected_file_count": 6,

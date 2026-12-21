@@ -1,0 +1,18 @@
+# Fixture: a layout the migration does not parse. Four-space indentation and
+# a merge key: rewriting this by pattern would be a guess, so it reports the
+# file and changes nothing.
+---
+x-common: &common
+    restart: always
+
+services:
+    prometheus:
+        <<: *common
+        image: prom/prometheus:latest
+        ports:
+            - 9090:9090
+    ping:
+        <<: *common
+        image: prom/blackbox-exporter:latest
+        ports:
+            - 9115:9115

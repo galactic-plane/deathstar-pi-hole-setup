@@ -118,6 +118,17 @@ else
     exit 1
 fi
 
+# Load the operating-system hardening (persistent journal, SSH drop-in, UFW rule
+# preservation, Suricata upkeep, Docker log defaults, the guarded autologin
+# offer). Required: harden_pi_security is built on it.
+if [[ -f "${SCRIPT_DIR}/lib/system_hardening.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/lib/system_hardening.sh"
+else
+    echo "Error: ${SCRIPT_DIR}/lib/system_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+
 # Set default values if config_loader.sh didn't set them
 : "${DS_STATE_FILE:=${HOME}/.deathstar_setup_state}"
 : "${DS_CONFIG_FILE:=${HOME}/.deathstar_config}"
@@ -301,8 +312,64 @@ get_current_state() {
 }
 
 set_state() {
-    echo "$1" > "${STATE_FILE}"
+    # A preview (DRY_RUN=1) records nothing. The state is one linear high-water mark, so a step that was
+    # only printed and then recorded made the next real run skip it, and every step before it that the
+    # preview had not reached. Without a write here the next run starts exactly where this one did.
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log_info "DRY-RUN: the state would be $1 - not recorded"
+        return 0
+    fi
+    # Line 1 is the state. The KEY=value lines further down are facts that
+    # steps recorded for remove.sh (the boot target, Raspberry Pi Connect);
+    # they are carried over, because rewriting the whole file used to throw
+    # them away before remove.sh could read them.
+    local facts=""
+    if [[ -f "${STATE_FILE}" ]]; then
+        facts="$(grep -E '^[A-Z][A-Z0-9_]*=' "${STATE_FILE}" || true)"
+    fi
+    if [[ -n "${facts}" ]]; then
+        printf '%s\n%s\n' "$1" "${facts}" > "${STATE_FILE}"
+    else
+        echo "$1" > "${STATE_FILE}"
+    fi
     log_info "State changed to: $1"
+}
+
+# Record a "KEY=value" fact for remove.sh below the state line; a key that was
+# recorded before is replaced, so a repeated step leaves one line per key.
+# A preview records no fact either: it did not change what the fact describes
+record_state_fact() {
+    local key="$1" value="$2" rest="START"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log_info "DRY-RUN: ${key} would be recorded as ${value} - not recorded"
+        return 0
+    fi
+    if [[ -f "${STATE_FILE}" ]]; then
+        rest="$(grep -v "^${key}=" "${STATE_FILE}" || true)"
+        [[ -n "${rest}" ]] || rest="START"
+    fi
+    printf '%s\n%s=%s\n' "${rest}" "${key}" "${value}" > "${STATE_FILE}"
+}
+
+# The value recorded for a key, or nothing when it was never recorded
+state_fact() {
+    local line=""
+    if [[ -f "${STATE_FILE}" ]]; then
+        line="$(grep -m1 "^$1=" "${STATE_FILE}" || true)"
+    fi
+    printf '%s' "${line#"$1="}"
+}
+
+# Record a fact only when there is none yet. For what the system looked like before setup
+# touched it: a run that resumes after an interruption sees what the first run changed, and
+# recording that would have remove.sh put back something that was never there
+record_state_fact_once() {
+    local existing
+    existing="$(state_fact "$1")"
+    if [[ -n "${existing}" ]]; then
+        return 0
+    fi
+    record_state_fact "$1" "$2"
 }
 
 is_state_complete() {
@@ -780,6 +847,29 @@ verify_docker() {
     return 0
 }
 
+#===============================================================================
+# Function: configure_docker_log_defaults
+# Description: The daemon-wide default log limits (json-file, 10m x 3) go into
+#              /etc/docker/daemon.json, so containers that are not part of a
+#              compose file (the Fing agent) get capped logs whenever they are
+#              recreated. The keys are merged into the file, never overwritten,
+#              and Docker is not restarted: the default applies at the next
+#              daemon start, and running containers keep their configuration
+#              until they are recreated. Not guarded by the state: it only adds
+#              what is missing (see lib/system_hardening.sh).
+# Parameters: None
+# Returns: 0 (a problem is a warning; setup carries on)
+#===============================================================================
+configure_docker_log_defaults() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would merge the default log limits into /etc/docker/daemon.json (no Docker restart)"
+        return 0
+    fi
+    # shellcheck disable=SC2310  # a failure is reported, not fatal
+    ds_sys_docker_defaults_merge || print_warning "Could not merge the Docker log defaults into /etc/docker/daemon.json - see above"
+    return 0
+}
+
 install_ansible() {
     if is_state_complete "ANSIBLE_INSTALL"; then
         print_status "Ansible already installed, skipping..."
@@ -995,9 +1085,9 @@ apply_pi5_optimizations() {
             local current_target
             current_target=$(systemctl get-default)
             
-            # Store previous target for removal script
+            # Store previous target for removal script (a preview records nothing, see set_state)
             if [[ "${current_target}" != "multi-user.target" ]]; then
-                echo "PI5_PREV_TARGET=${current_target}" >> "${STATE_FILE}"
+                record_state_fact "PI5_PREV_TARGET" "${current_target}"
                 ${SUDO} systemctl set-default multi-user.target
                 print_status "Boot target set to CLI mode (multi-user.target)"
                 print_status "Previous target (${current_target}) stored for restoration"
@@ -1018,19 +1108,65 @@ apply_pi5_optimizations() {
 }
 
 #===============================================================================
+# Function: rpi_connect_pkg_installed
+# Description: True when dpkg lists the package as installed ("rpi-connect"
+#              does not match "rpi-connect-lite")
+# Parameters: $1 - package name
+#===============================================================================
+rpi_connect_pkg_installed() {
+    local status
+    # shellcheck disable=SC2016  # ${Status} is dpkg-query's own placeholder
+    status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" || return 1
+    [[ "${status}" == "install ok installed" ]]
+}
+
+#===============================================================================
+# Function: rpi_connect_opted_in
+# Description: True only when the user explicitly asked for Raspberry Pi
+#              Connect: DS_ENABLE_RPI_CONNECT=yes (y, 1, true), or a "y" at the
+#              prompt. DS_ENABLE_RPI_CONNECT=no skips the prompt. The prompt
+#              defaults to no and only appears on a terminal, so an unattended
+#              run can never opt in by accident.
+# Parameters: None
+#===============================================================================
+rpi_connect_opted_in() {
+    local choice="${DS_ENABLE_RPI_CONNECT:-}" answer=""
+    case "${choice,,}" in
+        yes|y|1|true) return 0 ;;
+        no|n|0|false) return 1 ;;
+        *) ;;
+    esac
+    if [[ -t 0 && "${DRY_RUN}" != "1" ]]; then
+        echo -e "${CYAN}Raspberry Pi Connect gives you remote access to this Pi through Raspberry Pi's cloud.${NC}"
+        echo -e "${CYAN}It is off unless you say yes; nothing here needs it.${NC}"
+        read -r -p "Install and enable Raspberry Pi Connect? (y/N): " answer || answer=""
+        [[ "${answer^^}" == "Y" || "${answer^^}" == "YES" ]]
+        return
+    fi
+    return 1
+}
+
+#===============================================================================
 # Function: configure_rpi_connect_for_console
-# Description: Configure rpi-connect for console-only operation
-#              Uninstalls rpi-connect and installs rpi-connect-lite instead
+# Description: Raspberry Pi Connect is opt-in and off by default. It is a remote
+#              access path into the Pi through a cloud service, and a fresh
+#              install should not grow one that nobody watches. Without an
+#              explicit yes nothing is installed or enabled, and whatever is
+#              there is left as it is (the audit reports its state).
+#              With a yes (see rpi_connect_opted_in) it swaps rpi-connect for
+#              rpi-connect-lite, as this step always did.
+#              What was installed before is recorded in the state file, so that
+#              remove.sh can restore it.
 # Parameters: None
 # Returns: 0 on success, exits on failure
 #===============================================================================
 configure_rpi_connect_for_console() {
     if is_state_complete "RPI_CONNECT_CONSOLE"; then
-        print_status "RPI Connect console configuration already completed, skipping..."
+        print_status "Raspberry Pi Connect step already completed, skipping..."
         return 0
     fi
 
-    print_step "Configuring RPI Connect for console-only operation"
+    print_step "Raspberry Pi Connect (optional, off unless you ask for it)"
 
     # Allow dry-run mode
     local SUDO="sudo"
@@ -1039,16 +1175,50 @@ configure_rpi_connect_for_console() {
         print_status "Running in DRY-RUN mode — no changes will be made"
     fi
 
-    # Store original rpi-connect status for restoration
-    if dpkg -l | grep -q "^ii.*rpi-connect[[:space:]]"; then
-        echo "RPI_CONNECT_ORIGINALLY_INSTALLED=true" >> "${STATE_FILE}"
+    # Store the original rpi-connect status for restoration
+    local full_before="false" lite_before="false" opt_in_before
+    # shellcheck disable=SC2310  # a failed check means "not installed"
+    if rpi_connect_pkg_installed rpi-connect; then
+        full_before="true"
         print_status "Detected original rpi-connect installation - status stored for restoration"
-    else
-        echo "RPI_CONNECT_ORIGINALLY_INSTALLED=false" >> "${STATE_FILE}"
     fi
+    # shellcheck disable=SC2310  # a failed check means "not installed"
+    if rpi_connect_pkg_installed rpi-connect-lite; then
+        lite_before="true"
+    fi
+    # What was installed before is recorded once, by the first run: a run that resumes after an
+    # interruption sees what the first one changed (rpi-connect swapped for rpi-connect-lite)
+    record_state_fact_once "RPI_CONNECT_ORIGINALLY_INSTALLED" "${full_before}"
+    record_state_fact_once "RPI_CONNECT_LITE_ORIGINALLY_INSTALLED" "${lite_before}"
+
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if ! rpi_connect_opted_in; then
+        # A yes that an interrupted run already acted on stays recorded: the packages were swapped,
+        # and remove.sh must still put them back
+        opt_in_before="$(state_fact RPI_CONNECT_OPT_IN)"
+        if [[ "${opt_in_before}" == "true" ]]; then
+            print_status "An earlier run of this step set Connect up as you asked; that stays recorded for remove.sh"
+        else
+            record_state_fact "RPI_CONNECT_OPT_IN" "false"
+        fi
+        print_status "Raspberry Pi Connect is off: this setup does not install or enable it"
+        print_status "To opt in, set DS_ENABLE_RPI_CONNECT=yes before this step runs (a Pi that has finished setup: sudo apt install rpi-connect-lite)"
+        if [[ "${full_before}" == "true" || "${lite_before}" == "true" ]]; then
+            if pgrep -x rpi-connectd >/dev/null 2>&1; then
+                print_warning "Raspberry Pi Connect is installed and its daemon is running - a way in from outside your network. Setup leaves it as it is."
+                print_status "Turn it off with: rpi-connect off   (pi-audit.sh reports its state)"
+            else
+                print_status "Raspberry Pi Connect is installed but not running; setup leaves it as it is"
+            fi
+        fi
+        set_state "RPI_CONNECT_CONSOLE"
+        return 0
+    fi
+    record_state_fact "RPI_CONNECT_OPT_IN" "true"
+    print_status "Raspberry Pi Connect was requested - setting it up for console-only operation"
 
     # Check if rpi-connect is installed
-    if dpkg -l | grep -q "^ii.*rpi-connect[[:space:]]"; then
+    if [[ "${full_before}" == "true" ]]; then
         print_status "Found rpi-connect package installed, removing..."
         if ${SUDO} apt remove -y rpi-connect; then
             print_success "Successfully removed rpi-connect package"
@@ -1060,7 +1230,7 @@ configure_rpi_connect_for_console() {
     fi
 
     # Check if rpi-connect-lite is available and install it
-    if apt list --installed 2>/dev/null | grep -q "rpi-connect-lite"; then
+    if [[ "${lite_before}" == "true" ]]; then
         print_status "rpi-connect-lite already installed"
     else
         print_status "Installing rpi-connect-lite for console-only remote access..."
@@ -1106,8 +1276,10 @@ configure_rpi_connect_for_console() {
         print_status "You may need to configure it manually or it may start automatically"
     fi
 
+    print_status "To link this Pi to your Raspberry Pi account, log in as ${USER} and run: rpi-connect on, then rpi-connect signin"
+    print_status "Turn it off again with: rpi-connect off (pi-audit.sh reports whether it is running)"
     set_state "RPI_CONNECT_CONSOLE"
-    print_success "RPI Connect console configuration completed"
+    print_success "Raspberry Pi Connect set up, as you asked"
     
     return 0
 }
@@ -1207,6 +1379,10 @@ check_reboot_required() {
 }
 
 perform_reboot() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would reboot now; setup resumes where it stopped (a preview never reboots)"
+        return 0
+    fi
     print_step "Performing mandatory reboot"
     show_prominent_reboot_message
     
@@ -1607,6 +1783,15 @@ run_ansible_playbook() {
         print_status "Ansible playbook already executed, skipping..."
         return 0
     fi
+
+    # The playbook would replace a docker-compose.yml that defines the security services by hand (the live Pi's
+    # does, and runs setup again after a --reset). Setup carries on without it: every step after this one only
+    # converges a stack that is already there. The state is not set, so the playbook is not recorded as run.
+    # shellcheck disable=SC2310  # the guard says why it refuses
+    if ! ds_playbook_guard; then
+        print_status "Skipping the Ansible playbook - the rest of setup continues"
+        return 0
+    fi
     
     print_step "Running Ansible playbook"
     
@@ -1810,7 +1995,6 @@ secure_service_stacks() {
     
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would move passwords into .env files, remove Grafana's first-start password and lock the playbook"
-        set_state "STACK_HARDENING"
         return 0
     fi
     
@@ -1881,7 +2065,6 @@ install_security_stack() {
 
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would add Unbound, Suricata, ntopng, Alertmanager and ntfy to the monitoring stack, build ntopng locally and start them"
-        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
 
@@ -1901,6 +2084,12 @@ install_security_stack() {
         print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
     fi
 
+    # Suricata's upkeep: rule updates (04:00) and log rotation (04:30) as cron
+    # jobs, only when missing. A job the user already has wins and nothing is
+    # duplicated (lib/system_hardening.sh).
+    # shellcheck disable=SC2310  # a failure is reported, not fatal
+    ds_sys_suricata_upkeep || print_warning "Suricata's rule updates or log rotation need attention - see above"
+
     # Only the first run records the state: a later run must not move the
     # state back from a phase that is further along
     if [[ "${first_run}" == "true" ]]; then
@@ -1912,7 +2101,7 @@ install_security_stack() {
 # Function: setup_tailscale
 # Description: Optional. Install Tailscale and join this Pi to a tailnet so
 #              it can serve DNS (Pi-hole) and route to the home network for
-#              remote devices. Nothing about the tailnet is stored in this
+#              remote devices. It writes nothing about the tailnet into this
 #              repository - the subnet is detected from the Pi's own routes.
 #===============================================================================
 setup_tailscale() {
@@ -1935,7 +2124,6 @@ setup_tailscale() {
     
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "[DRY-RUN] Would install Tailscale and run tailscale up"
-        set_state "TAILSCALE_SETUP"
         return 0
     fi
     
@@ -2047,63 +2235,73 @@ harden_pi_security() {
     fi
     
     print_status "[*] Initializing UFW firewall..."
-    # "ufw --force reset" deletes every rule, including the ones that let the
-    # LAN reach the Bridge (a separate app this script does not manage): its
-    # HTTPS UI (DS_BRIDGE_PORT) and its plain HTTP port (DS_BRIDGE_HTTP_PORT),
-    # which serves the speakers on the LAN the Cast announcement MP3 and
-    # nothing else (the UI stays HTTPS-only). Read the Pi's current rules for
-    # both ports first and put them back below. Rules are only kept, never
-    # created: a Pi without a rule for a port gets none, so a fresh install
-    # does not open plain HTTP for an app this script does not install. The
-    # rules are read in one pass, so one is kept once even when both ports
-    # are set to the same number.
-    local -a bridge_rules=()
-    if [[ "${DRY_RUN}" != "1" ]]; then
-        # shellcheck disable=SC2154  # the Bridge ports are defined in lib/security_stack.sh
-        local bridge_ports="${DS_BRIDGE_PORT}|${DS_BRIDGE_HTTP_PORT}"
-        # Drop the comment first so that only the rule itself is matched, and
-        # match a port only as a whole word ("8080", "8080/tcp"): 18080 and an
-        # address that merely contains the digits are not the Bridge's
-        mapfile -t bridge_rules < <(sudo ufw show added 2>/dev/null | sed -E "s/ comment '.*'\$//" | grep -E "^ufw .*[ /](${bridge_ports})([ /]|$)" || true)
-    fi
-    # Ensure UFW service is available and reset to clean state
-    ${SUDO} systemctl enable ufw
-    ${SUDO} ufw --force reset
-    
-    print_status "[*] Configuring UFW firewall..."
-    ${SUDO} ufw --force default deny incoming
-    ${SUDO} ufw --force default allow outgoing
-    ${SUDO} ufw allow 22/tcp
-    # Allow Pi-hole web interface
-    ${SUDO} ufw allow 80/tcp
-    ${SUDO} ufw allow 53
-    # Allow Grafana if monitoring is enabled
+    # "ufw --force reset" deletes every rule, including the ones that software
+    # this script does not manage relies on:
+    #   the Bridge        its HTTPS UI (DS_BRIDGE_PORT) and its plain HTTP port
+    #                     (DS_BRIDGE_HTTP_PORT), which serves the speakers on the
+    #                     LAN the Cast announcement MP3 and nothing else
+    #   Tor's SOCKS proxy 9050, scoped to the tailnet
+    #   the Fing agent    44444 (tcp and udp)
+    # ds_ufw_reconfigure saves the rules first (~/.deathstar-backups), resets,
+    # adds the managed rules (SSH, the Pi-hole web interface, DNS, Grafana when
+    # monitoring is on, Tailscale when installed), puts those kept rules back
+    # exactly as they were written and enables ufw. Rules are only kept, never
+    # created: a Pi without one of them gets none, so a fresh install opens none
+    # of these ports (and plain HTTP is not opened for an app this script does
+    # not install). A rule for port 3000 is not carried over (ntopng listens on
+    # 127.0.0.1 only), and whatever else the reset drops is reported at the end
+    # with the command that adds it back.
+    #
+    # This script runs under "set -e" and "ufw reset" switches the firewall off,
+    # so the step is written to never abort: a rule ufw refuses is reported and
+    # the others are still tried, ufw is enabled last, and the rules are read
+    # before anything is reset (unreadable rules mean no reset). If the firewall
+    # is not active at the end, or a kept rule could not be put back, the state is
+    # not advanced, so a second run tries again (a refused rule is saved in
+    # ~/.deathstar-backups/ufw-pending.txt, because the reset has already removed
+    # it from ufw). All of it is in lib/system_hardening.sh.
+    local firewall_ok=1 failed_rule pending_file
+    local -a ufw_args=()
     if [[ -f "${CONFIG_FILE}" ]]; then
         # shellcheck disable=SC1090
         source "${CONFIG_FILE}"
         if [[ "${ENABLE_MONITORING^^}" == "Y" ]]; then
-            ${SUDO} ufw allow "${DS_GRAFANA_PORT}/tcp"
-            print_status "Added firewall rule for Grafana monitoring"
+            ufw_args+=(--grafana-port "${DS_GRAFANA_PORT}")
         fi
     fi
-    # Put back the Bridge's rules, exactly as they were (e.g. "ufw allow
-    # 8443/tcp" or "ufw allow from 192.168.0.0/24 to any port 8080"), so the
-    # Bridge and the speaker announcements stay reachable the way they were
-    local bridge_rule
-    local -a bridge_rule_args=()
-    for bridge_rule in "${bridge_rules[@]+"${bridge_rules[@]}"}"; do
-        read -r -a bridge_rule_args <<< "${bridge_rule#ufw }"
-        ${SUDO} ufw "${bridge_rule_args[@]}"
-        print_status "Kept the Bridge's firewall rule: ${bridge_rule}"
-    done
-    # Keep Tailscale working if it is already installed (the reset above
-    # removes any earlier rules)
+    # The reset removes the Tailscale rules, so they are added again when it is installed
     if command_exists tailscale; then
-        ${SUDO} ufw allow in on tailscale0
-        ${SUDO} ufw allow 41641/udp
-        print_status "Added firewall rules for Tailscale"
+        ufw_args+=(--tailscale)
     fi
-    echo "y" | ${SUDO} ufw --force enable
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would save the firewall rules, reset ufw, allow SSH, the Pi-hole web interface and DNS"
+        echo "[DRY-RUN] (and Grafana and Tailscale as configured), put back the Bridge, Tor and Fing rules and enable ufw"
+    else
+        print_status "[*] Configuring UFW firewall..."
+        ds_ufw_reconfigure "${ufw_args[@]+"${ufw_args[@]}"}"
+        # shellcheck disable=SC2154  # DS_UFW_RESULT is set in lib/system_hardening.sh
+        case "${DS_UFW_RESULT}" in
+            active) ;;
+            untouched)
+                firewall_ok=0
+                print_error "The firewall was not changed: its rules could not be read or reset (see above)"
+                ;;
+            *)
+                firewall_ok=0
+                print_error "The firewall is OFF (see above for why, and for the commands that finish it)"
+                ;;
+        esac
+        # A kept rule that ufw refused is gone from ufw (the reset removed it), so only the pending file
+        # remembers it: the step is not done until the rule is back or given up
+        # shellcheck disable=SC2154  # DS_UFW_REPLAY_FAILED_RULES is set in lib/system_hardening.sh
+        if [[ "${#DS_UFW_REPLAY_FAILED_RULES[@]}" -gt 0 ]]; then
+            firewall_ok=0
+            print_error "The reset removed these firewall rules and ufw would not take them back:"
+            for failed_rule in "${DS_UFW_REPLAY_FAILED_RULES[@]}"; do
+                print_status "    sudo ${failed_rule}"
+            done
+        fi
+    fi
     
     print_status "[*] Hardening SSH configuration..."
     # Backup SSH config before modification
@@ -2118,6 +2316,16 @@ harden_pi_security() {
     ${SUDO} sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
     ${SUDO} sed -i 's/^#\?AuthorizedKeysFile.*/AuthorizedKeysFile .ssh\/authorized_keys/' /etc/ssh/sshd_config
     ${SUDO} systemctl restart ssh
+    # X11 forwarding off, as a drop-in: sshd_config includes
+    # /etc/ssh/sshd_config.d at its top and sshd keeps the first value it reads,
+    # so the drop-in wins and undo is one file. "sshd -t" checks it before ssh
+    # is reloaded. Password authentication is left exactly as the user set it.
+    if [[ "${DRY_RUN}" != "1" ]]; then
+        # shellcheck disable=SC2310  # a failure is reported, not fatal
+        ds_sys_ssh_hardening_apply || print_warning "SSH X11 forwarding was not switched off - see above"
+    else
+        echo "[DRY-RUN] Would write /etc/ssh/sshd_config.d/99-hardening.conf (X11Forwarding no), check it with sshd -t and reload ssh"
+    fi
     
     print_status "[*] Applying sysctl hardening..."
     if [[ "${DRY_RUN}" != "1" ]]; then
@@ -2144,25 +2352,42 @@ EOF
     fi
     
     print_status "[*] Disabling unused services..."
-    for svc in avahi-daemon triggerhappy bluetooth; do
+    # avahi-daemon is not on this list on purpose: it does the mDNS discovery
+    # for the printer and for the Cast devices the Bridge announces to, so
+    # turning it off breaks both. CUPS, wpa_supplicant and exim4 stay as well
+    # (the configured printer, the Wi-Fi fallback, localhost cron mail), so
+    # they are not listed either.
+    for svc in triggerhappy bluetooth; do
         if systemctl list-unit-files | grep -q "^${svc}"; then
             ${SUDO} systemctl disable --now "${svc}" 2>/dev/null || true
             print_status "Disabled service: ${svc}"
         fi
     done
-    
-    print_status "[*] Setting up log cleanup..."
+
+    # There is no modem on this Pi, so ModemManager has nothing to manage. The
+    # diagnostic tools are what lets the audit read NVMe SMART data, the
+    # throttling flags and the EEPROM version (the EEPROM is only ever
+    # reported, never updated from a script: an update changes boot behaviour).
+    print_status "[*] Disabling ModemManager and installing the diagnostic tools..."
     if [[ "${DRY_RUN}" != "1" ]]; then
-        ${SUDO} mkdir -p /etc/systemd/journald.conf.d
-        ${SUDO} tee /etc/systemd/journald.conf.d/clean.conf >/dev/null <<'EOF'
-[Journal]
-SystemMaxUse=100M
-RuntimeMaxUse=50M
-MaxRetentionSec=7day
-EOF
-        ${SUDO} systemctl restart systemd-journald
+        # shellcheck disable=SC2310  # a failure is reported, not fatal
+        ds_sys_modemmanager_disable || print_warning "ModemManager was not disabled - see above"
+        # shellcheck disable=SC2310  # a failure is reported, not fatal
+        ds_sys_diag_tools_install || print_warning "Some diagnostic tools were not installed - see above"
     else
-        echo "[DRY-RUN] Would configure journald log cleanup"
+        echo "[DRY-RUN] Would disable ModemManager and install nvme-cli smartmontools raspi-utils rpi-eeprom"
+    fi
+
+    # A persistent journal (a drop-in, so undo is one file, plus moving the
+    # retired clean.conf back if it had to be retired: the message says how).
+    # The old clean.conf limits could not keep anything across a reboot while
+    # journald.conf said Storage=volatile.
+    print_status "[*] Making the journal persistent..."
+    if [[ "${DRY_RUN}" != "1" ]]; then
+        # shellcheck disable=SC2310  # a failure is reported, not fatal
+        ds_sys_journal_apply || print_warning "The journal was not made persistent - see above"
+    else
+        echo "[DRY-RUN] Would write /etc/systemd/journald.conf.d/99-persistent.conf, create /var/log/journal, restart journald and run journalctl --flush"
     fi
     
     print_status "[*] Configuring fail2ban for SSH protection..."
@@ -2186,13 +2411,71 @@ EOF
     else
         echo "[DRY-RUN] Would configure fail2ban"
     fi
-    
+
+    # The console autologin is offered by offer_autologin_removal, which main runs
+    # on every setup run: it is not part of this state, because a decline (or a
+    # blocker whose message says to run setup again) must not use the offer up.
+
+    # The firewall is the one step here that must not be marked done when it did
+    # not happen: the state is linear, so setting it (or a later one) would stop
+    # a second run from trying again. Everything above is safe to repeat. This
+    # returns 0 either way: main runs it as a plain statement (a function run from
+    # an "if" or an "||" list runs without set -e, which would quietly relax every
+    # step above) and looks at the state afterwards.
+    if [[ "${firewall_ok}" -ne 1 ]]; then
+        print_warning "Security hardening is not complete: the firewall step needs attention (see above)"
+        pending_file="$(ds_ufw_pending_file)"
+        # shellcheck disable=SC2154  # DS_UFW_REPLAY_FAILED_RULES is set in lib/system_hardening.sh
+        if [[ "${#DS_UFW_REPLAY_FAILED_RULES[@]}" -eq 0 ]]; then
+            print_status "The rest of the hardening was applied. Run ./setup.sh again once the firewall is sorted out: it picks up here"
+        elif [[ -s "${pending_file}" ]]; then
+            print_status "The rest of the hardening was applied. Run ./setup.sh again: it tries the rules above again and picks up here"
+            print_status "To give a rule up instead, delete its line from ${pending_file}"
+        else
+            print_status "The rest of the hardening was applied. setup.sh could not save the rules above for another try,"
+            print_status "so put them back with the commands above, then run ./setup.sh again: it picks up here"
+        fi
+        return 0
+    fi
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_status "Security hardening previewed: nothing above was changed or recorded, so a real run does all of it"
+        return 0
+    fi
+
     set_state "HARDENING"
     print_success "🔒 Security hardening completed successfully!"
     print_status "🔥 Firewall (UFW) is now active and protecting your Pi"
     print_status "🛡️  fail2ban is monitoring SSH for brute force attempts"
     print_status "📦 Automatic security updates are enabled"
+    print_status "📜 The journal is kept across reboots (up to 500M, 30 days)"
     
+    return 0
+}
+
+#===============================================================================
+# Function: offer_autologin_removal
+# Description: Offers to remove the tty1 console autologin, the one change in
+#              the hardening that can lock someone out, so it is guarded: it is
+#              offered only after the user has a usable password and SSH key
+#              login works, and it lands at the next boot (see
+#              ds_sys_autologin_offer in lib/system_hardening.sh;
+#              DS_REMOVE_AUTOLOGIN=yes|no answers it ahead of time).
+#              Not guarded by the state: harden_pi_security runs once, and a
+#              decline, or a blocker whose message says to run setup again,
+#              must not use the offer up. update.sh never changes login
+#              behaviour; pi-audit.sh flags an autologin.
+# Parameters: None
+# Returns: 0 (a problem is a warning; setup carries on)
+#===============================================================================
+offer_autologin_removal() {
+    print_status "[*] Checking the console autologin..."
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would offer to remove the tty1 autologin after checking a password and SSH key login"
+        return 0
+    fi
+    # shellcheck disable=SC2310  # a failure is reported, not fatal
+    ds_sys_autologin_offer || print_warning "The console autologin was not changed - see above"
     return 0
 }
 
@@ -2442,9 +2725,9 @@ console.print(panel)
     
     set_state "COMPLETE"
     
-    # Final reboot recommendation
-    is_state_complete "HARDENING"
-    if [[ $? -eq 0 && "${DRY_RUN}" != "1" ]]; then
+    # Final reboot recommendation. A preview offers none, and it recorded nothing: the state can be anywhere before
+    # the hardening, an answer and not a failure, so it is asked in the condition (a plain statement ended a preview here under set -e)
+    if [[ "${DRY_RUN}" != "1" ]] && is_state_complete "HARDENING"; then
         echo -e "\n${YELLOW}🔄 Final reboot recommended to activate all security hardening...${NC}"
         read -r -p "Reboot now to complete setup? (Y/n): " FINAL_REBOOT
         FINAL_REBOOT=${FINAL_REBOOT:-Y}
@@ -2470,7 +2753,13 @@ main() {
     local current_state
     current_state=$(get_current_state)
     print_status "Current state: ${current_state}"
-    
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_warning "DRY_RUN=1: the steps that support it are only previewed (Docker log defaults, Pi 5 optimizations, Raspberry Pi Connect,"
+        print_warning "service hardening, the security services, the hardening, the autologin offer, Tailscale)"
+        print_status "Everything else still really runs: packages, Docker, the hostname, the playbook, the containers, PADD and the cleanup"
+        print_status "In a preview nothing is recorded in ${STATE_FILE}, so a real run afterwards starts from the same place as this one"
+    fi
     # Phase 1: System preparation and dependency installation
     if ! is_state_complete "SYSTEM_UPDATE"; then
         install_system_updates
@@ -2494,6 +2783,9 @@ main() {
             print_warning "Docker verification failed - continuing to see if reboot resolves it"
         fi
     fi
+
+    # Not guarded by the state: it only adds what is missing
+    configure_docker_log_defaults
     
     if ! is_state_complete "ANSIBLE_INSTALL"; then
         install_ansible
@@ -2568,8 +2860,20 @@ main() {
     fi
     
     if ! is_state_complete "HARDENING"; then
+        # A firewall that is not active stops setup here, with the state not
+        # advanced: Tailscale and the steps after it would move it past this one.
+        # The function is run as a plain statement, so set -e still applies inside it.
         harden_pi_security
+        # A preview records nothing, so the state is not advanced after it either: that is not a firewall that failed
+        if [[ "${DRY_RUN}" != "1" ]] && ! is_state_complete "HARDENING"; then
+            print_error "Setup stopped at the firewall step. Finish it (see above), then run ./setup.sh again: it resumes here."
+            exit 1
+        fi
     fi
+
+    # Not guarded by the state, so it is offered again on every run until the
+    # autologin is gone (see offer_autologin_removal)
+    offer_autologin_removal
     
     if ! is_state_complete "TAILSCALE_SETUP"; then
         setup_tailscale
@@ -2583,15 +2887,29 @@ main() {
         show_completion_summary
     fi
     
-    print_success "Death Star Pi setup completed successfully!"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        print_success "Dry run finished. Nothing was recorded: run ./setup.sh without DRY_RUN=1 to do what was only previewed"
+    else
+        print_success "Death Star Pi setup completed successfully!"
+    fi
+}
+
+# --reset throws away the state and the saved answers, so a preview does not do it: the next real run has to
+# find everything as it was
+reset_setup_state() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "[DRY-RUN] Would delete ${STATE_FILE} and ${CONFIG_FILE}, so that setup starts over"
+        return 0
+    fi
+    print_warning "Resetting setup state..."
+    rm -f "${STATE_FILE}" "${CONFIG_FILE}"
+    print_status "State reset. Run script again to start fresh."
 }
 
 # Handle script arguments
 case "${1:-}" in
     --reset)
-        print_warning "Resetting setup state..."
-        rm -f "${STATE_FILE}" "${CONFIG_FILE}"
-        print_status "State reset. Run script again to start fresh."
+        reset_setup_state
         exit 0
     ;;
     --status)
@@ -2621,15 +2939,19 @@ case "${1:-}" in
         echo ""
         echo "Options:"
         echo "  (no args)  - Run setup (resumes from last state)"
-        echo "  --reset    - Reset setup state and start over"
+        echo "  --reset    - Reset setup state and start over (with DRY_RUN=1 it only says what it would delete)"
         echo "  --status   - Show current setup state and log files"
-        echo "  --debug    - Enable debug logging and verbose output"
+        echo "  --debug    - Show the debug messages on screen (same as DEBUG=true)"
         echo "  --help     - Show this help message"
         echo ""
         echo "Environment Variables:"
-        echo "  DEBUG=true     - Enable debug logging"
-        echo "  VERBOSE=true   - Enable verbose output"
-        echo "  DRY_RUN=1      - Run in dry-run mode (no changes)"
+        echo "  DEBUG=true     - Show the debug messages on screen (the debug log file needs enable_debug in lib/config.json)"
+        echo "  VERBOSE=true   - Same as DEBUG=true"
+        echo "  DRY_RUN=1      - Preview the steps that support it (service hardening, security services, hardening, Tailscale, ...)"
+        echo "                   Packages, Docker, the playbook and the containers still really run"
+        echo "                   A preview records nothing in the state file, so a real run afterwards starts from the same place"
+        echo "  DS_ENABLE_RPI_CONNECT=yes|no  - Raspberry Pi Connect is off unless you say yes; no skips the question"
+        echo "  DS_REMOVE_AUTOLOGIN=yes|no    - Answer the console-autologin offer ahead of time (it is offered on every run)"
         exit 0
     ;;
     *)

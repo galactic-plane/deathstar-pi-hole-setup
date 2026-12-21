@@ -14,11 +14,20 @@
 #                  no DHCP port, TZ follows the system time zone.
 #                - pihole-exporter's port is bound to 127.0.0.1 (Prometheus
 #                  scrapes it over the Docker network).
+#              Compose files (stack_migration.sh)
+#                - Known-old definitions in ~/pi-hole and ~/internet-monitoring
+#                  (floating tags, exporter ports on every interface, a
+#                  privileged node-exporter, no log limits, ...) are brought to
+#                  the pinned state of stack_versions.sh after every playbook
+#                  run. Anything custom is reported and left alone.
 #              Grafana (~/internet-monitoring)
 #                - GF_SECURITY_ADMIN_PASSWORD is only read on Grafana's very
 #                  first start. Once Grafana has created its database (which
 #                  stores a hashed copy), the plain-text copies are removed
 #                  from grafana/config.monitoring and config.yml.
+#                - The playbook copies internet-pi's datasource template, which
+#                  carries "basicAuthPassword: foobar"; that placeholder is
+#                  removed again after every run.
 #              Shelly plug exporter (~/shelly-plug-prometheus)
 #                - HTTP password only in ~/shelly-plug-prometheus/.env; the
 #                  compose file reads it as ${SHELLY_HTTP_PASSWORD}.
@@ -47,9 +56,25 @@
 # shellcheck disable=SC2312
 # Literal ${VAR} placeholders in single quotes are intentional throughout
 # shellcheck disable=SC2016
+# DSM_CHANGES is set by ds_migrate_compose (stack_migration.sh, sourced at the end)
+# shellcheck disable=SC2154,SC2153
 
 # Set to "true" by the ds_harden_* functions when they changed a file
 DSH_CHANGED="false"
+
+# Path of the backup _dsh_compose_commit took for its latest change
+DSH_LAST_BACKUP=""
+
+# How many service definitions the last ds_apply_stack_hardening left alone
+# because they match no known pattern (they are reported as they are met)
+DS_HARDEN_LEFT_ALONE=0
+
+# The pinned images (stack_versions.sh) decide which tags the migration in
+# stack_migration.sh may replace
+if ! declare -F ds_stack_image >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/stack_versions.sh"
+fi
 
 #-------------------------------------------------------------------------------
 # Output helpers (fall back to plain echo when the caller has no print_*)
@@ -241,29 +266,31 @@ ds_env_ensure() {
     return 1
 }
 
-# Point "<key>: ..." at '${VAR}' in a compose file. Validates with Docker
-# Compose and restores a timestamped backup if the result is rejected.
-# Usage: _dsh_compose_rewrite <dir> <sed -E expression>...
-_dsh_compose_rewrite() {
+# Replace a project's docker-compose.yml with the content of a temp file: take
+# a timestamped backup first, validate the result with `docker compose config
+# -q`, and put the backup back if Compose rejects it. Removes the temp file.
+# On a change it sets DSH_CHANGED to "true" and DSH_LAST_BACKUP to the backup's
+# path (the Unbound swap rolls back from it). Nothing happens, and nothing is
+# backed up, when the content is identical.
+# Usage: _dsh_compose_commit <dir> <temp file>
+_dsh_compose_commit() {
     local dir="$1"
-    shift
+    local tmp="$2"
     local compose="${dir}/docker-compose.yml"
-    local backup tmp
-    local -a sed_args=()
-    local expr
+    local stamp backup n=0
 
-    for expr in "$@"; do
-        sed_args+=(-e "${expr}")
-    done
-
-    tmp=$(mktemp) || return 1
-    sed -E "${sed_args[@]}" "${compose}" > "${tmp}"
     if cmp -s "${tmp}" "${compose}"; then
         rm -f "${tmp}"
         return 0
     fi
 
-    backup="${compose}.bak.$(date +%Y%m%d-%H%M%S)"
+    # Two rewrites in the same second must not share a backup
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup="${compose}.bak.${stamp}"
+    while [[ -e "${backup}" ]]; do
+        n=$((n + 1))
+        backup="${compose}.bak.${stamp}.${n}"
+    done
     cp -p "${compose}" "${backup}" || { rm -f "${tmp}"; return 1; }
     cat "${tmp}" > "${compose}"     # keep the original owner and mode
     rm -f "${tmp}"
@@ -275,8 +302,29 @@ _dsh_compose_rewrite() {
     fi
 
     DSH_CHANGED="true"
+    # shellcheck disable=SC2034
+    DSH_LAST_BACKUP="${backup}"
     _dsh_ok "Updated ${compose} (backup: ${backup})"
     return 0
+}
+
+# Apply sed -E expressions to a compose file (see _dsh_compose_commit).
+# Usage: _dsh_compose_rewrite <dir> <sed -E expression>...
+_dsh_compose_rewrite() {
+    local dir="$1"
+    shift
+    local compose="${dir}/docker-compose.yml"
+    local tmp
+    local -a sed_args=()
+    local expr
+
+    for expr in "$@"; do
+        sed_args+=(-e "${expr}")
+    done
+
+    tmp=$(mktemp) || return 1
+    sed -E "${sed_args[@]}" "${compose}" > "${tmp}"
+    _dsh_compose_commit "${dir}" "${tmp}"
 }
 
 # Restart a compose project after a change (unless --no-restart was given)
@@ -334,13 +382,15 @@ ds_harden_pihole() {
         "s|^([[:space:]]*FTLCONF_dns_listeningMode:).*\$|\\1 'all'|"
         '/^[[:space:]]*FTLCONF_dns_interface:/d'
         "/^[[:space:]]*-[[:space:]]*[\"']?67:67\\/udp[\"']?[[:space:]]*\$/d"
-        "s|^([[:space:]]*-[[:space:]]*)[\"']?9617:9617[\"']?[[:space:]]*\$|\\1\"127.0.0.1:9617:9617\"|"
     )
     if [[ -n "${tz}" ]]; then
         exprs+=("s|^([[:space:]]*TZ:).*\$|\\1 '${tz}'|")
     fi
 
     _dsh_compose_rewrite "${dir}" "${exprs[@]}" || return 1
+    # Pinned images, log limits and the exporter's loopback port, for known
+    # patterns only (the same exact port matcher as every other exporter)
+    ds_migrate_compose "${dir}" "pi-hole" || return 1
     _dsh_restart_if_changed "${dir}" "Pi-hole" "${1:-}"
 }
 
@@ -430,6 +480,28 @@ ds_harden_grafana() {
     return 0
 }
 
+#-------------------------------------------------------------------------------
+# Function: ds_harden_grafana_datasource
+# The playbook syncs internet-pi's provisioning files over ~/internet-monitoring,
+# datasource.yml included, and its Prometheus datasource carries the template's
+# "basicAuthPassword: foobar". Prometheus has no login, so the value only
+# invites confusion: delete the line when it is exactly that placeholder. A
+# password of your own is left alone. Grafana reads the file at its next start.
+#-------------------------------------------------------------------------------
+ds_harden_grafana_datasource() {
+    local file tmp
+    file="$(ds_monitoring_dir)/grafana/provisioning/datasources/datasource.yml"
+    [[ -f "${file}" ]] || return 0
+    grep -qE '^[[:space:]]*basicAuthPassword:[[:space:]]*["'"'"']?foobar["'"'"']?[[:space:]]*(#.*)?$' "${file}" || return 0
+
+    tmp=$(mktemp) || return 1
+    grep -v -E '^[[:space:]]*basicAuthPassword:[[:space:]]*["'"'"']?foobar["'"'"']?[[:space:]]*(#.*)?$' "${file}" > "${tmp}" || true
+    if _dsh_replace_if_changed "${tmp}" "${file}"; then
+        _dsh_ok "Removed the template basic-auth password from ${file} (takes effect at Grafana's next start)"
+    fi
+    return 0
+}
+
 #===============================================================================
 # internet-pi config.yml
 #===============================================================================
@@ -492,6 +564,33 @@ ds_lock_internet_pi_pihole() {
     chmod 600 "${cfg}" 2>/dev/null || true
 }
 
+#-------------------------------------------------------------------------------
+# Function: ds_backup_monitoring_base
+# The playbook replaces ~/internet-monitoring/docker-compose.yml with the file
+# it renders from its own template. A service somebody defined in it by hand -
+# and the volume names those services use, such as ntfy_data - is gone from it
+# afterwards (a running container keeps running, but its definition is lost).
+# Keep a timestamped copy before the playbook runs. Sets DSH_LAST_BACKUP.
+# The five security services are not left to this copy: ds_playbook_guard
+# (security_stack.sh) refuses the playbook when the base defines any of them.
+# This copy is the record for anything else added by hand.
+#-------------------------------------------------------------------------------
+ds_backup_monitoring_base() {
+    local compose stamp backup n=0
+    compose="$(ds_monitoring_dir)/docker-compose.yml"
+    [[ -f "${compose}" ]] || return 0
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup="${compose}.bak.${stamp}"
+    while [[ -e "${backup}" ]]; do
+        n=$((n + 1))
+        backup="${compose}.bak.${stamp}.${n}"
+    done
+    cp -p "${compose}" "${backup}" || return 1
+    # shellcheck disable=SC2034  # read by the callers (update.sh, the Unbound swap)
+    DSH_LAST_BACKUP="${backup}"
+    _dsh_info "The playbook rewrites ${compose}; a copy of the current one is kept: ${backup}"
+}
+
 #===============================================================================
 # Everything
 #===============================================================================
@@ -501,7 +600,7 @@ ds_lock_internet_pi_pihole() {
 # Runs every hardening step for whichever stacks are installed.
 #-------------------------------------------------------------------------------
 ds_apply_stack_hardening() {
-    local restart_flag="" wait_flag="" arg rc=0
+    local restart_flag="" wait_flag="" arg rc=0 monitoring_dir left_alone=0
     for arg in "$@"; do
         case "${arg}" in
             --no-restart) restart_flag="--no-restart" ;;
@@ -511,14 +610,32 @@ ds_apply_stack_hardening() {
     done
 
     _dsh_info "🔐 Checking that service passwords are kept out of config files..."
+    DSM_LEFT_ALONE=0
     ds_harden_pihole "${restart_flag}" || rc=1
+    left_alone="${DSM_LEFT_ALONE}"
     ds_harden_shelly "${restart_flag}" || rc=1
     ds_harden_grafana "${wait_flag}" || rc=1
+    ds_harden_grafana_datasource || rc=1
     ds_lock_internet_pi_pihole || rc=1
 
     if [[ "${rc}" -eq 0 ]]; then
         _dsh_ok "Service passwords are stored safely"
     fi
+
+    # The monitoring stack's known-old definitions (the playbook rewrites the
+    # base file on every run). The Unbound swap is not done here: it has its
+    # own checked sequence in security_stack.sh.
+    monitoring_dir="$(ds_monitoring_dir)"
+    DSH_CHANGED="false"
+    DSM_LEFT_ALONE=0
+    if [[ -f "${monitoring_dir}/docker-compose.yml" ]]; then
+        _dsh_info "Checking ${monitoring_dir}/docker-compose.yml for known-old definitions..."
+        ds_migrate_monitoring || rc=1
+        left_alone=$((left_alone + DSM_LEFT_ALONE))
+        _dsh_restart_if_changed "${monitoring_dir}" "The monitoring stack" "${restart_flag}" || rc=1
+    fi
+    # shellcheck disable=SC2034  # read by update.sh
+    DS_HARDEN_LEFT_ALONE="${left_alone}"
     return "${rc}"
 }
 
@@ -567,7 +684,7 @@ _dsh_check_mode_600() {
 #-------------------------------------------------------------------------------
 ds_check_stack_hardening() {
     local problems=0
-    local dir compose plain running_mode cfg env_file
+    local dir compose plain running_mode cfg env_file file
 
     # --- Pi-hole ---
     dir="$(ds_pihole_dir)"
@@ -588,12 +705,6 @@ ds_check_stack_hardening() {
         else
             _dsh_warn "Pi-hole compose file contains a plain-text password"
             _dsh_fix "Run ./update.sh (Docker method) to move it into .env"
-            problems=$((problems + 1))
-        fi
-
-        if grep -qE '^[[:space:]]*-[[:space:]]*["'"'"']?9617:9617' "${compose}"; then
-            _dsh_warn "pihole-exporter is published on all interfaces (port 9617, no login)"
-            _dsh_fix "Run ./update.sh (Docker method) to bind it to 127.0.0.1"
             problems=$((problems + 1))
         fi
 
@@ -621,6 +732,18 @@ ds_check_stack_hardening() {
             _dsh_ok "No Grafana password stored on disk (Grafana keeps a hashed copy in its database)"
         fi
         _dsh_check_mode_600 "${env_file}" "Grafana settings" || problems=$((problems + 1))
+    fi
+
+    # --- Known-old compose definitions (stack_migration.sh) ---
+    ds_migrate_compose "$(ds_pihole_dir)" "pi-hole" --check
+    problems=$((problems + DSM_CHANGES))
+    ds_migrate_monitoring --check
+    problems=$((problems + DSM_CHANGES))
+    file="$(ds_monitoring_dir)/grafana/provisioning/datasources/datasource.yml"
+    if [[ -f "${file}" ]] && grep -qE '^[[:space:]]*basicAuthPassword:[[:space:]]*["'"'"']?foobar["'"'"']?[[:space:]]*(#.*)?$' "${file}"; then
+        _dsh_warn "${file} still carries the template's basic-auth password"
+        _dsh_fix "Run ./update.sh (Docker method) to remove it"
+        problems=$((problems + 1))
     fi
 
     # --- Shelly ---
@@ -668,3 +791,10 @@ ds_check_stack_hardening() {
 
     return "${problems}"
 }
+
+# The migration engine builds on _dsh_compose_commit and the helpers above, and
+# ds_harden_pihole / ds_apply_stack_hardening call it
+if ! declare -F ds_migrate_compose >/dev/null 2>&1 && [[ -z "${DSM_LOADING:-}" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/stack_migration.sh"
+fi

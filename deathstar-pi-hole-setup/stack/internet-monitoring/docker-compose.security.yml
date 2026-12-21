@@ -7,7 +7,9 @@
 # which does not, so the setup renders the services that are MISSING from the
 # base file into ~/internet-monitoring/docker-compose.override.yml. Compose
 # merges that file automatically, so the playbook-owned base file is never
-# edited. A service the base file already defines is never touched.
+# edited to ADD a service. A service the base file already defines is never
+# rendered here; update.sh only moves such a definition forward when it matches
+# a known-old shape (lib/stack_hardening.sh), and leaves a custom one alone.
 #
 # Services: unbound, suricata, ntopng, alertmanager, ntfy
 #
@@ -17,6 +19,10 @@
 #   * Suricata keeps its state in ./suricata/etc, ./suricata/lib, ./suricata/log
 #   * ntopng's Redis stays on port 6379 with its dump in /var/lib/ntopng
 #   * every container log is capped at 3 files of 10 MB
+#
+# Image tags are listed once, in lib/stack_versions.sh (DS_STACK_IMAGES). This
+# file is static YAML and cannot read that list, so integrity-check.sh fails
+# when a tag here and the list disagree: change both together.
 #
 # Rules the renderer relies on - keep them when editing:
 #   * top-level keys at column 0, service names at two spaces
@@ -41,21 +47,28 @@ services:
   # (unbound#5335); a fresh install leaves Pi-hole's upstream alone until you
   # switch it over (setup prints the command).
   # Publishes no host port, like the live Pi: only containers on back-tier
-  # (Pi-hole) can reach it. To test it, ask from inside its own container:
-  #   docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com
+  # (Pi-hole) can reach it. To test it, ask from inside its own container (the
+  # options go BEFORE @server, see the healthcheck):
+  #   docker exec internet-monitoring-unbound-1 drill -p 5335 @127.0.0.1 cloudflare.com A
+  # The image is distroless: no shell, and its own default config supplies the
+  # root hints and the DNSSEC trust anchor. Only our settings are mounted, as
+  # a directory the image's config includes: ./unbound/custom.conf.d.
   unbound:
-    image: mvance/unbound-rpi:1.22.0
+    image: klutchell/unbound:1.26.3
     restart: always
-    volumes:
-      - /etc/localtime:/etc/localtime:ro
-      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
-    # The image's own check queries port 53; Unbound listens on 5335
+    # CMD, never CMD-SHELL: with no shell in the image a shell healthcheck
+    # cannot run at all. This build's drill also needs "-p 5335" BEFORE
+    # "@127.0.0.1" - the reverse order, which the old image's drill accepted,
+    # ignores the port, so the container showed unhealthy while DNS worked.
     healthcheck:
-      test: ["CMD-SHELL", "drill -p 5335 @127.0.0.1 cloudflare.com || exit 1"]
+      test: ["CMD", "drill", "-p", "5335", "@127.0.0.1", "cloudflare.com", "A"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 20s
+      start_period: 10s
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./unbound/custom.conf.d:/etc/unbound/custom.conf.d:ro
     logging:
       driver: json-file
       options:
@@ -65,13 +78,13 @@ services:
       - back-tier
 
   # Network IDS (detection only). Needs the host network to see the Pi's
-  # interface. Rules come from suricata-update (ET Open); the setup loads them
-  # once, see ds_suricata_ensure_rules. Keeping them fresh and rotating
-  # eve.json are two cron jobs the live Pi runs and a fresh install does not
-  # (docs/pi/README.md, "Suricata upkeep"). Bind mounts, as on the live Pi: the
-  # image fills an empty ./suricata/etc with its default configuration.
+  # interface. Rules come from suricata-update (ET Open): the setup loads them
+  # once (ds_suricata_ensure_rules) and installs two cron jobs that keep them
+  # fresh and rotate the logs (docs/pi/README.md, "Suricata upkeep"). Bind
+  # mounts, as on the live Pi: the image fills an empty ./suricata/etc with its
+  # default configuration.
   suricata:
-    image: jasonish/suricata:8.0
+    image: jasonish/suricata:8.0.9
     restart: always
     network_mode: host
     cap_add:
@@ -137,7 +150,7 @@ services:
 
   # Alert routing: Prometheus -> Alertmanager -> ntfy. Loopback only.
   alertmanager:
-    image: prom/alertmanager:latest
+    image: prom/alertmanager:v0.35.1
     restart: always
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yml"
@@ -174,7 +187,7 @@ services:
   # this template defines ntfy: a Pi whose own docker-compose.yml defines ntfy
   # never gets a file that service may not mount (it would sit there unused).
   ntfy:
-    image: binwiederhier/ntfy:latest
+    image: binwiederhier/ntfy:v2.38.4
     restart: always
     command: ["serve"]
     volumes:

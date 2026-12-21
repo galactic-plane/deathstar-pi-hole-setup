@@ -20,6 +20,7 @@
 import argparse
 import time
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
@@ -115,8 +116,17 @@ def print_progress_bar(description):
             time.sleep(0.02)  # Simulate work
             progress.update(task, advance=1)
 
-def print_summary(total, passed, warnings, failed, rate=None, overall_status=None):
-    """Print a summary with statistics"""
+# The three overall statuses of print_summary: the colour, the title and the sentence used when the
+# caller gives none. Each sentence is held to the exit status of the run it describes: nothing here
+# says "passed" about a run that left checks out, or "minor" about one that failed.
+SUMMARY_STATUSES = {
+    "EXCELLENT": ("green", "🌟 EXCELLENT", "No check failed and none was skipped."),
+    "GOOD": ("yellow", "⚠️  GOOD", "No check failed, but not everything was verified: see the warnings and what was skipped."),
+    "NEEDS ATTENTION": ("red", "❌ NEEDS ATTENTION", "At least one check failed. Review the failed checks."),
+}
+
+def print_summary(total, passed, warnings, failed, rate=None, overall_status=None, message=None):
+    """Print a summary with statistics. The message replaces the sentence under the overall status."""
     if rate is None:
         success_rate = round((passed / total) * 100) if total > 0 else 0
     else:
@@ -135,48 +145,22 @@ def print_summary(total, passed, warnings, failed, rate=None, overall_status=Non
     
     console.print(table)
     
-    # Overall status
-    if overall_status:
-        if overall_status == "EXCELLENT":
-            status_panel = Panel(
-                "[bold green]🌟 EXCELLENT[/bold green]\n[dim]All critical checks passed! Scripts are well-synchronized.[/dim]",
-                border_style="green",
-                box=box.ROUNDED
-            )
-        elif overall_status == "GOOD":
-            status_panel = Panel(
-                "[bold yellow]⚠️  GOOD[/bold yellow]\n[dim]Minor issues detected. Review failed checks below.[/dim]",
-                border_style="yellow",
-                box=box.ROUNDED
-            )
-        else:  # NEEDS ATTENTION
-            status_panel = Panel(
-                "[bold red]❌ NEEDS ATTENTION[/bold red]\n[dim]Multiple issues detected. Immediate review recommended.[/dim]",
-                border_style="red",
-                box=box.ROUNDED
-            )
-        console.print(status_panel)
-    else:
-        # Auto-determine status
-        if failed == 0 and warnings == 0:
-            status_panel = Panel(
-                "[bold green]🌟 EXCELLENT[/bold green]\n[dim]All critical checks passed! Scripts are well-synchronized.[/dim]",
-                border_style="green",
-                box=box.ROUNDED
-            )
-        elif failed <= 3:
-            status_panel = Panel(
-                "[bold yellow]⚠️  GOOD[/bold yellow]\n[dim]Minor issues detected. Review failed checks below.[/dim]",
-                border_style="yellow",
-                box=box.ROUNDED
-            )
+    # Overall status. With no status given it is chosen from the counts, by the rule integrity-check.sh
+    # uses: any failure needs attention, a warning alone is GOOD, and only a run with neither is EXCELLENT
+    if not overall_status:
+        if failed > 0:
+            overall_status = "NEEDS ATTENTION"
+        elif warnings > 0:
+            overall_status = "GOOD"
         else:
-            status_panel = Panel(
-                "[bold red]❌ NEEDS ATTENTION[/bold red]\n[dim]Multiple issues detected. Immediate review recommended.[/dim]",
-                border_style="red",
-                box=box.ROUNDED
-            )
-        console.print(status_panel)
+            overall_status = "EXCELLENT"
+    colour, title, default_message = SUMMARY_STATUSES.get(overall_status, SUMMARY_STATUSES["NEEDS ATTENTION"])
+    status_panel = Panel(
+        f"[bold {colour}]{title}[/bold {colour}]\n[dim]{escape(message or default_message)}[/dim]",
+        border_style=colour,
+        box=box.ROUNDED
+    )
+    console.print(status_panel)
 
 def print_disclaimer(disclaimer_type="legal"):
     """Print a disclaimer box"""
@@ -277,7 +261,7 @@ def main():
     parser.add_argument("--warnings", type=int, help="Warning count") 
     parser.add_argument("--failed", type=int, help="Failed count")
     parser.add_argument("--rate", type=int, help="Success rate percentage")
-    parser.add_argument("--overall-status", help="Overall status (EXCELLENT, GOOD, NEEDS ATTENTION)")
+    parser.add_argument("--overall-status", help="Overall status (EXCELLENT, GOOD, NEEDS ATTENTION); chosen from the counts when not given")
     
     args = parser.parse_args()
     
@@ -298,7 +282,8 @@ def main():
             args.warnings or 0,
             args.failed or 0,
             args.rate,
-            getattr(args, 'overall_status', None)
+            getattr(args, 'overall_status', None),
+            args.message
         )
     elif args.command == "progress":
         print_progress_bar(args.message or "Processing")
