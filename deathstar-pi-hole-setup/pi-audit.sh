@@ -2548,7 +2548,7 @@ check_unlock_image() {
     name="${image##*/}"
     ds_unlock_inspect "${image}" "${mapping}" "${device}" || rc=$?
     rebuild=$(ds_unlock_rebuild_command)
-    # shellcheck disable=SC2154  # DS_UNLOCK_KEYS is set by ds_unlock_inspect (lib/boot_unlock.sh)
+    # shellcheck disable=SC2154  # DS_UNLOCK_KEYS and DS_UNLOCK_UNVERIFIED are set by ds_unlock_inspect (lib/boot_unlock.sh)
     case "${rc}" in
         0) pass "The boot image ${name} holds Dropbear, Tailscale, cryptsetup, the ${mapping} entry and authorized_keys (${DS_UNLOCK_KEYS} key(s) authorized)" ;;
         1)
@@ -2557,6 +2557,10 @@ check_unlock_image() {
             fix "Do not reboot yet. Fix the hooks or Dropbear's initramfs config, then: ${rebuild}"
             ;;
         2) note "The boot image ${name} was not inspected: lsinitramfs or unmkinitramfs (initramfs-tools-core) is missing, or it needs root" ;;
+        4)
+            warn "The boot image ${name} holds the unlock pieces (${DS_UNLOCK_KEYS} key(s) authorized), but whether its ${mapping} entry opens ${device} was not checked (${DS_UNLOCK_UNVERIFIED})"
+            fix "Use UUID= for ${mapping} in /etc/crypttab, then: ${rebuild} (update.sh and setup.sh stop until it can be checked)"
+            ;;
         *)
             fail "The boot image ${name} is missing or is not a readable initramfs"
             fix "Do not reboot yet. Rebuild it: ${rebuild}"

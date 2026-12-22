@@ -1223,6 +1223,9 @@ t_eq "no header is read and no image opened" "$(calls | grep -cE '^(cryptsetup|l
 put "${DS_AUDIT_ROOT}/etc/crypttab" "data /dev/sda1 /root/data.key luks"
 run check_encryption
 t_has "an encrypted data disk is not an encrypted root" "${OUT}" "[INFO] The root file system is not encrypted"
+put "${DS_AUDIT_ROOT}/etc/crypttab" "data UUID=11111111-2222-3333-4444-555555555555 none luks,initramfs"
+run check_encryption
+t_has "nor one unlocked early, beside a root fstab names by its partition" "${OUT}" "[INFO] The root file system is not encrypted"
 
 #===============================================================================
 t_section "disk encryption: the LUKS container"
@@ -1299,6 +1302,31 @@ encrypted
 UNLOCK_IMAGE_SOURCE="UUID=deadbeef-0000-0000-0000-000000000000" unlock_image "${FW}/initramfs_2712"
 run check_encryption
 t_has "an image that unlocks another device fails" "${OUT}" "lacks a crypttab source that names /dev/nvme0n1p2"
+encrypted
+UNLOCK_IMAGE_SOURCE="LABEL=other-disk" unlock_image "${FW}/initramfs_2712"
+run check_encryption
+t_has "a source that cannot be compared is reported unchecked" "${OUT}" "but whether its cryptroot entry opens /dev/nvme0n1p2 was not checked (a LABEL= source)"
+t_lacks "not as a complete image" "${OUT}" "[PASS] The boot image"
+t_eq "as a warning" "${WARN_COUNT} ${FAIL_COUNT}" "1 0"
+encrypted
+state lsblk.label.nvme0n1p2 cryptpi
+printf 'cryptroot LABEL=cryptpi none luks,initramfs\n' >"${DS_AUDIT_ROOT}/etc/crypttab"
+UNLOCK_IMAGE_SOURCE="LABEL=cryptpi" unlock_image "${FW}/initramfs_2712"
+run check_encryption
+t_has "the container's label in crypttab is compared" "${OUT}" "[PASS] / is on the dm-crypt mapping cryptroot"
+t_eq "and nothing is left unchecked" "${WARN_COUNT} ${FAIL_COUNT}" "0 0"
+encrypted
+printf 'initramfs initrd.img-6.1.0+rpt-rpi-2712 followkernel\n' >>"${FW}/config.txt"
+unlock_image "${FW}/initrd.img-6.1.0+rpt-rpi-2712" modules
+run check_encryption
+t_has "an older release's initramfs beside a newer kernel fails" "${OUT}" \
+    "[FAIL] The boot image initrd.img-6.1.0+rpt-rpi-2712 lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
+encrypted
+rm -f "${FW}/config.txt"
+unlock_image "${DS_AUDIT_ROOT}/boot/initrd.img-9.9.9-generic"
+run check_encryption
+t_has "away from a Pi the initrd's name still says which modules it needs" "${OUT}" \
+    "lacks the modules of the boot kernel (9.9.9-generic)"
 encrypted
 echo CORRUPT >"${FW}/initramfs_2712"
 run check_encryption

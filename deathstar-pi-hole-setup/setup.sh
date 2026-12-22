@@ -24,11 +24,10 @@ set -o pipefail  # Pipe failures cause script to exit
 # Get script directory reliably
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Source the Rich installer utility first to ensure enhanced terminal output
+# The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
 if [[ -f "${SCRIPT_DIR}/lib/rich_installer.sh" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/lib/rich_installer.sh"
-    ensure_rich_available
 fi
 
 # Source the advanced logging library
@@ -2808,6 +2807,10 @@ main() {
         print_status "In a preview nothing is recorded in ${STATE_FILE}, so a real run afterwards starts from the same place as this one"
     fi
     start_unlock_guard
+    # Installs python3 or pip when they are missing, which can rebuild the initramfs: never before the guard
+    if declare -F ensure_rich_available >/dev/null; then
+        ensure_rich_available
+    fi
 
     # Phase 1: System preparation and dependency installation
     if ! is_state_complete "SYSTEM_UPDATE"; then
@@ -2932,6 +2935,10 @@ main() {
         cleanup_installation
     fi
     
+    # Every package step is done: nothing is recorded or reported as complete over a boot image that cannot unlock
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
+
     if ! is_state_complete "COMPLETE"; then
         show_completion_summary
     fi

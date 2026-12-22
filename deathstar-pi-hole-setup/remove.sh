@@ -71,6 +71,14 @@ else
     echo "Error: lib/boot_unlock.sh is missing - re-run push_to_pi.sh" >&2
     exit 1
 fi
+# The guard reports through its _dsh_* helpers
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh"
+else
+    echo "Error: lib/stack_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
 
 # Ensure configuration is loaded
 load_deathstar_config
@@ -1802,6 +1810,20 @@ remove_docker_group() {
     fi
 }
 
+# On an encrypted root removing and installing packages can rebuild the initramfs: as in update.sh, the unlock is
+# checked and the boot files saved first, and what changed is checked before a reboot and when the run ends
+finish_removal() {
+    local status=$?
+    ds_unlock_update_verify || status=1
+    log_cleanup
+    exit "${status}"
+}
+
+safe_reboot() {
+    ds_unlock_update_verify || exit 1
+    sudo reboot
+}
+
 # Main removal function
 main() {
     # Start performance monitoring for entire script
@@ -1884,6 +1906,16 @@ main() {
         echo
     fi
     
+    # Before the first package operation (reading the configuration may install jq)
+    # shellcheck disable=SC2034  # read by lib/boot_unlock.sh
+    DS_UNLOCK_AS_ROOT=(sudo)
+    # shellcheck disable=SC2310  # it says why it refuses
+    ds_unlock_update_begin || exit 1
+    # shellcheck disable=SC2154  # DS_UNLOCK_GUARDED is set by lib/boot_unlock.sh
+    if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
+        trap 'finish_removal' EXIT
+    fi
+
     # Read and validate configuration file
     if ! read_removal_config "${REMOVAL_CONFIG_FILE}"; then
         print_error "❌ Failed to read removal configuration file: ${REMOVAL_CONFIG_FILE}"
@@ -1964,6 +1996,9 @@ main() {
     
     # Execute removal plan based on configuration
     execute_removal_plan "${REMOVAL_CONFIG_FILE}"
+    # Success is not reported over a boot image that cannot unlock
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
     
     # Success message
     echo
@@ -1983,7 +2018,7 @@ main() {
         print_status "🔄 Rebooting system in 5 seconds (as configured)..."
         print_status "Press Ctrl+C to cancel..."
         sleep 5
-        sudo reboot
+        safe_reboot
     else
         # Ask about reboot if hostname or docker group was changed
         local reboot_recommended=false
@@ -2004,7 +2039,7 @@ main() {
                     print_status "🔄 Rebooting system in 5 seconds..."
                     print_status "Press Ctrl+C to cancel..."
                     sleep 5
-                    sudo reboot
+                    safe_reboot
                     break
                     elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
                     print_status "ℹ️  Reboot skipped. Remember to reboot later for complete effect."

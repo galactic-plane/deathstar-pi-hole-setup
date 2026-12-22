@@ -29,7 +29,8 @@
 #                  ntop .deb packages live in ~/internet-monitoring/ntopng and
 #                  the image is built on the Pi: ntopng-arm64:7.1. An update
 #                  rebuilds it only when those files, its build definition or
-#                  the base image changed (~/internet-monitoring/ntopng.build-inputs).
+#                  the base image changed since the last build that refreshed
+#                  the base image (~/internet-monitoring/ntopng.build-inputs).
 #
 #              Should be sourced by other scripts (setup.sh, update.sh).
 #              Uses print_* helpers when the caller has them.
@@ -855,9 +856,14 @@ ds_ntopng_image_exists() {
     _dsh_docker image inspect "${DS_NTOPNG_IMAGE}" >/dev/null 2>&1
 }
 
-# The build: section Compose resolves for ntopng (with an absolute context and the Dockerfile's name)
+# The build: section Compose resolves for ntopng (with an absolute context and the Dockerfile's name): its build:
+# line and the more deeply indented lines after it. "config ntopng" also prints the services ntopng depends on
 _dss_ntopng_build_section() {
-    _dss_compose config ntopng 2>/dev/null | awk '/^    build:/ { on = 1; print; next } /^    [^ ]/ { on = 0 } on'
+    _dss_compose config ntopng 2>/dev/null | awk '
+        /^[^ ]/ || /^  [^ ]/ { ntopng = ($0 == "  ntopng:") }
+        ntopng && /^    build:/ { build = 1; print; next }
+        build && !/^      / { build = 0 }
+        build'
 }
 
 # True when ntopng is built the shipped way, from ./ntopng and its Dockerfile and nothing else: that is all
@@ -912,15 +918,23 @@ _dss_ntopng_inputs_unchanged() {
 _dss_ntopng_record_file() { echo "$(ds_monitoring_dir)/ntopng.build-inputs"; }
 
 # Function: ds_ntopng_build [build options]
-# Builds ntopng from ~/internet-monitoring/ntopng and records what it was built
-# from. The ntopng image is never pulled: it exists only on this Pi.
+# Builds ntopng from ~/internet-monitoring/ntopng and, for a --pull build, records
+# what it was built from. The ntopng image is never pulled: it exists only on
+# this Pi.
 ds_ntopng_build() {
-    local inputs
+    local inputs record
+    record="$(_dss_ntopng_record_file)"
     inputs="$(ds_ntopng_build_inputs)"
     _dsh_info "Building ${DS_NTOPNG_IMAGE} locally (there is no registry image to pull)..."
     if _dss_compose build "$@" ntopng; then
-        printf '%s\n' "${inputs}" >"$(_dss_ntopng_record_file)" ||
-            _dsh_warn "Could not record what ${DS_NTOPNG_IMAGE} was built from, so the next update builds it again"
+        # Only a --pull build used the registry's current base image; after another one no record is kept, so
+        # that the next update builds it again
+        if [[ " $* " == *" --pull "* ]]; then
+            printf '%s\n' "${inputs}" >"${record}" ||
+                _dsh_warn "Could not record what ${DS_NTOPNG_IMAGE} was built from, so the next update builds it again"
+        elif ! rm -f "${record}"; then
+            _dsh_warn "Could not remove ${record}: delete it, or an update may not rebuild ntopng from the current base image"
+        fi
         _dsh_ok "Built ${DS_NTOPNG_IMAGE}"
         return 0
     fi

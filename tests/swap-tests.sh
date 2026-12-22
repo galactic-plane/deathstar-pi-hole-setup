@@ -43,6 +43,8 @@ T_NAME="swap"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
 # shellcheck disable=SC1091
 source "${T_PI}/lib/security_stack.sh"
+# setup's ntopng step, faked below for every section but its own
+REAL_ENSURE_IMAGE="$(declare -f ds_ntopng_ensure_image)"
 
 FIX="${T_FIXTURES}/compose"
 ASSET_CONF="${T_PI}/stack/internet-monitoring/unbound/custom.conf.d/deathstar.conf"
@@ -1397,6 +1399,36 @@ for change in 's#context: ./ntopng$#context: ./ntopng-custom#' 's#dockerfile: Do
     t_eq "built again: ${change}" "$(ntopng_builds)" 1
     t_ok "and the run says why" grep -q 'not built from the shipped ./ntopng definition' "${WORK}/nc${n}.2.out"
 done
+
+# PR #6 review: "config ntopng" lists the services ntopng depends on too, and the section ran on into them
+t_eq "only ntopng's build section is read, whatever services follow it" "$(
+    _dss_compose() {
+        printf '%s\n' 'services:' '  ntopng:' '    image: ntopng-arm64:7.1' '    build:' '      context: /srv/ntopng' \
+            '      dockerfile: Dockerfile' '  redis:' '    image: redis:7' '    build:' '      context: /srv/redis'
+    }
+    _dss_ntopng_build_section
+)" $'    build:\n      context: /srv/ntopng\n      dockerfile: Dockerfile'
+
+# PR #6 review: setup builds without --pull, from a base image it may have had for months, and recorded the newest
+t_section "a build that did not refresh the base image records nothing, so the next update builds again"
+setup_home monitoring-current.yml "${NEW_IMG}" ne
+install_current_config
+printf 'FROM debian:trixie-slim\n' >"${DIR}/ntopng/Dockerfile"
+printf 'sha256:%064d\n' 1 >"${ST}/base_digest"
+run_update ne.1
+t_ok "an update's build is recorded" test -s "${DIR}/ntopng.build-inputs"
+printf 'sha256:%064d\n' 2 >"${ST}/base_digest"
+: >"${ST}/no_ntopng_image"
+: >"${LOG}"
+(
+    eval "${REAL_ENSURE_IMAGE}"
+    ds_ntopng_ensure_image
+) >"${WORK}/ne.2.out" 2>&1
+t_ok "setup's build does not pull the base image" logged '^docker compose build ntopng$'
+t_not "and keeps no record" test -e "${DIR}/ntopng.build-inputs"
+rm -f "${ST}/no_ntopng_image"
+run_update ne.3
+t_eq "so the next update builds it again" "$(ntopng_builds)" 1
 
 #===============================================================================
 t_section "pruning keeps the image a rollback needs"

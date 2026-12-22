@@ -345,7 +345,7 @@ sed '/^main "\$@"$/d' "${REMOVE}" >"${RM}/remove.sh"
 echo 'ensure_rich_available() { :; }' >"${RM}/lib/rich_installer.sh"
 printf '%s() { :; }\n' log_init log_cleanup log_performance_start log_performance_end >"${RM}/lib/log_handler.sh"
 echo 'load_deathstar_config() { :; }' >"${RM}/lib/config_loader.sh"
-cp "${T_PI}/lib/boot_unlock.sh" "${RM}/lib/"
+cp "${T_PI}/lib/boot_unlock.sh" "${T_PI}/lib/stack_hardening.sh" "${RM}/lib/"
 
 # pi_layout <encrypted|plain>: a Pi with setup's settings in cmdline.txt and config.txt, and setup's backups of
 # both from before it

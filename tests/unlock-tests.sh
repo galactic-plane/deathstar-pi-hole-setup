@@ -3,12 +3,12 @@
 # File: unlock-tests.sh
 # Project: Death Star Pi-hole Setup
 # Description: Tests of what protects the remote unlock of an encrypted root
-#              (lib/boot_unlock.sh) when update.sh and setup.sh run package
-#              operations, that an unencrypted machine behaves as before, and
-#              of the pinned Ansible and PADD of update.sh.
+#              (lib/boot_unlock.sh) when update.sh, setup.sh and remove.sh run
+#              package operations, that an unencrypted machine behaves as
+#              before, and of the pinned Ansible and PADD of update.sh.
 #
-#              update.sh and setup.sh run main unconditionally, so they are
-#              never sourced: their functions are cut out with sed. sudo is a
+#              The scripts run main unconditionally, so they are never
+#              sourced: their functions are cut out with sed. sudo is a
 #              stand-in that logs every call; apt is a function that rebuilds
 #              the boot files as the scenario says. The encrypted layout is in
 #              tests/lib/unlock.sh.
@@ -318,6 +318,143 @@ t_not "with a kernel that matches no installed one, some module tree is still ne
 t_has "saying so" "$(<"${T_TMP}/out")" "already lacks kernel modules"
 
 #===============================================================================
+t_section "the modules are the boot kernel's, whatever config.txt calls the initramfs"
+#===============================================================================
+OLD_RELEASE="6.1.0+rpt-rpi-2712"
+NEWER="6.12.62+rpt-rpi-2712"
+new_env
+printf 'initramfs initrd.img-%s followkernel\n' "${OLD_RELEASE}" >>"${FW}/config.txt"
+unlock_image "${FW}/initrd.img-${OLD_RELEASE}" modules
+t_not "an initramfs of an older release beside an upgraded kernel stops it" begin
+t_has "naming the boot kernel" "$(<"${T_TMP}/out")" "already lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
+new_env
+printf 'initramfs initrd.img-%s followkernel\n' "${UNLOCK_KERNEL}" >>"${FW}/config.txt"
+unlock_image "${FW}/initrd.img-${UNLOCK_KERNEL}"
+t_ok "one with the boot kernel's modules passes" begin
+echo "kernel ${NEWER}" >"${ROOT}/boot/vmlinuz-${NEWER}"
+cp "${ROOT}/boot/vmlinuz-${NEWER}" "${FW}/kernel_2712.img"
+t_not "a kernel upgrade that leaves it behind fails" verify
+t_ok "and the previous kernel is back" cmp -s "${FW}/kernel_2712.img" "${T_TMP}/kernel.orig"
+
+#===============================================================================
+t_section "a crypttab source that cannot be compared with the device is not trusted"
+#===============================================================================
+# source_image <source>: the boot image's crypttab names the container by it
+source_image() { UNLOCK_IMAGE_SOURCE="$1" unlock_image "${FW}/initramfs_2712"; }
+new_env
+source_image "LABEL=other-disk"
+t_not "a LABEL= that cannot be resolved stops it" begin
+t_has "saying so" "$(<"${T_TMP}/out")" "cannot be told (a LABEL= source)"
+t_not "before anything is saved" test -e "${SAVED}"
+for kind in LABEL:label PARTLABEL:partlabel; do
+    new_env
+    echo cryptpi >"${FAKE_STATE}/lsblk.${kind#*:}.nvme0n1p2"
+    source_image "${kind%:*}=cryptpi"
+    t_ok "the container's own ${kind%:*}= passes" begin
+    source_image "${kind%:*}=other-disk"
+    t_not "another ${kind%:*}= fails" verify
+    t_has "as another device" "$(<"${T_TMP}/out")" "it lacks a crypttab source that names /dev/nvme0n1p2"
+done
+new_env
+begin
+UNLOCK_IMAGE_SOURCE="LABEL=other-disk" rebuild_good
+t_not "a rebuild whose source cannot be told fails" verify
+t_ok "and is replaced" originals_are_back
+new_env
+: >"${FAKE_STATE}/lsblk.tree"
+t_not "a root that cannot be traced to its device leaves the source unverified" begin
+t_has "saying so" "$(<"${T_TMP}/out")" "cannot be told (/ is not on cryptroot now)"
+
+#===============================================================================
+t_section "the board, not the running kernel, says what the firmware boots"
+#===============================================================================
+V8="6.12.47+rpt-rpi-v8"
+new_env
+echo "${V8}" >"${FAKE_STATE}/uname.r"
+printf '[pi4]\nkernel=other.img\n[all]\n' >>"${FW}/config.txt"
+t_ok "a Pi 5 running the v8 kernel is checked by its own boot files" begin
+t_ok "with its initramfs saved" test -f "${DS_UNLOCK_SAVED}/initramfs_2712"
+new_env
+echo "kernel ${V8}" >"${ROOT}/boot/vmlinuz-${V8}"
+cp "${ROOT}/boot/vmlinuz-${V8}" "${FW}/kernel8.img"
+UNLOCK_KERNEL="${V8}" unlock_image "${FW}/initramfs8"
+rm -f "${FW}/kernel_2712.img" "${FW}/initramfs_2712"
+t_ok "without kernel_2712.img a Pi 5 boots kernel8.img, and that is what is checked" begin
+t_ok "with its initramfs8 saved" test -f "${DS_UNLOCK_SAVED}/initramfs8"
+
+#===============================================================================
+t_section "files that change while they are checked, or cannot be read, are not trusted"
+#===============================================================================
+new_env
+(
+    ds_unlock_cmdline_selects_root() { echo "rewritten meanwhile" >>"${FW}/initramfs_2712"; }
+    begin
+)
+t_eq "an image rewritten between the check and the copy stops it" "$?" 1
+t_has "saying so" "$(<"${T_TMP}/out")" "changed while they were checked"
+new_env
+begin
+rebuild_good
+(
+    ds_unlock_cmdline_selects_root() { unlock_image "${FW}/initramfs_2712" dropbear; }
+    verify
+    echo "$?" >"${T_TMP}/first"
+    verify
+)
+t_eq "one rewritten while a rebuild is verified fails" "$(<"${T_TMP}/first")" 1
+t_ok "and never becomes the rollback: the next check restores the originals" originals_are_back
+new_env
+begin
+(
+    # shellcheck disable=SC2120  # the code under test passes the file
+    sha256sum() {
+        [[ "$*" != *.dtb ]] || return 1
+        command sha256sum "$@"
+    }
+    verify
+)
+t_eq "a boot file that cannot be read fails verification" "$?" 1
+t_has "saying so" "$(<"${T_TMP}/out")" "A boot file cannot be read"
+new_env
+begin
+rebuild_good
+(
+    _dsu_save_boot_files() {
+        echo "rewritten while being copied" >>"${FW}/initramfs_2712"
+        return 1
+    }
+    verify
+)
+t_eq "an image rewritten while it is saved fails verification" "$?" 1
+new_env
+echo "kernel ${V8}" >"${ROOT}/boot/vmlinuz-${V8}"
+cp "${ROOT}/boot/vmlinuz-${V8}" "${FW}/kernel8.img"
+UNLOCK_KERNEL="${V8}" unlock_image "${FW}/initramfs8"
+rm -f "${FW}/kernel_2712.img" "${FW}/initramfs_2712"
+begin
+echo "kern" >"${FW}/kernel_2712.img"
+t_not "a kernel_2712.img cut short beside kernel8.img fails" verify
+t_not "and is removed, so the Pi boots what was checked" test -e "${FW}/kernel_2712.img"
+
+#===============================================================================
+t_section "hooks only root can execute, and early mappings of other volumes"
+#===============================================================================
+new_env
+chmod 644 "${ROOT}/etc/initramfs-tools/hooks/tailscale"
+(
+    sudo() {
+        [[ "$*" != "test -x "*/tailscale ]] || return 0
+        FAKE_AS_ROOT=1 "$@"
+    }
+    begin
+)
+t_eq "a hook root can execute is executable, as initramfs-tools runs it" "$?" 0
+plain_env
+printf 'data UUID=11111111-2222-3333-4444-555555555555 none luks,initramfs\n' >"${ROOT}/etc/crypttab"
+t_ok "a plaintext root with an early-unlocked data volume: begin succeeds" begin
+t_eq "without a guard, as before" "${DS_UNLOCK_GUARDED}" false
+
+#===============================================================================
 t_section "config.txt that boots other files than the ones checked is refused"
 #===============================================================================
 # config_case <name> <problem> <config.txt line>...
@@ -405,10 +542,66 @@ t_ok "and the previous command line is back" cmp -s "${FW}/cmdline.txt" "${T_TMP
 t_eq "without the broken set becoming the rollback" "$(find "${SAVED}" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" 1
 
 #===============================================================================
+t_section "autoboot.txt is saved, checked and put back with the other boot files"
+#===============================================================================
+harmless_autoboot() {
+    printf '[all]\n# nothing set\n' >"${FW}/autoboot.txt"
+    cp "${FW}/autoboot.txt" "${T_TMP}/autoboot.orig"
+}
+switching_autoboot() { printf '[all]\nboot_partition=3\n' >"${FW}/autoboot.txt"; }
+new_env
+begin
+switching_autoboot
+t_not "one added during the run is caught" verify
+t_has "saying why" "$(<"${T_TMP}/out")" "autoboot.txt selects the boot partition"
+t_not "and is removed" test -e "${FW}/autoboot.txt"
+t_has "which is said" "$(<"${T_TMP}/out")" "Removed ${FW}/autoboot.txt, which was not there before"
+new_env
+harmless_autoboot
+begin
+t_ok "one that was there is saved" cmp -s "${DS_UNLOCK_SAVED}/autoboot.txt" "${T_TMP}/autoboot.orig"
+switching_autoboot
+t_not "a change to it is caught" verify
+t_ok "and the previous one is back" cmp -s "${FW}/autoboot.txt" "${T_TMP}/autoboot.orig"
+new_env
+harmless_autoboot
+begin
+rm -f "${FW}/autoboot.txt"
+rebuild_without_dropbear
+t_not "removed in a run that broke the image: fails" verify
+t_ok "and is restored" cmp -s "${FW}/autoboot.txt" "${T_TMP}/autoboot.orig"
+new_env
+harmless_autoboot
+begin
+rm -f "${FW}/autoboot.txt"
+t_ok "removing it alone passes" verify
+rebuild_without_dropbear
+t_not "a later broken rebuild fails" verify
+t_not "and it stays removed, as last verified" test -e "${FW}/autoboot.txt"
+new_env
+switching_autoboot
+(
+    cat() {
+        [[ "$*" != *autoboot.txt ]] || return 1
+        command cat "$@"
+    }
+    begin
+)
+t_eq "one that cannot be read stops it" "$?" 1
+t_has "saying so" "$(<"${T_TMP}/out")" "autoboot.txt cannot be read"
+
+#===============================================================================
 t_section "update.sh: the whole run"
 #===============================================================================
 # main and finish_update as they are in update.sh; the steps around the package operations are stand-ins. The last
 # step before the services are checked can rebuild too (LATER_DOES). EUID is replaced so that root can run this
+
+# The Rich bootstrap installs packages: it logs whether the guard watches and its EXIT trap is set, then does RICH_DOES
+rich_bootstrap() {
+    echo "rich guarded=${DS_UNLOCK_GUARDED} trap=$(trap -p EXIT | grep -c finish_)" >>"${LOG}"
+    [[ -z "${RICH_DOES:-}" ]] || "${RICH_DOES}"
+}
+RICH_DOES=""
 run_update() {
     (
         log_performance_start() { :; }
@@ -437,18 +630,19 @@ run_update() {
         cleanup_docker() { :; }
         update_fing_agent() { :; }
         refresh_padd() { [[ -z "${LATER_DOES:-}" ]] || "${LATER_DOES}"; }
-        sleep() { :; }
+        sleep() { [[ "$1" != "5" || -z "${REBOOT_DOES:-}" ]] || "${REBOOT_DOES}"; }
         hostname() { echo "192.0.2.5"; }
+        ensure_rich_available() { rich_bootstrap; }
         UPDATE_ATTENTION=()
-        REBOOT_REQUIRED=false PI5_DETECTED=false CONFIG_DIR="${HOME}" NEW_HOSTNAME=deathstar
+        REBOOT_REQUIRED="${WANT_REBOOT:-false}" PI5_DETECTED=false CONFIG_DIR="${HOME}" NEW_HOSTNAME=deathstar
         GRAFANA_PORT=3030 PROMETHEUS_PORT=9090
         # shellcheck disable=SC1090,SC2016  # the sed scripts match ${...} literally
         source <(sed -n '/^finish_update() {/,/^}/p;/^main() {/,/^}/p' "${T_PI}/update.sh" | sed 's/\${EUID}/1000/')
-        main
+        main <<<"y"
     ) >"${T_TMP}/update.out" 2>&1
     UPDATE_RC=$?
 }
-LATER_DOES=""
+LATER_DOES="" WANT_REBOOT="" REBOOT_DOES=""
 
 plain_env
 APT_DOES=rebuild_without_dropbear
@@ -486,6 +680,26 @@ t_eq "a later step that breaks the image: the update fails" "${UPDATE_RC}" 1
 t_ok "with the previous files back" originals_are_back
 t_lacks "and no success is claimed" "$(<"${T_TMP}/update.out")" "Death Star Pi Update Complete"
 LATER_DOES=""
+
+new_env
+RICH_DOES=rebuild_without_dropbear
+run_update
+t_has "the Rich bootstrap runs under the guard, its EXIT trap set" "$(<"${LOG}")" "rich guarded=true trap=1"
+t_eq "one that breaks the image fails the update" "${UPDATE_RC}" 1
+t_ok "with the previous files back" originals_are_back
+RICH_DOES=""
+
+new_env
+APT_DOES=rebuild_good WANT_REBOOT=true
+run_update
+t_ok "a reboot after a good update goes ahead" grep -q '^sudo reboot' "${LOG}"
+new_env
+APT_DOES=rebuild_good REBOOT_DOES=rebuild_without_dropbear
+run_update
+t_not "a rebuild while the reboot prompt waited: no reboot" grep -q '^sudo reboot' "${LOG}"
+t_eq "and the update fails" "${UPDATE_RC}" 1
+t_has "saying why" "$(<"${T_TMP}/update.out")" "it lacks Dropbear"
+WANT_REBOOT="" REBOOT_DOES=""
 
 #===============================================================================
 t_section "setup.sh: the upgrade is guarded, and autoremove is left alone when encrypted"
@@ -570,6 +784,7 @@ run_setup() {
         wait_for_internet() { :; }
         show_prominent_reboot_message() { :; }
         sleep() { :; }
+        ensure_rich_available() { rich_bootstrap; }
         DRY_RUN=0 STATE_FILE="${T_TMP}/setup.state"
         rm -f "${T_TMP}/hardened"
         main
@@ -613,6 +828,21 @@ BREAKS=""
 run_setup
 t_ok "a reboot with a good image goes ahead" grep -q '^sudo reboot' "${LOG}"
 REBOOTS=""
+new_env
+RICH_DOES=rebuild_without_dropbear
+run_setup
+t_ok "with the previous files back" originals_are_back
+RICH_DOES=""
+new_env
+BREAKS=cleanup_installation
+run_setup
+t_lacks "a last step that breaks the image: no success is claimed" "$(<"${T_TMP}/setup.out")" "completed successfully"
+t_not "nor is setup recorded as complete" grep -q '^phase show_completion_summary' "${LOG}"
+t_ok "with the previous files back" originals_are_back
+BREAKS=""
+for script in setup.sh update.sh; do
+    t_eq "${script} bootstraps Rich nowhere before main's guard" "$(sed '/^main() {/,/^}/d' "${T_PI}/${script}" | grep -cE '^[[:space:]]*ensure_rich_available')" 0
+done
 
 # run_playbook: run_ansible_playbook after the guard, with a playbook that does PLAYBOOK_DOES and then fails
 run_playbook() {
@@ -645,6 +875,103 @@ PLAYBOOK_DOES=""
 run_playbook
 t_ok "a failed playbook that left the image alone reboots as before" grep -q '^sudo reboot' "${LOG}"
 t_eq "every reboot of setup.sh goes through the guard" "$(grep -cE '^[[:space:]]*(sudo )?reboot([[:space:]]|$)' "${T_PI}/setup.sh")" 1
+
+#===============================================================================
+t_section "remove.sh: its package operations are guarded, and checked before a reboot and on exit"
+#===============================================================================
+# run_removal: remove.sh's main with a plan already written; its steps are stand-ins and executing the plan is one
+# apt call (APT_DOES). REBOOTS=true is a plan that reboots
+run_removal() {
+    (
+        # shellcheck disable=SC1090,SC2016  # the sed scripts match ${...} literally
+        source <(sed -n '/^finish_removal() {/,/^}/p;/^safe_reboot() {/,/^}/p;/^main() {/,/^}/p' "${T_PI}/remove.sh" |
+            sed 's/\${EUID}/1000/')
+        log_performance_start() { :; }
+        log_performance_end() { :; }
+        log_cleanup() { echo "log closed" >>"${LOG}"; }
+        rich_header() { :; }
+        read_removal_config() { echo "step read config" >>"${LOG}"; }
+        show_removal_plan() { :; }
+        has_any_removals_enabled() { :; }
+        enable_all_removals() { :; }
+        show_enabled_removals() { :; }
+        detect_installed_services_quiet() { :; }
+        execute_removal_plan() { sudo apt remove -y vim; }
+        show_removal_summary() { :; }
+        is_removal_enabled() { [[ "$2" == ".system_reboot" && "${REBOOTS:-}" == "true" ]]; }
+        docker() { :; }
+        sleep() { :; }
+        trap 'log_cleanup' EXIT
+        REMOVAL_CONFIG_FILE="${T_TMP}/removal.json" REMOVE_ALL=true PI5_DETECTED=false
+        RED="" GREEN="" YELLOW="" BLUE="" PURPLE="" CYAN="" NC=""
+        : >"${REMOVAL_CONFIG_FILE}"
+        main
+    ) >"${T_TMP}/remove.out" 2>&1
+    REMOVE_RC=$?
+}
+REBOOTS=""
+plain_env
+APT_DOES=rebuild_without_dropbear
+run_removal
+t_eq "unencrypted: the removal runs" "${REMOVE_RC}" 0
+t_eq "with its own calls as root and no others" "$(grep '^sudo' "${LOG}")" "sudo apt remove -y vim"
+new_env
+rm -f "${ROOT}/etc/initramfs-tools/hooks/tailscale"
+run_removal
+t_eq "a missing hook stops it" "${REMOVE_RC}" 1
+t_not "before anything is installed or removed" grep -qE '^(step|sudo apt)' "${LOG}"
+new_env
+APT_DOES=rebuild_without_dropbear
+run_removal
+t_eq "a removal that leaves an image that cannot unlock fails" "${REMOVE_RC}" 1
+t_lacks "no success is claimed" "$(<"${T_TMP}/remove.out")" "Removal Plan Executed"
+t_ok "with the previous files back" originals_are_back
+t_has "and the log closed" "$(<"${LOG}")" "log closed"
+new_env
+APT_DOES=rebuild_without_dropbear REBOOTS=true
+run_removal
+t_not "no reboot into it" grep -q '^sudo reboot' "${LOG}"
+new_env
+APT_DOES=rebuild_good REBOOTS=true
+run_removal
+t_ok "a reboot after a good rebuild goes ahead" grep -q '^sudo reboot' "${LOG}"
+REBOOTS=""
+t_eq "every reboot of remove.sh goes through the guard" "$(grep -cE '^[[:space:]]*(sudo )?reboot([[:space:]]|$)' "${T_PI}/remove.sh")" 1
+
+#===============================================================================
+t_section "the Rich bootstrap installs no package on an encrypted root without the guard"
+#===============================================================================
+# bootstrap [guarded] [dir of lib/] [function]: ensure_rich_available in a shell of its own, as status.sh and
+# remove.sh run it, with pip3 missing
+bootstrap() {
+    : >"${LOG}"
+    DS_UNLOCK_GUARDED="${1:-false}" bash -c '
+        log="$2"
+        source "$1/lib/rich_installer.sh"
+        command() {
+            [[ "$*" != "-v pip3" ]] || return 1
+            builtin command "$@"
+        }
+        python3() { return 1; }
+        pip3() { return 1; }
+        sudo() { echo "sudo $*" >>"${log}"; }
+        "$3"' _ "${2:-${T_PI}}" "${LOG}" "${3:-ensure_rich_available}" >"${T_TMP}/rich.out" 2>&1
+}
+new_env
+bootstrap
+t_not "encrypted and unguarded: no apt" grep -q '^sudo apt' "${LOG}"
+t_has "and it says why" "$(<"${T_TMP}/rich.out")" "packages are only installed by update.sh and setup.sh"
+bootstrap false "" install_rich_with_fallback
+t_not "nor through the fallback installer" grep -q '^sudo apt' "${LOG}"
+bootstrap true
+t_ok "under the guard it installs pip" grep -q '^sudo apt install -y python3-pip' "${LOG}"
+mkdir -p "${T_TMP}/lonely/lib"
+cp "${T_PI}/lib/rich_installer.sh" "${T_TMP}/lonely/lib/"
+bootstrap false "${T_TMP}/lonely"
+t_not "without lib/boot_unlock.sh beside it, no apt rather than a guess" grep -q '^sudo apt' "${LOG}"
+plain_env
+bootstrap
+t_ok "unencrypted: as before" grep -q '^sudo apt install -y python3-pip' "${LOG}"
 
 #===============================================================================
 t_section "Ansible is installed at the pinned version only"

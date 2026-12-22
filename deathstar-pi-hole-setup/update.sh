@@ -22,12 +22,9 @@
 # Remove the exit on error for more resilient operation
 # set -e  # Exit on any error
 
-# Source the Rich installer utility first to ensure enhanced terminal output
+# The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
-
-# Ensure Rich library is available for enhanced terminal output
-ensure_rich_available
 
 # Load advanced logging system
 # shellcheck disable=SC1091
@@ -1009,6 +1006,8 @@ main() {
     if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
         trap 'finish_update' EXIT
     fi
+    # Installs python3 or pip when they are missing, which can rebuild the initramfs: never before the guard
+    ensure_rich_available
 
     # Update system packages first (continue even if this fails)
     print_status "📦 Updating system packages..."
@@ -1261,6 +1260,9 @@ main() {
             if [[ ${REPLY} =~ ^[Yy]$ ]] || [[ -z ${REPLY} ]]; then
                 echo -e "${BLUE}🔄 Rebooting in 5 seconds... (Ctrl+C to cancel)${NC}"
                 sleep 5
+                # The prompt may have waited for hours: whatever rebuilt the boot files meanwhile is checked first
+                # shellcheck disable=SC2310  # it says why
+                ds_unlock_update_verify || exit 1
                 sudo reboot
                 exit 0
                 elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
