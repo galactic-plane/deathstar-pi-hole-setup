@@ -27,8 +27,8 @@
 #              leave it.
 #
 #              Should be sourced by other scripts. Prints nothing until called.
-#              The ds_unlock_update_* and ds_unlock_guarded functions report
-#              through stack_hardening.sh's _dsh_* helpers.
+#              The ds_unlock_update_* functions report through
+#              stack_hardening.sh's _dsh_* helpers.
 #
 # Target Environment:
 #   OS: Raspberry Pi OS aarch64 (Debian 13 "trixie")
@@ -246,25 +246,82 @@ _dsu_flavour() {
     esac
 }
 
-# The values config.txt $1 gives $2, in the sections that apply to this Pi (its model filter $3: pi5, pi4)
-_dsu_config_values() {
-    _dsu_cat "$1" 2>/dev/null | awk -v key="$2" -v model="$3" '
-        { sub(/#.*/, ""); gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
-        /^\[.*\]$/ { section = substr($0, 2, length($0) - 2); next }
-        section != "" && section != "all" && section != model { next }
-        index($0, key "=") == 1 { print substr($0, length(key) + 2); next }
-        key == "initramfs" && $1 == key { print $2 }'
+# config.txt (stdin) as "<applies><TAB><key><TAB><value>", one line per setting. Conditional filters combine until
+# [all]; "this" is this Pi's model filter and "variants" the filters only some boards of its family match. applies is
+# yes, no (another model's filter, [none] or [tryboot]) or maybe (a filter that cannot be decided here: a serial
+# number, EDID, GPIO, boot variable or such a variant)
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+_DSU_CONFIG_AWK='
+BEGIN {
+    split("pi0 pi0w pi02 pi1 pi2 pi3 pi3+ pi4 pi400 pi5 pi500 cm1 cm3 cm3+ cm4 cm4s cm5", list, " ")
+    for (i in list) models[list[i]] = 1
+    split(variants, list2, " ")
+    for (i in list2) variant[list2[i]] = 1
+}
+{ sub(/#.*/, ""); gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+/^$/ { next }
+/^\[.*\]$/ {
+    filter = tolower(substr($0, 2, length($0) - 2))
+    if (filter == "all") { model = ""; none = 0; unknown = 0 }
+    else if (filter == "none" || filter == "tryboot") none = 1
+    else if (filter in models) model = filter
+    else unknown = 1
+    next
+}
+{
+    if (none || (this != "" && model != "" && model != this && !(model in variant))) applies = "no"
+    else if (unknown || (model != "" && (this == "" || model in variant))) applies = "maybe"
+    else applies = "yes"
+    if ($1 == "include" || $1 == "initramfs") { key = $1; value = $2 }
+    else if ((i = index($0, "=")) > 0) { key = substr($0, 1, i - 1); value = substr($0, i + 1) }
+    else next
+    sub(/[ \t]+$/, "", key)
+    sub(/^[ \t]+/, "", value)
+    printf "%s\t%s\t%s\n", applies, key, value
+}'
+
+# config.txt of boot partition $1, as _DSU_CONFIG_AWK reads it
+_dsu_config() {
+    local this="" variants=""
+    case "$(_dsu_flavour)" in
+        2712) this="pi5" variants="cm5 pi500" ;;
+        v8) this="pi4" variants="cm4 cm4s pi400" ;;
+        *) ;;
+    esac
+    _dsu_cat "$1/config.txt" 2>/dev/null | awk -v this="${this}" -v variants="${variants}" "${_DSU_CONFIG_AWK}"
 }
 
 # The last value config.txt of boot partition $1 gives $2 in the sections that apply to this Pi
 _dsu_config_value() {
-    local filter=""
-    case "$(_dsu_flavour)" in
-        2712) filter="pi5" ;;
-        v8) filter="pi4" ;;
-        *) ;;
-    esac
-    _dsu_config_values "$1/config.txt" "$2" "${filter}" | tail -n 1
+    _dsu_config "$1" | awk -F'\t' -v key="$2" '$1 == "yes" && $2 == key { value = $3 } END { print value }'
+}
+
+# Settings that make the firmware load other files than the ones audited and guarded here, one line each; fails when
+# there is one. An include is not followed: the Pi 5's bootloader does not read included files, older firmware does
+ds_unlock_boot_config_problems() {
+    local fw problems auto
+    fw="$(ds_unlock_firmware_dir)" || return 0
+    problems="$(_dsu_config "${fw}" | awk -F'\t' '
+        $2 == "include" { print "config.txt includes another file"; next }
+        $1 == "no" { next }
+        ($2 == "os_prefix" || $2 == "ramfsfile") && $3 != "" { print "config.txt sets " $2; next }
+        $2 == "boot_ramdisk" && $3 == "1" { print "config.txt sets boot_ramdisk=1"; next }
+        $2 == "initramfs" && $3 ~ /,/ { print "config.txt loads more than one initramfs file"; next }
+        $1 == "maybe" && $2 ~ /^(kernel|initramfs|auto_initramfs|cmdline)$/ {
+            print "config.txt sets " $2 " under a filter that cannot be decided here"
+        }' | sort -u)"
+    # autoboot.txt can boot from another partition than this one (A/B updates)
+    auto=""
+    # shellcheck disable=SC2310  # the answer decides
+    if _dsu_is_file "${fw}/autoboot.txt"; then
+        auto="$(_dsu_cat "${fw}/autoboot.txt" 2>/dev/null)"
+    fi
+    if grep -qE '^[[:space:]]*(boot_partition|tryboot_a_b)[[:space:]]*=' <<<"${auto}"; then
+        problems+="${problems:+$'\n'}autoboot.txt selects the boot partition"
+    fi
+    [[ -n "${problems}" ]] || return 0
+    printf '%s\n' "${problems}"
+    return 1
 }
 
 # The kernel the firmware loads from boot partition $1: config.txt's "kernel" line, else this Pi's default
@@ -284,7 +341,7 @@ _dsu_boot_kernel() {
 # The initramfs the firmware loads: config.txt's "initramfs" line, or the one auto_initramfs names after the
 # kernel. Fails when config.txt loads none or which one cannot be told. Away from a Pi: the newest initrd.img
 ds_unlock_boot_image() {
-    local fw value kernel
+    local fw value kernel name
     if ! fw="$(ds_unlock_firmware_dir)"; then
         value="$(compgen -G "$(_dsu_path /boot)/initrd.img-*" | sort -V | tail -n 1)"
         [[ -n "${value}" ]] && printf '%s\n' "${value}"
@@ -297,9 +354,11 @@ ds_unlock_boot_image() {
     fi
     [[ "$(_dsu_config_value "${fw}" auto_initramfs)" == "1" ]] || return 1
     kernel="$(_dsu_boot_kernel "${fw}")" || return 1
+    # auto_initramfs: next to the kernel, "kernel" in its name replaced by "initramfs" and without its extension
     kernel="${kernel#"${fw}/"}"
-    kernel="${kernel%.img}"
-    printf '%s/%s\n' "${fw}" "${kernel/#kernel/initramfs}"
+    name="${kernel##*/}"
+    name="${name%.*}"
+    printf '%s/%s%s\n' "${fw}" "${kernel%"${kernel##*/}"}" "${name/#kernel/initramfs}"
 }
 
 # The release of the installed kernel (/boot/vmlinuz-<release>) that file $1 is a copy of; fails when it is none
@@ -343,6 +402,56 @@ ds_unlock_boot_kernel_release() {
     fw="$(ds_unlock_firmware_dir)" || return 1
     kernel="$(_dsu_boot_kernel "${fw}")" || return 1
     _dsu_installed_release "${kernel}"
+}
+
+# The kernel command line file of boot partition $1: config.txt's "cmdline", else cmdline.txt
+_dsu_cmdline_file() {
+    local name
+    name="$(_dsu_config_value "$1" cmdline)"
+    printf '%s/%s\n' "$1" "${name:-cmdline.txt}"
+}
+
+# Whether the next boot's kernel command line selects the encrypted root: the root= of its first line (the firmware
+# reads no more; the last one wins) must name the file system / is on, by a path to its device, UUID or label. A
+# PARTUUID names a partition, so it cannot. Returns 0 yes, 1 no, 2 cannot tell
+ds_unlock_cmdline_selects_root() {
+    local fw file text root source mapping got
+    fw="$(ds_unlock_firmware_dir)" || return 2
+    file="$(_dsu_cmdline_file "${fw}")"
+    # shellcheck disable=SC2310  # the answer decides
+    _dsu_is_file "${file}" || return 1
+    text="$(_dsu_cat "${file}" 2>/dev/null)" || return 2
+    root="$(awk 'NR == 1 { gsub(/\r/, ""); for (i = 1; i <= NF; i++) if ($i ~ /^root=/) v = substr($i, 6) }
+        END { print v }' <<<"${text}")"
+    root="${root#\"}"
+    root="${root%\"}"
+    # The file system / is on now; when / is not on the encrypted mapping, the one crypttab sets up
+    if ds_unlock_root_mapping >/dev/null; then
+        source="$(ds_unlock_root_source)" || return 2
+    else
+        mapping="$(ds_unlock_expected_mapping)" || return 2
+        source="/dev/mapper/${mapping}"
+    fi
+    case "${root}" in
+        UUID=*)
+            got="$(lsblk -dnpo UUID "${source}" 2>/dev/null)" || got=""
+            got="${got,,}"
+            root="${root#UUID=}"
+            root="${root,,}"
+            ;;
+        LABEL=*)
+            got="$(lsblk -dnpo LABEL "${source}" 2>/dev/null)" || got=""
+            root="${root#LABEL=}"
+            ;;
+        /dev/*)
+            [[ "${root}" != "${source}" ]] || return 0
+            got="$(readlink -m "${source}")"
+            root="$(readlink -m "${root}")"
+            ;;
+        *) return 1 ;;
+    esac
+    [[ -n "${got}" ]] || return 2
+    [[ "${root}" == "${got}" ]]
 }
 
 #===============================================================================
@@ -422,10 +531,11 @@ ds_unlock_inspect() {
             [[ "${match}" -ne 1 ]] || DS_UNLOCK_MISSING+=("a crypttab source that names ${device}")
         fi
     fi
-    # A kernel cannot load the modules another kernel's initramfs holds
-    if release="$(ds_unlock_boot_kernel_release "${image}")" && grep -q 'lib/modules/' <<<"${list}" &&
-        ! grep -qF "lib/modules/${release}/" <<<"${list}"; then
-        DS_UNLOCK_MISSING+=("the modules of the boot kernel (${release})")
+    # A kernel cannot load the modules another kernel's initramfs holds, and without any it cannot reach the disk
+    if release="$(ds_unlock_boot_kernel_release "${image}")"; then
+        grep -qF "lib/modules/${release}/" <<<"${list}" || DS_UNLOCK_MISSING+=("the modules of the boot kernel (${release})")
+    elif ! grep -qE 'lib/modules/[^/]+/.' <<<"${list}"; then
+        DS_UNLOCK_MISSING+=("kernel modules")
     fi
     [[ ${#DS_UNLOCK_MISSING[@]} -eq 0 ]]
 }
@@ -459,7 +569,7 @@ ds_unlock_rebuild_command() {
 # loads, whatever they are called: initramfs images, kernels, device trees, config.txt and cmdline.txt. Listed as
 # root when needed; fails when they cannot be listed
 _dsu_boot_files() {
-    local fw="$1" image="${2:-}" kernel found file
+    local fw="$1" image="${2:-}" kernel cmdline found file
     local -a list=(find "${fw}" -maxdepth 1 -type f "(" -name "initramfs*" -o -name "kernel*.img" -o -name "*.dtb"
         -o -name config.txt -o -name cmdline.txt ")")
     if [[ -r "${fw}" && -x "${fw}" ]]; then
@@ -468,7 +578,8 @@ _dsu_boot_files() {
         found="$(_dsu_root "${list[@]}" </dev/null)" || return 1
     fi
     kernel="$(_dsu_boot_kernel "${fw}")" || kernel=""
-    for file in "${image}" "${kernel}"; do
+    cmdline="$(_dsu_cmdline_file "${fw}")"
+    for file in "${image}" "${kernel}" "${cmdline}"; do
         # shellcheck disable=SC2310  # the answer decides
         if [[ -n "${file}" ]] && _dsu_is_file "${file}"; then
             found+=$'\n'"${file}"
@@ -572,6 +683,14 @@ ds_unlock_update_begin() {
         _dsh_fix "Restore the hook or make it executable (sudo chmod +x <hook>), check with ./pi-audit.sh and run this again"
         return 1
     fi
+    if ! problems="$(ds_unlock_boot_config_problems)"; then
+        while IFS= read -r line; do
+            _dsh_err "${line}"
+        done <<<"${problems}"
+        _dsh_err "Stopped before changing anything: which files the firmware boots cannot be told, so they cannot be protected"
+        _dsh_fix "Use plain boot settings (auto_initramfs=1 or one initramfs line; no include, os_prefix or filtered boot settings)"
+        return 1
+    fi
     if ! fw="$(ds_unlock_firmware_dir)" || ! image="$(ds_unlock_boot_image)"; then
         _dsh_err "Stopped before changing anything: cannot tell which initramfs this machine boots (config.txt on a Raspberry Pi boot partition)"
         return 1
@@ -593,6 +712,13 @@ ds_unlock_update_begin() {
             return 1
             ;;
     esac
+    rc=0
+    ds_unlock_cmdline_selects_root || rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+        _dsh_err "Stopped before changing anything: the kernel command line's root= does not select the encrypted root (or that cannot be told)"
+        _dsh_fix "Set root= in cmdline.txt on the boot partition to the file system of the encrypted root (findmnt -no SOURCE /)"
+        return 1
+    fi
     if ! saved="$(_dsu_save_boot_files "${fw}" "${image}")" || ! DS_UNLOCK_SEEN="$(_dsu_boot_state "${fw}" "${image}")"; then
         _dsh_err "Stopped before changing anything: could not save the boot files under ${DS_UNLOCK_BACKUP_DIR}"
         return 1
@@ -608,10 +734,11 @@ ds_unlock_update_begin() {
     fi
 }
 
-# After a package operation: when the boot files changed, the rebuilt image is inspected as the audit does it, and
-# one that could not unlock the Pi is replaced by the saved files. Returns 1 then
+# After a package operation: when the boot files changed, the rebuilt image, the kernel, the boot settings and the
+# kernel command line are inspected as the audit does it, and ones that could not unlock or boot the Pi are replaced
+# by the saved files. Returns 1 then
 ds_unlock_update_verify() {
-    local mapping="" device="" fw image="" state saved rc=0
+    local mapping="" device="" fw image="" state saved problems="" rc=0
     [[ "${DS_UNLOCK_GUARDED}" == "true" ]] || return 0
     fw="${DS_UNLOCK_FW}"
     if ds_unlock_firmware_dir >/dev/null; then
@@ -620,12 +747,14 @@ ds_unlock_update_verify() {
     state="$(_dsu_boot_state "${fw}" "${image}")" || state=""
     [[ -z "${state}" || "${state}" != "${DS_UNLOCK_SEEN}" ]] || return 0
 
-    _dsh_info "🔐 The boot partition's files changed: inspecting the initramfs and kernel..."
+    _dsh_info "🔐 The boot partition's files changed: inspecting the initramfs, kernel and boot settings..."
     read -r mapping device < <(ds_unlock_root_mapping) || true
     if [[ -z "${mapping}" ]]; then
         mapping="$(ds_unlock_expected_mapping)" || mapping=""
     fi
-    if [[ -n "${image}" ]]; then
+    if ! problems="$(ds_unlock_boot_config_problems)"; then
+        rc=6
+    elif [[ -n "${image}" ]]; then
         ds_unlock_inspect "${image}" "${mapping}" "${device}" || rc=$?
     else
         rc=3
@@ -633,6 +762,10 @@ ds_unlock_update_verify() {
     # shellcheck disable=SC2310  # the answer decides
     if [[ "${rc}" -eq 0 ]] && ! _dsu_boot_kernel_intact "${fw}"; then
         rc=4
+    fi
+    # shellcheck disable=SC2310
+    if [[ "${rc}" -eq 0 ]] && ! ds_unlock_cmdline_selects_root; then
+        rc=5
     fi
     if [[ "${rc}" -eq 0 ]]; then
         DS_UNLOCK_SEEN="${state}"
@@ -651,6 +784,8 @@ ds_unlock_update_verify() {
     case "${rc}" in
         1) _dsh_err "The rebuilt boot image cannot unlock this Pi: it lacks $(ds_unlock_missing_text)" ;;
         4) _dsh_err "The boot partition's kernel is not a copy of any installed kernel (a copy cut short?), so it is not trusted" ;;
+        5) _dsh_err "The kernel command line's root= no longer selects the encrypted root (or that cannot be told)" ;;
+        6) _dsh_err "Which files the firmware boots can no longer be told: ${problems//$'\n'/; }" ;;
         *) _dsh_err "The rebuilt boot image cannot be inspected, so it is not trusted" ;;
     esac
     if _dsu_restore_boot_files "${DS_UNLOCK_SAVED}" "${fw}"; then
@@ -659,21 +794,6 @@ ds_unlock_update_verify() {
         _dsh_err "THE PREVIOUS FILES COULD NOT BE PUT BACK - DO NOT REBOOT until this is fixed"
         _dsh_fix "sudo cp -r ${DS_UNLOCK_SAVED}/. ${fw}/ && sync"
     fi
-    _dsh_fix "Fix what broke it (the hooks, Dropbear's initramfs config, a full boot partition), then rebuild kernel and initramfs together: $(ds_unlock_rebuild_command)"
+    _dsh_fix "Fix what broke it (the hooks, Dropbear's initramfs config, cmdline.txt, a full boot partition), then rebuild kernel and initramfs together: $(ds_unlock_rebuild_command)"
     return 1
-}
-
-# Runs one package operation under the guard. Without an encrypted root it is exactly "$@". Returns its status;
-# exits when the guard stops it, or when the rebuilt image had to be put back
-ds_unlock_guarded() {
-    local rc=0
-    ds_unlock_update_begin || exit 1
-    if [[ "${DS_UNLOCK_GUARDED}" != "true" ]]; then
-        "$@"
-        return
-    fi
-    "$@" || rc=$?
-    ds_unlock_update_verify || exit 1
-    DS_UNLOCK_GUARDED=false
-    return "${rc}"
 }

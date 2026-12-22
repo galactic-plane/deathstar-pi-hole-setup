@@ -329,7 +329,8 @@ fake_findmnt() {
 fake_lsblk() {
     case "$*" in
         "-snlpo NAME,TYPE "*) state_cat lsblk.tree || exit 1 ;;
-        "-dnpo UUID "*) state_cat lsblk.uuid || exit 1 ;;
+        "-dnpo UUID "*) state_cat "lsblk.uuid.${3##*/}" || state_cat lsblk.uuid || exit 1 ;;
+        "-dnpo LABEL "*) state_cat "lsblk.label.${3##*/}" || exit 1 ;;
         "-dnpo PARTUUID "*) state_cat lsblk.partuuid || exit 1 ;;
         *) exit 1 ;;
     esac

@@ -51,16 +51,16 @@ print_success() { echo "OK: $*"; }
 print_warning() { echo "WARN: $*"; }
 print_error() { echo "ERR: $*"; }
 
-# Every call is logged; apt is the stand-in below, anything else runs, marked as run by root. SUDO_FAILS is a
-# glob for calls that fail. ROOT_ONLY is a directory closed to everyone but a command run through sudo, as a boot
-# partition mounted for root only is
+# Every call is logged; apt is the stand-in below, reboot never happens, anything else runs, marked as run by root.
+# SUDO_FAILS is a glob for calls that fail. ROOT_ONLY is a directory closed to everyone but a command run through
+# sudo, as a boot partition mounted for root only is
 sudo() {
     echo "sudo $*" >>"${LOG}"
     # shellcheck disable=SC2053  # a glob on purpose
     [[ -z "${SUDO_FAILS:-}" || "$*" != ${SUDO_FAILS} ]] || return 1
     case "$1" in
         apt | apt-get) fake_apt "${@:2}" ;;
-        ln) return 0 ;;
+        ln | reboot | shutdown | poweroff) return 0 ;;
         *)
             local rc=0
             [[ -z "${ROOT_ONLY:-}" ]] || chmod 755 "${ROOT_ONLY}"
@@ -84,6 +84,10 @@ rebuild_without_dropbear() {
     unlock_image "${FW}/initramfs_2712" dropbear
     echo "kernel rebuilt" >"${FW}/kernel_2712.img"
 }
+rebuild_without_modules() {
+    unlock_image "${FW}/initramfs_2712" tree
+    echo "usr/sbin/newer" >>"${FW}/initramfs_2712"
+}
 
 new_env() {
     rm -rf "${ROOT}" "${FAKE_STATE}" "${HOME}"
@@ -91,6 +95,8 @@ new_env() {
     unlock_layout "${ROOT}" "${FAKE_STATE}"
     cp "${FW}/initramfs_2712" "${T_TMP}/initramfs.orig"
     cp "${FW}/kernel_2712.img" "${T_TMP}/kernel.orig"
+    cp "${FW}/cmdline.txt" "${T_TMP}/cmdline.orig"
+    cp "${FW}/config.txt" "${T_TMP}/config.orig"
     : >"${LOG}"
     APT_DOES="" SUDO_FAILS="" ROOT_ONLY=""
     DS_UNLOCK_GUARDED=false DS_UNLOCK_SAVED=""
@@ -121,9 +127,9 @@ t_eq "and watches nothing" "${DS_UNLOCK_GUARDED}" false
 t_eq "with no output" "$(<"${T_TMP}/out")" ""
 t_eq "and no sudo at all" "$(<"${LOG}")" ""
 t_not "nothing is saved" test -e "${SAVED}"
-ran() { echo "ran $*" >>"${LOG}"; return 7; }
-ds_unlock_guarded ran a b
-t_eq "the guarded command runs as it is and keeps its status" "$? $(<"${LOG}")" "7 ran a b"
+rebuild_without_dropbear
+t_ok "and verify after a rebuild does not look either" verify
+t_eq "still with no sudo" "$(<"${LOG}")" ""
 
 #===============================================================================
 t_section "before a package operation: hooks, the current image and a copy of the boot files"
@@ -294,20 +300,109 @@ begin
 t_ok "the copy a restore would use is kept whatever the other names say" test -f "${DS_UNLOCK_SAVED}/initramfs_2712"
 
 #===============================================================================
-t_section "one guarded command"
+t_section "the image must hold the boot kernel's modules, even when it holds none at all"
 #===============================================================================
 new_env
-rm -f "${ROOT}/etc/initramfs-tools/hooks/tailscale"
-(ds_unlock_guarded ran x >"${T_TMP}/out" 2>&1)
-t_eq "a refused guard stops the script" "$?" 1
-t_not "before the command runs" grep -q '^ran' "${LOG}"
+unlock_image "${FW}/initramfs_2712" tree
+t_not "an image without any module tree stops it" begin
+t_has "naming the kernel" "$(<"${T_TMP}/out")" "already lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
 new_env
-(ds_unlock_guarded rebuild_without_dropbear >"${T_TMP}/out" 2>&1)
-t_eq "a command that breaks the image stops the script" "$?" 1
-t_ok "after the previous files are back" originals_are_back
+begin
+rebuild_without_modules
+t_not "a rebuild without any module tree fails" verify
+t_ok "and is replaced" originals_are_back
 new_env
-ds_unlock_guarded ran y >"${T_TMP}/out" 2>&1
-t_eq "a command that fails without breaking anything keeps its status" "$?" 7
+echo "kern" >"${FW}/kernel_2712.img"
+unlock_image "${FW}/initramfs_2712" tree
+t_not "with a kernel that matches no installed one, some module tree is still needed" begin
+t_has "saying so" "$(<"${T_TMP}/out")" "already lacks kernel modules"
+
+#===============================================================================
+t_section "config.txt that boots other files than the ones checked is refused"
+#===============================================================================
+# config_case <name> <problem> <config.txt line>...
+config_case() {
+    local name="$1" problem="$2"
+    shift 2
+    new_env
+    printf '%s\n' "$@" >>"${FW}/config.txt"
+    t_not "${name}" begin
+    t_has "${name}: says so" "$(<"${T_TMP}/out")" "${problem}"
+    t_not "${name}: before anything is saved" test -e "${SAVED}"
+}
+config_case "an include stops it" "config.txt includes another file" "include extra.txt"
+config_case "so does one in another model's section" "config.txt includes another file" "[pi4]" "include extra.txt"
+config_case "os_prefix stops it" "config.txt sets os_prefix" "os_prefix=next/"
+config_case "a kernel under an undecidable filter" "config.txt sets kernel under a filter that cannot be decided here" \
+    "[0x12345678]" "kernel=other.img"
+config_case "an initramfs for a compute module" "config.txt sets initramfs under a filter that cannot be decided here" \
+    "[cm5]" "initramfs other.img followkernel"
+config_case "two initramfs files" "config.txt loads more than one initramfs file" "initramfs a.img,b.img followkernel"
+new_env
+echo "tryboot_a_b=1" >"${FW}/autoboot.txt"
+t_not "an autoboot.txt that switches partitions stops it" begin
+t_has "saying so" "$(<"${T_TMP}/out")" "autoboot.txt selects the boot partition"
+new_env
+printf '%s\n' "os_prefix=" "# include old.txt" "[pi4]" "kernel=kernel8.img" "[cm4]" "otg_mode=1" "[cm5]" \
+    "dtoverlay=dwc2,dr_mode=host" "[all]" "dtparam=pciex1" >>"${FW}/config.txt"
+t_ok "what a default config.txt has, and other models' settings, pass" begin
+new_env
+begin
+rebuild_good
+echo "os_prefix=next/" >>"${FW}/config.txt"
+t_not "an operation that moves the boot files elsewhere fails" verify
+t_has "saying why" "$(<"${T_TMP}/out")" "can no longer be told: config.txt sets os_prefix"
+t_ok "and config.txt goes back" cmp -s "${FW}/config.txt" "${T_TMP}/config.orig"
+
+#===============================================================================
+t_section "the kernel command line must select the encrypted root"
+#===============================================================================
+# cmdline <root= arguments>
+cmdline() { printf 'console=tty1 %s rootfstype=ext4 rootwait\n' "$1" >"${FW}/cmdline.txt"; }
+FS_UUID="5a5a5a5a-0000-4000-8000-000000000001"
+new_env
+cmdline "root=PARTUUID=0a1b2c3d-02"
+t_not "one naming the raw partition stops it" begin
+t_has "saying so" "$(<"${T_TMP}/out")" "root= does not select the encrypted root"
+new_env
+cmdline "root=/dev/nvme0n1p2"
+t_not "so does the partition's device" begin
+new_env
+cmdline "root=/dev/mapper/cryptroot root=/dev/nvme0n1p2"
+t_not "the last root= wins" begin
+new_env
+cmdline "root=/dev/nvme0n1p2 root=/dev/mapper/cryptroot"
+t_ok "whichever way round" begin
+new_env
+echo "${FS_UUID}" >"${FAKE_STATE}/lsblk.uuid.cryptroot"
+cmdline "root=UUID=${FS_UUID^^}"
+t_ok "the root file system's UUID passes" begin
+new_env
+echo "${FS_UUID}" >"${FAKE_STATE}/lsblk.uuid.cryptroot"
+cmdline "root=UUID=${UNLOCK_UUID}"
+t_not "the LUKS container's UUID does not" begin
+new_env
+echo rootfs >"${FAKE_STATE}/lsblk.label.cryptroot"
+cmdline "root=LABEL=rootfs"
+t_ok "the file system's label passes" begin
+new_env
+printf 'console=tty1 root=/dev/mapper/cryptroot\nroot=/dev/nvme0n1p2\n' >"${FW}/cmdline.txt"
+t_ok "only the first line counts, as the firmware reads it" begin
+new_env
+echo "cmdline=cmdline-next.txt" >>"${FW}/config.txt"
+printf 'root=/dev/nvme0n1p2\n' >"${FW}/cmdline-next.txt"
+t_not "the file config.txt names is the one read" begin
+printf 'root=/dev/mapper/cryptroot\n' >"${FW}/cmdline-next.txt"
+t_ok "and when it is right, it is saved" begin
+t_ok "with the other boot files" cmp -s "${DS_UNLOCK_SAVED}/cmdline-next.txt" "${FW}/cmdline-next.txt"
+new_env
+begin
+rebuild_good
+cmdline "root=PARTUUID=0a1b2c3d-02"
+t_not "an operation that points root= at the partition fails" verify
+t_has "saying why" "$(<"${T_TMP}/out")" "root= no longer selects the encrypted root"
+t_ok "and the previous command line is back" cmp -s "${FW}/cmdline.txt" "${T_TMP}/cmdline.orig"
+t_eq "without the broken set becoming the rollback" "$(find "${SAVED}" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" 1
 
 #===============================================================================
 t_section "update.sh: the whole run"
@@ -412,13 +507,13 @@ setup_step() {
 }
 new_env
 rm -f "${ROOT}/etc/initramfs-tools/hooks/tailscale"
-setup_step install_system_updates
-t_eq "a missing hook stops setup" "${SETUP_RC}" 1
-t_not "before the upgrade" grep -q '^sudo apt upgrade' "${LOG}"
+begin
+t_eq "a missing hook refuses the guard" "${DS_UNLOCK_GUARDED}" false
 new_env
+begin
 APT_DOES=rebuild_without_dropbear
 setup_step install_system_updates
-t_eq "an upgrade that breaks the image stops setup" "${SETUP_RC}" 1
+t_eq "an upgrade that breaks the image stops setup at once" "${SETUP_RC}" 1
 t_ok "with the previous files back" originals_are_back
 t_not "and the step is not recorded" grep -q '^state SYSTEM_UPDATE' "${LOG}"
 plain_env
@@ -431,6 +526,125 @@ t_has "and the reason is given" "$(<"${T_TMP}/setup.out")" "autoremove is left t
 plain_env
 setup_step cleanup_installation
 t_ok "unencrypted: autoremove as before" grep -q '^sudo apt autoremove -y' "${LOG}"
+
+#===============================================================================
+t_section "setup.sh: every later package step is guarded, and checked at every exit and reboot"
+#===============================================================================
+# setup_functions <name>...: the named functions of setup.sh, as they are
+setup_functions() {
+    local name script=""
+    for name in start_unlock_guard finish_unlock_guard safe_reboot "$@"; do
+        script+="/^${name}() {/,/^}/p;"
+    done
+    sed -n "${script}" "${T_PI}/setup.sh"
+}
+# run_setup: setup.sh's main; the phases are stand-ins that log their name. BREAKS and FAILS name the one that
+# rebuilds an image that cannot unlock, or fails; REBOOTS=true asks for the reboot between the phases
+run_setup() {
+    (
+        set -e
+        set -o pipefail
+        # shellcheck disable=SC1090
+        source <(setup_functions main install_system_updates perform_reboot)
+        phase() {
+            echo "phase $1" >>"${LOG}"
+            [[ "${BREAKS:-}" != "$1" ]] || rebuild_without_dropbear
+            [[ "${FAILS:-}" != "$1" ]]
+        }
+        for name in install_core_packages install_fastfetch install_docker verify_docker configure_docker_log_defaults \
+            install_ansible verify_ansible apply_pi5_optimizations configure_rpi_connect_for_console change_hostname \
+            clone_internet_pi install_ansible_collections collect_user_preferences generate_ansible_config \
+            run_ansible_playbook deploy_containers secure_service_stacks install_security_stack install_padd \
+            verify_installation offer_autologin_removal setup_tailscale cleanup_installation show_completion_summary; do
+            eval "${name}() { phase ${name}; }"
+        done
+        harden_pi_security() { phase harden_pi_security; : >"${T_TMP}/hardened"; }
+        is_state_complete() { [[ "$1" == "HARDENING" && -e "${T_TMP}/hardened" ]]; }
+        check_reboot_required() { [[ "${REBOOTS:-}" == "true" ]]; }
+        init_logging() { trap 'log_cleanup' EXIT; }
+        log_cleanup() { echo "log closed" >>"${LOG}"; }
+        set_state() { :; }
+        get_current_state() { :; }
+        print_header() { :; }
+        print_step() { :; }
+        wait_for_internet() { :; }
+        show_prominent_reboot_message() { :; }
+        sleep() { :; }
+        DRY_RUN=0 STATE_FILE="${T_TMP}/setup.state"
+        rm -f "${T_TMP}/hardened"
+        main
+    ) >"${T_TMP}/setup.out" 2>&1
+    SETUP_RC=$?
+}
+BREAKS="" FAILS="" REBOOTS=""
+plain_env
+run_setup
+t_eq "unencrypted: setup completes" "${SETUP_RC}" 0
+t_eq "with the same calls as root as before" "$(grep '^sudo' "${LOG}")" $'sudo apt update\nsudo apt upgrade -y'
+t_not "and nothing is saved" test -e "${SAVED}"
+new_env
+run_setup
+t_eq "encrypted: setup completes" "${SETUP_RC}" 0
+t_has "after checking the unlock before the first package step" "$(<"${T_TMP}/setup.out")" "The boot image can unlock this Pi"
+new_env
+rm -f "${ROOT}/etc/initramfs-tools/hooks/tailscale"
+run_setup
+t_eq "a missing hook: setup stops" "${SETUP_RC}" 1
+t_not "before any step" grep -qE '^(phase|sudo apt)' "${LOG}"
+new_env
+BREAKS=install_core_packages
+run_setup
+t_eq "a later package step that breaks the image: setup fails" "${SETUP_RC}" 1
+t_ok "with the previous files back" originals_are_back
+t_has "saying why" "$(<"${T_TMP}/setup.out")" "it lacks Dropbear"
+new_env
+BREAKS=install_ansible FAILS=install_ansible
+run_setup
+t_ok "a step that breaks it and fails: setup fails" test "${SETUP_RC}" -ne 0
+t_ok "and the files are still put back" originals_are_back
+t_has "with the log closed" "$(<"${LOG}")" "log closed"
+new_env
+BREAKS=apply_pi5_optimizations FAILS="" REBOOTS=true
+run_setup
+t_not "no reboot into an image that cannot unlock" grep -q '^sudo reboot' "${LOG}"
+t_ok "the previous files are back" originals_are_back
+new_env
+BREAKS=""
+run_setup
+t_ok "a reboot with a good image goes ahead" grep -q '^sudo reboot' "${LOG}"
+REBOOTS=""
+
+# run_playbook: run_ansible_playbook after the guard, with a playbook that does PLAYBOOK_DOES and then fails
+run_playbook() {
+    (
+        set -e
+        # shellcheck disable=SC1090
+        source <(setup_functions run_ansible_playbook)
+        log_cleanup() { :; }
+        is_state_complete() { return 1; }
+        set_state() { :; }
+        print_step() { :; }
+        ds_playbook_guard() { :; }
+        ds_security_override_pause() { :; }
+        resume_security_override() { :; }
+        show_prominent_reboot_message() { :; }
+        sleep() { :; }
+        ansible-playbook() { [[ -z "${PLAYBOOK_DOES:-}" ]] || "${PLAYBOOK_DOES}"; return 2; }
+        DS_INTERNET_PI_DIR="${HOME}"
+        start_unlock_guard
+        run_ansible_playbook
+    ) >"${T_TMP}/setup.out" 2>&1
+}
+new_env
+PLAYBOOK_DOES=rebuild_without_dropbear
+run_playbook
+t_has "a failed playbook that broke the image is caught before the reboot" "$(<"${T_TMP}/setup.out")" "it lacks Dropbear"
+t_not "which does not happen" grep -q '^sudo reboot' "${LOG}"
+new_env
+PLAYBOOK_DOES=""
+run_playbook
+t_ok "a failed playbook that left the image alone reboots as before" grep -q '^sudo reboot' "${LOG}"
+t_eq "every reboot of setup.sh goes through the guard" "$(grep -cE '^[[:space:]]*(sudo )?reboot([[:space:]]|$)' "${T_PI}/setup.sh")" 1
 
 #===============================================================================
 t_section "Ansible is installed at the pinned version only"

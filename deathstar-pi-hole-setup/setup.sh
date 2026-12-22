@@ -141,6 +141,33 @@ fi
 # shellcheck disable=SC2034  # read by lib/boot_unlock.sh
 DS_UNLOCK_AS_ROOT=(sudo)
 
+# On an encrypted root any package step of this run can rebuild the initramfs: the remote unlock is checked and the
+# boot files saved before the first one, and what was rebuilt is checked before any reboot and whenever setup ends
+start_unlock_guard() {
+    # shellcheck disable=SC2310  # it says why it refuses
+    ds_unlock_update_begin || exit 1
+    # shellcheck disable=SC2154  # DS_UNLOCK_GUARDED is set by lib/boot_unlock.sh
+    if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
+        trap 'finish_unlock_guard' EXIT
+    fi
+}
+
+# The EXIT trap of a guarded run, a failed step included: check the boot files, then close the log as log_init meant to
+finish_unlock_guard() {
+    local status=$?
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || status=1
+    log_cleanup
+    exit "${status}"
+}
+
+# Every reboot of setup goes through here: not before the boot files can unlock the Pi
+safe_reboot() {
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
+    sudo reboot
+}
+
 # Set default values if config_loader.sh didn't set them
 : "${DS_STATE_FILE:=${HOME}/.deathstar_setup_state}"
 : "${DS_CONFIG_FILE:=${HOME}/.deathstar_config}"
@@ -557,8 +584,10 @@ install_system_updates() {
     wait_for_internet
     
     sudo apt update
-    # On an encrypted root the upgrade may rebuild the initramfs: it runs under the unlock guard
-    ds_unlock_guarded sudo apt upgrade -y
+    sudo apt upgrade -y
+    # Fail here, not at the end, if the upgrade left a boot image that cannot unlock the Pi
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
     
     set_state "SYSTEM_UPDATE"
     print_success "System updates completed"
@@ -1401,7 +1430,7 @@ perform_reboot() {
     show_prominent_reboot_message
     
     sleep 10
-    sudo reboot
+    safe_reboot
 }
 
 # Function to display a prominent reboot instruction message
@@ -1834,7 +1863,7 @@ run_ansible_playbook() {
             print_status "This is normal during initial setup - some services may need a reboot to initialize properly"
             show_prominent_reboot_message
             sleep 5
-            sudo reboot
+            safe_reboot
         fi
     else
         # Fallback to system ansible-playbook
@@ -1849,7 +1878,7 @@ run_ansible_playbook() {
             print_status "This is normal during initial setup - some services may need a reboot to initialize properly"
             show_prominent_reboot_message
             sleep 5
-            sudo reboot
+            safe_reboot
         fi
     fi
 }
@@ -2231,10 +2260,9 @@ harden_pi_security() {
     fi
     
     print_status "[*] Updating package lists..."
-    local upgrade_guard=""
-    [[ "${DRY_RUN}" == "1" ]] || upgrade_guard="ds_unlock_guarded"
-    # shellcheck disable=SC2086  # an empty guard expands to nothing; SUDO is split on purpose
-    ${SUDO} apt-get update -y && ${upgrade_guard} ${SUDO} apt-get upgrade -y
+    ${SUDO} apt-get update -y && ${SUDO} apt-get upgrade -y
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
     
     print_status "[*] Installing security essentials..."
     ${SUDO} apt-get install -y unattended-upgrades apt-listchanges fail2ban ufw curl wget vim
@@ -2754,7 +2782,7 @@ console.print(panel)
         if [[ "${FINAL_REBOOT^^}" == "Y" ]]; then
             print_success "🚀 Rebooting system to activate all security settings..."
             sleep 5
-            sudo reboot
+            safe_reboot
         else
             print_warning "⚠️  Manual reboot recommended to ensure all security settings are active"
             echo -e "${YELLOW}Run 'sudo reboot' when ready${NC}"
@@ -2779,6 +2807,8 @@ main() {
         print_status "Everything else still really runs: packages, Docker, the hostname, the playbook, the containers, PADD and the cleanup"
         print_status "In a preview nothing is recorded in ${STATE_FILE}, so a real run afterwards starts from the same place as this one"
     fi
+    start_unlock_guard
+
     # Phase 1: System preparation and dependency installation
     if ! is_state_complete "SYSTEM_UPDATE"; then
         install_system_updates

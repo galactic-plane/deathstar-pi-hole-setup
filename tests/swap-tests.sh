@@ -80,7 +80,8 @@ _dss_pihole_ask() {
 }
 
 # unbound-checkconf in the image: CHECKCONF_RC=1 makes it reject the settings. COMPOSE_CHECKCONF_RC=1 rejects them
-# only in "compose run" (told apart by --no-deps), which is the one that sees the mounts of the service definition
+# only in "compose run" (told apart by --no-deps), which is the one that sees the mounts of the service definition;
+# 125 and above is Docker failing to run it at all
 fake_checkconf() {
     local rc="${CHECKCONF_RC:-0}"
     echo "checkconf-called" >>"${LOG}"
@@ -89,6 +90,10 @@ fake_checkconf() {
         return 0
     fi
     [[ " $* " == *" --no-deps "* && -n "${COMPOSE_CHECKCONF_RC:-}" ]] && rc="${COMPOSE_CHECKCONF_RC}"
+    if [[ "${rc}" -ge 125 ]]; then
+        echo "docker: Error response from daemon: it could not be run" >&2
+        return "${rc}"
+    fi
     if [[ "${rc}" == 0 ]]; then
         echo "unbound-checkconf: no errors in /etc/unbound/unbound.conf"
         return 0
@@ -233,17 +238,21 @@ fake_inspect() {
 # Without Compose installed, "docker compose config" is answered from the base file alone:
 # its services, their images and ntopng's build section (when the base file has one)
 fake_compose_config() {
+    local svc image
     case "$*" in
         *" -q"*) return 0 ;;
         *"--services"*) _dsm_list_images docker-compose.yml | cut -f1 ;;
         *)
             printf 'services:\n'
-            _dsm_list_images docker-compose.yml | awk -F'\t' -v built="$(awk '
-                /^  ntopng:/ { on = 1; next }
-                /^  [A-Za-z0-9_.-]+:/ { on = 0 }
-                on && /^    build:/ { print "yes" }' docker-compose.yml)" '
-                { printf "  %s:\n    image: %s\n", $1, $2 }
-                $1 == "ntopng" && built == "yes" { printf "    build:\n      context: ./ntopng\n" }'
+            _dsm_list_images docker-compose.yml | while IFS=$'\t' read -r svc image _; do
+                printf '  %s:\n    image: %s\n' "${svc}" "${image}"
+                [[ "${svc}" != "ntopng" ]] || awk '
+                    /^  ntopng:/ { on = 1; next }
+                    /^  [A-Za-z0-9_.-]+:/ { on = 0 }
+                    on && /^    build:/ { build = 1; print; next }
+                    build && /^      / { print; next }
+                    { build = 0 }' docker-compose.yml
+            done
             ;;
     esac
 }
@@ -277,7 +286,19 @@ _dsh_docker() {
             case "$1" in
                 ps) [[ -f "${ST}/cid" ]] && cat "${ST}/cid" ;;
                 up) fake_up "$@" ;;
-                run) fake_checkconf "$@" ;;
+                run)
+                    # STATIC_IP: the definition gives Unbound an address that the running one holds
+                    if [[ -n "${STATIC_IP:-}" ]]; then
+                        echo "Error response from daemon: failed to set up container networking: Address already in use" >&2
+                        return 1
+                    fi
+                    fake_checkconf "$@"
+                    ;;
+                --project-directory)
+                    # the retry: --project-directory <dir> -f <resolved> -f <no network> run ...
+                    cat "$6" >>"${LOG}"
+                    fake_checkconf "$@"
+                    ;;
                 build) [[ -z "${BUILD_FAIL:-}" ]] ;;
                 *) return 0 ;;
             esac
@@ -335,7 +356,7 @@ setup_home() {
         echo "${running}" >"${ST}/image"
     fi
     unset ASK_NEW ASK_OLD PULL_FAIL CHECKCONF_RC UP_FAIL_AT HEALTH_NEW_BAD STARTED_AT PIHOLE_MODE PIHOLE_DNS_RC PIHOLE_UPSTREAMS
-    unset COMPOSE_CHECKCONF_RC BUILD_FAIL
+    unset COMPOSE_CHECKCONF_RC BUILD_FAIL STATIC_IP
     DS_UNBOUND_SWAP="none"
     DS_SECURITY_PROBLEMS=()
 }
@@ -553,6 +574,45 @@ t_not "nothing is recreated" logged '^docker compose up'
 t_eq "the old resolver is still the one running" "$(cat "${ST}/image")" "${OLD_IMG}"
 t_has "the problem is recorded" "${DS_SECURITY_PROBLEMS[*]}" "the service's own mounts"
 unset COMPOSE_CHECKCONF_RC
+
+# PR #6 review: when Compose could not run the check, a pass by the host's own unbound-checkconf let the swap go on
+t_section "the new definition cannot be checked: put back, whatever this host says"
+setup_home monitoring-old.yml "${OLD_IMG}" s3c
+cp "${DIR}/docker-compose.yml" "${WORK}/s3c.orig"
+export COMPOSE_CHECKCONF_RC=125
+# this host's unbound-checkconf accepts the settings
+unbound-checkconf() {
+    if [[ "$1" == "-o" ]]; then echo 5335; else echo "unbound-checkconf: no errors in $1"; fi
+}
+run_swap "${WORK}/s3c.out"
+t_eq "returns 1" "${RC}" 1
+t_eq "swap is blocked" "${DS_UNBOUND_SWAP}" blocked
+t_ok "the definition is put back byte for byte" cmp -s "${WORK}/s3c.orig" "${DIR}/docker-compose.yml"
+t_not "nothing is recreated" logged '^docker compose up'
+t_eq "the old resolver is still the one running" "$(cat "${ST}/image")" "${OLD_IMG}"
+setup_home monitoring-current.yml "${NEW_IMG}" s3d
+install_current_config
+export STARTED_AT="2020-01-01T00:00:00Z" COMPOSE_CHECKCONF_RC=125
+ds_update_monitoring_stack >"${WORK}/s3d.out" 2>&1
+t_not "an update does not recreate Unbound over settings it could not check" logged 'force-recreate'
+t_has "and says they were not checked, not that they are wrong" "${DS_SECURITY_PROBLEMS[*]}" "unbound config not checked"
+unset -f unbound-checkconf
+unset COMPOSE_CHECKCONF_RC STARTED_AT
+
+t_section "a static address the running Unbound holds: the same definition is checked without a network"
+setup_home monitoring-current.yml "${NEW_IMG}" s3e
+install_current_config
+export STARTED_AT="2020-01-01T00:00:00Z" STATIC_IP=1
+ds_update_monitoring_stack >"${WORK}/s3e.out" 2>&1
+t_ok "the retry runs the resolved definition without any network" logged '^    network_mode: none'
+t_ok "it passes, so the edited settings are applied" logged '^docker compose up .*--force-recreate.*unbound'
+t_lacks "and nothing is reported" "${DS_SECURITY_PROBLEMS[*]}" "unbound"
+setup_home monitoring-current.yml "${NEW_IMG}" s3f
+install_current_config
+export STARTED_AT="2020-01-01T00:00:00Z" STATIC_IP=1 CHECKCONF_RC=1
+ds_update_monitoring_stack >"${WORK}/s3f.out" 2>&1
+t_has "bad settings are still found bad there" "${DS_SECURITY_PROBLEMS[*]}" "unbound config invalid"
+unset CHECKCONF_RC STARTED_AT STATIC_IP
 
 t_section "the pull fails: blocked before any check"
 setup_home monitoring-old.yml "${OLD_IMG}" s4
@@ -838,6 +898,28 @@ done
 cp "${FIX}/internet-pi-fresh.yml" "${DIR}/docker-compose.yml"
 guard_without_compose
 t_eq "internet-pi's own base is still readable without Compose: allowed" "${GUARD_RC}" 0
+
+# PR #6 review: grep's "cannot read" (2) was answered like "only comments" (1), and the playbook ran over the file
+t_section "a base that cannot be read is refused, not taken for an empty one"
+setup_home internet-pi-fresh.yml none f3
+(
+    grep() {
+        [[ "$1" != "-qvE" ]] || return 2
+        command grep "$@"
+    }
+    guard
+    echo "${GUARD_RC}" >"${WORK}/guard.rc"
+)
+t_eq "a read error: refused" "$(<"${WORK}/guard.rc")" 1
+t_has "saying it cannot be read" "$(<"${WORK}/guard.out")" "cannot be read, so whether it defines security services by hand is unknown"
+rm -f "${DIR}/docker-compose.yml"
+mkdir "${DIR}/docker-compose.yml"
+guard
+t_eq "something other than a file at its path: refused" "${GUARD_RC}" 1
+rm -rf "${DIR}/docker-compose.yml"
+printf '# nothing yet\n\n' >"${DIR}/docker-compose.yml"
+guard
+t_eq "only comments and blank lines: allowed, as before" "${GUARD_RC}" 0
 
 if [[ "${HAVE_COMPOSE}" != "1" ]]; then
     t_skip "a stock base with the generated override, and the playbook simulations" "docker compose is not installed (they need the merged project)"
@@ -1298,6 +1380,23 @@ if [[ "${HAVE_COMPOSE}" == "1" ]]; then
 else
     t_skip "a changed build definition is noticed" "docker compose is not installed"
 fi
+
+# PR #6 review: only ./ntopng was read, so a definition built from elsewhere was never built again
+t_section "ntopng built from another context or Dockerfile is built on every update"
+n=0
+for change in 's#context: ./ntopng$#context: ./ntopng-custom#' 's#dockerfile: Dockerfile$#dockerfile: Dockerfile.custom#'; do
+    n=$((n + 1))
+    setup_home monitoring-current.yml "${NEW_IMG}" "nc${n}"
+    install_current_config
+    mkdir -p "${DIR}/ntopng-custom"
+    printf 'FROM debian:trixie-slim\n' >"${DIR}/ntopng-custom/Dockerfile"
+    printf 'FROM debian:trixie-slim\n' >"${DIR}/ntopng/Dockerfile.custom"
+    sed -i "/^  ntopng:/,/^    image:/${change}" "${DIR}/docker-compose.yml"
+    run_update "nc${n}.1"
+    run_update "nc${n}.2"
+    t_eq "built again: ${change}" "$(ntopng_builds)" 1
+    t_ok "and the run says why" grep -q 'not built from the shipped ./ntopng definition' "${WORK}/nc${n}.2.out"
+done
 
 #===============================================================================
 t_section "pruning keeps the image a rollback needs"

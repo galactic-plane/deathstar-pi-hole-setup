@@ -473,15 +473,40 @@ print(",".join(sorted({k.get("kdf", {}).get("type", "?") for k in keys})) or "?"
 '
 
 # The keys of an authorized_keys file (stdin). Prints "<keys> <unrestricted>": a key is restricted
-# when its options hold both command= and a from= that does not admit every address. The options end
-# at the first blank outside quotes, and are split at commas outside quotes.
+# when its options hold command= and a from= that restricts the source. from= is a list of patterns:
+# a source matches when one that is not negated matches it and no negated one does. It restricts
+# nothing when a pattern admits (nearly) every address: only wildcards, or a network wider than /8
+# (IPv4) or /7 (IPv6). The options end at the first blank outside quotes, and are split at commas
+# outside quotes.
 # shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
 AUTHORIZED_KEYS_AWK='
-function option(o,   name) {
+function restricts(list,   n, i, p, bits, parts, positive) {
+    n = split(list, parts, ",")
+    for (i = 1; i <= n; i++) {
+        p = parts[i]
+        gsub(/[ \t]/, "", p)
+        if (p == "" || p ~ /^!/) continue
+        if (p ~ /^[*?.:]*\*[*?.:]*$/) return 0
+        if (p ~ /\/[0-9]+$/) {
+            bits = p
+            sub(/^.*\//, "", bits)
+            if (bits + 0 < (index(p, ":") ? 7 : 8)) return 0
+        }
+        positive = 1
+    }
+    return positive
+}
+function option(o,   name, value) {
     name = tolower(o)
     sub(/=.*/, "", name)
     if (name == "command") forced = 1
-    if (name == "from" && o !~ /="(\*|0\.0\.0\.0\/0|::\/0)"$/) source = 1
+    if (name == "from") {
+        value = o
+        sub(/^[^=]*=/, "", value)
+        gsub(/^"|"$/, "", value)
+        if (restricts(value)) source = 1
+        else anywhere = 1
+    }
 }
 /^[[:space:]]*(#|$)/ { next }
 {
@@ -489,7 +514,7 @@ function option(o,   name) {
     sub(/^[[:space:]]+/, "", line)
     total++
     if (line ~ /^(ssh-|ecdsa-sha2-|sk-)/) { bad++; next }
-    quoted = 0; forced = 0; source = 0; word = ""
+    quoted = 0; forced = 0; source = 0; anywhere = 0; word = ""
     for (i = 1; i <= length(line); i++) {
         c = substr(line, i, 1)
         if (quoted && c == "\\") { word = word c substr(line, ++i, 1); continue }
@@ -503,7 +528,7 @@ function option(o,   name) {
         word = word c
     }
     if (word != "") option(word)
-    if (!(forced && source)) bad++
+    if (!(forced && source) || anywhere) bad++
 }
 END { print total + 0, bad + 0 }
 '
@@ -2544,6 +2569,32 @@ check_unlock_image() {
     fi
 }
 
+# Settings this cannot follow would have the checks below look at files the firmware does not load
+check_boot_settings() {
+    local problems line
+    problems=$(ds_unlock_boot_config_problems) && return 0
+    while IFS= read -r line; do
+        fail "${line}: which files the firmware boots cannot be told, so the boot image and command line were not checked"
+    done <<<"${problems}"
+    fix "Use plain boot settings on the boot partition (auto_initramfs=1 or one initramfs line; no include, os_prefix or filtered boot settings)"
+    return 1
+}
+
+# The next boot must reach the encrypted root through the kernel command line
+check_unlock_cmdline() {
+    local rc=0
+    ds_unlock_firmware_dir >/dev/null || return 0
+    ds_unlock_cmdline_selects_root || rc=$?
+    case "${rc}" in
+        0) pass "The kernel command line's root= selects the encrypted root" ;;
+        1)
+            fail "The kernel command line's root= does not select the encrypted root: the next boot would not find it"
+            fix "Do not reboot yet. Set root= in cmdline.txt on the boot partition to the file system of the encrypted root (findmnt -no SOURCE /)"
+            ;;
+        *) note "Could not tell whether the kernel command line's root= selects the encrypted root" ;;
+    esac
+}
+
 # A network-first order left from a maintenance window boots whatever a server on the LAN offers
 check_boot_order() {
     local out value model
@@ -2645,7 +2696,10 @@ check_encryption() {
         fix "Check how the Pi booted: findmnt /, /etc/crypttab and cmdline.txt on the boot partition"
     fi
     check_unlock_hooks
-    check_unlock_image "${mapping}" "${device}"
+    if check_boot_settings; then
+        check_unlock_image "${mapping}" "${device}"
+        check_unlock_cmdline
+    fi
     check_boot_order
     check_backup_user
 }

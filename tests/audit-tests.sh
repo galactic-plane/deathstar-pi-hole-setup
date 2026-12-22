@@ -1201,7 +1201,8 @@ t_has "the image" "${OUT}" "[PASS] The boot image initramfs_2712 holds Dropbear,
 t_has "the boot order" "${OUT}" "[PASS] EEPROM BOOT_ORDER is 0xf146: NVMe first"
 t_has "the backup account is locked" "${OUT}" "[PASS] pi-backup is locked"
 t_has "and its key restricted" "${OUT}" "[PASS] pi-backup's 1 authorized key(s) carry a forced command and a source restriction"
-counts "healthy" 10 0 0
+t_has "the command line" "${OUT}" "[PASS] The kernel command line's root= selects the encrypted root"
+counts "healthy" 11 0 0
 t_lacks "no key material is printed" "${OUT}" "AAAAFAKE"
 t_lacks "nor a key's comment" "${OUT}" "owner-"
 t_lacks "nor the LUKS UUID" "${OUT}" "${UNLOCK_UUID}"
@@ -1291,6 +1292,10 @@ for part in "dropbear:Dropbear" "tailscaled:the Tailscale daemon" "state:the Tai
     t_has "an image without ${part#*:} fails" "${OUT}" "[FAIL] The boot image initramfs_2712 lacks ${part#*:}"
 done
 encrypted
+unlock_image "${FW}/initramfs_2712" tree
+run check_encryption
+t_has "an image with no module tree at all fails" "${OUT}" "[FAIL] The boot image initramfs_2712 lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
+encrypted
 UNLOCK_IMAGE_SOURCE="UUID=deadbeef-0000-0000-0000-000000000000" unlock_image "${FW}/initramfs_2712"
 run check_encryption
 t_has "an image that unlocks another device fails" "${OUT}" "lacks a crypttab source that names /dev/nvme0n1p2"
@@ -1307,6 +1312,27 @@ echo "kern" >"${FW}/kernel_2712.img"
 run check_encryption
 t_has "a kernel that is no copy of an installed one is a warning" "${OUT}" "[WARN] kernel_2712.img on the boot partition is not a copy of any installed kernel"
 t_eq "and nothing fails" "${FAIL_COUNT}" 0
+
+#===============================================================================
+t_section "disk encryption: boot settings that load other files, and the kernel command line"
+#===============================================================================
+for line in "include extra.txt:config.txt includes another file" "os_prefix=next/:config.txt sets os_prefix"; do
+    encrypted
+    echo "${line%%:*}" >>"${FW}/config.txt"
+    run check_encryption
+    t_has "${line%%:*} fails" "${OUT}" "[FAIL] ${line#*:}: which files the firmware boots cannot be told"
+    t_lacks "${line%%:*}: no image is certified" "${OUT}" "[PASS] The boot image"
+    t_eq "${line%%:*}: one failure" "${FAIL_COUNT}" 1
+done
+encrypted
+printf '[pi4]\nkernel=kernel8.img\n[all]\n' >>"${FW}/config.txt"
+run check_encryption
+t_has "another model's settings do not count" "${OUT}" "[PASS] The boot image initramfs_2712"
+encrypted
+printf 'console=tty1 root=PARTUUID=0a1b2c3d-02 rootwait\n' >"${FW}/cmdline.txt"
+run check_encryption
+t_has "a command line naming the raw partition fails" "${OUT}" "[FAIL] The kernel command line's root= does not select the encrypted root"
+t_eq "and it is the only failure" "${FAIL_COUNT}" 1
 
 #===============================================================================
 t_section "disk encryption: the EEPROM boot order"
@@ -1370,6 +1396,13 @@ key_case "a plain key fails" "${unrestricted}" 'ssh-ed25519 AAAAFAKE backup-host
 key_case "no from= fails" "${unrestricted}" 'command="/usr/local/bin/backup-read" ssh-ed25519 AAAAFAKE backup-host'
 key_case "no command= fails" "${unrestricted}" 'from="192.0.2.10" ssh-ed25519 AAAAFAKE backup-host'
 key_case "from=\"*\" restricts nothing" "${unrestricted}" 'command="/bin/true",from="*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "nor does every address" "${unrestricted}" 'command="/bin/true",from="0.0.0.0/0,::/0" ssh-ed25519 AAAAFAKE backup-host'
+key_case "an allow-all pattern opens a list" "${unrestricted}" 'command="/bin/true",from="192.0.2.10,*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "so does a wildcard-only address" "${unrestricted}" 'command="/bin/true",from="*.*.*.*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "or half of the internet" "${unrestricted}" 'command="/bin/true",from="0.0.0.0/1" ssh-ed25519 AAAAFAKE backup-host'
+key_case "only exceptions restrict nothing" "${unrestricted}" 'command="/bin/true",from="!192.0.2.1" ssh-ed25519 AAAAFAKE backup-host'
+key_case "exceptions to real networks are fine" "[PASS] pi-backup's 1 authorized key(s)" \
+    'command="/bin/true",from="!192.0.2.1,192.0.2.0/24,10.0.0.0/8" ssh-ed25519 AAAAFAKE backup-host'
 key_case "options inside a quoted command do not count" "${unrestricted}" 'command="x from=y",no-pty ssh-ed25519 AAAAFAKE backup-host'
 key_case "quoted blanks and commas are part of the command" "[PASS] pi-backup's 1 authorized key(s)" \
     'command="rsync --server -logDtpr . /, x",from="192.0.2.10,198.51.100.0/24" ssh-ed25519 AAAAFAKE backup-host'

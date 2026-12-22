@@ -23,8 +23,8 @@ UNLOCK_FAKES=(findmnt lsblk cryptsetup lsinitramfs unmkinitramfs uname rpi-eepro
 
 # unlock_image <file> [part to leave out]...: a stand-in initramfs, the paths lsinitramfs lists and "#file <path>
 # <line>" lines that unmkinitramfs turns into files. Parts: dropbear tailscaled state cryptsetup keys-file
-# (no authorized_keys) keys (an empty one) crypttab, and modules (those of another kernel instead).
-# UNLOCK_IMAGE_SOURCE is the source in the image's crypttab
+# (no authorized_keys) keys (an empty one) crypttab, modules (those of another kernel instead) and tree (no
+# module tree at all). UNLOCK_IMAGE_SOURCE is the source in the image's crypttab
 unlock_image() {
     local file="$1" omit keys="root-Abc123/.ssh/authorized_keys" release="${UNLOCK_KERNEL}"
     shift
@@ -37,7 +37,7 @@ unlock_image() {
         [[ "${omit}" == *" tailscaled "* ]] || echo "usr/sbin/tailscaled"
         [[ "${omit}" == *" state "* ]] || echo "var/lib/tailscale/tailscaled.state"
         [[ "${omit}" == *" cryptsetup "* ]] || echo "usr/sbin/cryptsetup"
-        echo "usr/lib/modules/${release}/kernel/drivers/md/dm-crypt.ko.xz"
+        [[ "${omit}" == *" tree "* ]] || echo "usr/lib/modules/${release}/kernel/drivers/md/dm-crypt.ko.xz"
         if [[ "${omit}" != *" keys-file "* ]]; then
             echo "${keys}"
             echo "#file ${keys} # the owner's keys"
