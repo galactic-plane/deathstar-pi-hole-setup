@@ -595,4 +595,126 @@ t_eq "with both jobs" "$(cron_jobs)" 2
 t_has "and reports the update's failure" "${out}" "ATTENTION: Internet Monitoring: the update said so"
 t_has "and returns its status" "${out}" "RC=1"
 
+#===============================================================================
+t_section "the rotation itself: what runs inside the container"
+#===============================================================================
+# PR #5 review: the suite installed and scheduled the script but never ran it. docker is a stand-in that runs the
+# in-container part with a scratch directory for /var/log/suricata; suricatasc answers ROT_REPLY, and ROT_PRELUDE
+# can put a failing mv or gzip in front of it
+export ROT_DIR="${T_TMP}/rot"
+docker() {
+    case "$*" in
+        "compose ps --status running --services") echo suricata ;;
+        "compose exec -T suricata sh -s -- "*)
+            shift 7
+            { printf '%s\n' "${ROT_PRELUDE:-}"; sed "s#cd /var/log/suricata#cd '${ROT_DIR}/log'#"; } | sh -s -- "$@"
+            ;;
+        *) return 1 ;;
+    esac
+}
+export -f docker
+printf '%s\n' '#!/bin/bash' 'printf "{\"return\": \"%s\"}\n" "${ROT_REPLY:-OK}"' >"${T_TMP}/bin/suricatasc"
+chmod 755 "${T_TMP}/bin/suricatasc"
+TODAY="$(date +%Y%m%d)"
+ROT_LOGS=(eve.json fast.log suricata.log stats.log)
+
+# rotate_env: the four logs written today, each with eight older archives
+rotate_env() {
+    local log day
+    rm -rf "${ROT_DIR}"
+    mkdir -p "${ROT_DIR}/log" "${ROT_DIR}/project"
+    : >"${ROT_DIR}/project/docker-compose.yml"
+    for log in "${ROT_LOGS[@]}"; do
+        echo "${log} today" >"${ROT_DIR}/log/${log}"
+        for day in 01 02 03 04 05 06 07 08; do
+            : >"${ROT_DIR}/log/${log}.202001${day}.gz"
+        done
+    done
+    : >"${ROT_DIR}/log/eve.json.keep.gz"
+    export ROT_REPLY=OK ROT_PRELUDE=""
+}
+rotate() {
+    ROT_OUT="$(DS_MONITORING_DIR="${ROT_DIR}/project" bash "${SHIPPED_ROTATION}" 2>&1)"
+    ROT_RC=$?
+}
+archives() { compgen -G "${ROT_DIR}/log/$1.[0-9]*.gz" | wc -l | tr -d ' '; }
+
+rotate_env
+rotate
+t_eq "a rotation succeeds" "${ROT_RC}" 0
+for log in "${ROT_LOGS[@]}"; do
+    t_eq "${log}: compressed under today's date, with what it held" "$(gzip -dc "${ROT_DIR}/log/${log}.${TODAY}.gz")" "${log} today"
+    t_eq "${log}: seven archives are kept" "$(archives "${log}")" 7
+done
+t_not "the oldest archives go" test -e "${ROT_DIR}/log/eve.json.20200102.gz"
+t_ok "the newer ones stay" test -e "${ROT_DIR}/log/eve.json.20200103.gz"
+t_ok "a file that is not a dated archive is not touched" test -e "${ROT_DIR}/log/eve.json.keep.gz"
+
+echo "eve.json again" >"${ROT_DIR}/log/eve.json"
+rotate
+t_eq "a second run the same day succeeds" "${ROT_RC}" 0
+t_eq "the first archive of the day is not overwritten" "$(gzip -dc "${ROT_DIR}/log/eve.json.${TODAY}.gz")" "eve.json today"
+t_ok "the second has the time in its name" compgen -G "${ROT_DIR}/log/eve.json.${TODAY}-*.gz"
+
+rotate_env
+export ROT_REPLY=NOK
+rotate
+t_eq "Suricata does not confirm the reopen: the run fails" "${ROT_RC}" 1
+t_eq "the log is back under its name" "$(cat "${ROT_DIR}/log/eve.json")" "eve.json today"
+t_not "nothing is compressed" test -e "${ROT_DIR}/log/eve.json.${TODAY}.gz"
+t_eq "and no archive is removed" "$(archives eve.json)" 8
+
+rotate_env
+export ROT_PRELUDE='gzip() { case "$*" in *eve.json*) return 1 ;; esac; command gzip "$@"; }'
+rotate
+t_eq "a log that cannot be compressed: the run fails" "${ROT_RC}" 1
+t_has "naming it" "${ROT_OUT}" "could not compress eve.json.${TODAY}"
+t_ok "its uncompressed copy is kept" test -f "${ROT_DIR}/log/eve.json.${TODAY}"
+t_ok "the others are still compressed" test -f "${ROT_DIR}/log/fast.log.${TODAY}.gz"
+
+# PR #5 review: a rename that failed was ignored, so the run exited 0 while that log kept growing
+rotate_env
+export ROT_PRELUDE='mv() { case "$1" in fast.log) return 1 ;; esac; command mv "$@"; }'
+rotate
+t_eq "one log cannot be renamed: the run fails" "${ROT_RC}" 1
+t_has "naming it" "${ROT_OUT}" "could not rename fast.log"
+t_ok "the others are rotated all the same" test -f "${ROT_DIR}/log/eve.json.${TODAY}.gz"
+t_eq "and it stays where it was" "$(cat "${ROT_DIR}/log/fast.log")" "fast.log today"
+rotate_env
+export ROT_PRELUDE='mv() { return 1; }'
+rotate
+t_eq "no log can be renamed: the run fails" "${ROT_RC}" 1
+t_lacks "and does not say there was nothing to rotate" "${ROT_OUT}" "nothing to rotate"
+unset -f docker
+unset ROT_REPLY ROT_PRELUDE
+
+#===============================================================================
+t_section "an earlier shipped rotation script that was never edited is brought up to date"
+#===============================================================================
+shipped_before=("${DS_ROTATION_SUPERSEDED[@]}")
+new_env
+old="${T_TMP}/old-shipped.sh"
+printf '%s\n' '#!/bin/bash' '# an earlier shipped version' 'echo stats.log' >"${old}"
+DS_ROTATION_SUPERSEDED=("$(sha256sum "${old}" | cut -d' ' -f1)")
+ROT="${MON}/suricata/rotate-suricata-logs.sh"
+install -m 755 "${old}" "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_ok "it is replaced by the current one" cmp -s "${ROT}" "${SHIPPED_ROTATION}"
+t_ok "which cron can run" test -x "${ROT}"
+t_ok "with a backup of the old one" files_like "${ROT}.bak.*"
+new_env
+install -m 755 "${old}" "${ROT}"
+printf '%s\n' "30 4 * * * ${ROT}" >"${FAKE_STATE}/crontab"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_ok "the same when cron already runs it" cmp -s "${ROT}" "${SHIPPED_ROTATION}"
+new_env
+{
+    cat "${old}"
+    echo "# my change"
+} >"${T_TMP}/edited.sh"
+install -m 755 "${T_TMP}/edited.sh" "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_ok "an edited copy is the owner's and is kept" cmp -s "${ROT}" "${T_TMP}/edited.sh"
+DS_ROTATION_SUPERSEDED=("${shipped_before[@]}")
+
 t_finish

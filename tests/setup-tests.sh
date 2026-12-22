@@ -94,6 +94,11 @@ sudo() {
 
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
+# The unlock guard of an encrypted root: not this machine's disk but an unencrypted one here (the guard itself is
+# tested in unlock-tests.sh)
+# shellcheck disable=SC1091
+source "${T_PI}/lib/boot_unlock.sh"
+ds_unlock_is_encrypted() { return 1; }
 # the library prints with the caller's helpers when it has them
 _dsh_info() { echo "INFO: $*" >>"${OUT}"; }
 _dsh_ok() { echo "OK: $*" >>"${OUT}"; }
@@ -433,6 +438,19 @@ t_not "wpa_supplicant is not disabled" grep -q 'wpa_supplicant' "${FAKE_STATE}/c
 t_not "exim4 is not disabled" grep -q 'exim4' "${FAKE_STATE}/calls.log"
 t_lacks "the autologin question is not part of the hardening state" "${out}" "console autologin"
 t_not "no sudoers command" grep -q 'sudoers\|visudo\|NOPASSWD' "${FAKE_STATE}/sudo.log"
+
+#===============================================================================
+t_section "harden_pi_security: on an encrypted root the upgrade runs under the unlock guard"
+#===============================================================================
+new_env
+CONFIG_FILE="${T_TMP}/env/config"
+echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+(
+    ds_unlock_update_begin() { return 1; }
+    harden_pi_security >>"${OUT}" 2>&1
+)
+t_eq "a guard that refuses stops setup" "$?" 1
+t_not "before the upgrade" grep -q 'apt-get upgrade' "${FAKE_STATE}/sudo.log"
 
 #===============================================================================
 t_section "harden_pi_security: the live Pi's rules"

@@ -129,6 +129,18 @@ else
     exit 1
 fi
 
+# Load the remote-unlock guard of an encrypted root. Required: an upgrade without it could leave an encrypted Pi
+# with a boot image that cannot unlock it
+if [[ -f "${SCRIPT_DIR}/lib/boot_unlock.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/lib/boot_unlock.sh"
+else
+    echo "Error: ${SCRIPT_DIR}/lib/boot_unlock.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+# shellcheck disable=SC2034  # read by lib/boot_unlock.sh
+DS_UNLOCK_AS_ROOT=(sudo)
+
 # Set default values if config_loader.sh didn't set them
 : "${DS_STATE_FILE:=${HOME}/.deathstar_setup_state}"
 : "${DS_CONFIG_FILE:=${HOME}/.deathstar_config}"
@@ -545,7 +557,8 @@ install_system_updates() {
     wait_for_internet
     
     sudo apt update
-    sudo apt upgrade -y
+    # On an encrypted root the upgrade may rebuild the initramfs: it runs under the unlock guard
+    ds_unlock_guarded sudo apt upgrade -y
     
     set_state "SYSTEM_UPDATE"
     print_success "System updates completed"
@@ -916,7 +929,8 @@ install_ansible() {
     print_status "Installing Ansible with compatible dependencies..."
     "${venv_dir}/bin/pip" install --upgrade pip
     "${venv_dir}/bin/pip" install "resolvelib>=0.5.3,<1.1.0"
-    "${venv_dir}/bin/pip" install ansible
+    # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
+    "${venv_dir}/bin/pip" install "ansible==${DS_ANSIBLE_VERSION}"
     
     # Create symlinks to make ansible commands available
     print_status "Creating symlinks for Ansible commands..."
@@ -1934,12 +1948,9 @@ install_padd() {
     
     print_status "Installing PADD in Pi-hole container..."
     
-    # Download and install PADD script directly in container
-    if ${DOCKER_CMD} exec pihole bash -c \
-        'timeout 60 curl -sSL --connect-timeout 10 --max-time 30 \
-        https://raw.githubusercontent.com/pi-hole/PADD/master/padd.sh \
-        -o /usr/local/bin/padd.sh && chmod +x /usr/local/bin/padd.sh' \
-        >/dev/null 2>&1; then
+    # Download the pinned PADD release into the container, checked before it is used (lib/stack_hardening.sh)
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if ds_install_padd >/dev/null 2>&1; then
         print_success "PADD installed successfully in Pi-hole container"
         
         # Create improved PADD aliases
@@ -2220,7 +2231,10 @@ harden_pi_security() {
     fi
     
     print_status "[*] Updating package lists..."
-    ${SUDO} apt-get update -y && ${SUDO} apt-get upgrade -y
+    local upgrade_guard=""
+    [[ "${DRY_RUN}" == "1" ]] || upgrade_guard="ds_unlock_guarded"
+    # shellcheck disable=SC2086  # an empty guard expands to nothing; SUDO is split on purpose
+    ${SUDO} apt-get update -y && ${upgrade_guard} ${SUDO} apt-get upgrade -y
     
     print_status "[*] Installing security essentials..."
     ${SUDO} apt-get install -y unattended-upgrades apt-listchanges fail2ban ufw curl wget vim
@@ -2606,7 +2620,12 @@ cleanup_installation() {
     rm -f get-docker.sh
     
     # Clean up apt cache
-    sudo apt autoremove -y
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if ds_unlock_is_encrypted; then
+        print_status "Encrypted root: apt autoremove is left to you (it could remove a package the remote unlock needs)"
+    else
+        sudo apt autoremove -y
+    fi
     sudo apt autoclean
     
     # Rotate logs if they get too large (>10MB)

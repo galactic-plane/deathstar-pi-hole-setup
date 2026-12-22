@@ -28,6 +28,8 @@
 T_NAME="remove"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/unlock.sh"
 
 REMOVE="${T_PI}/remove.sh"
 cut_fn() {
@@ -327,4 +329,122 @@ has_system_modification_removals() { return 0; }
 pihole_uses_unbound() { return 1; }
 SUMMARY="$(show_removal_summary "${T_TMP}/none.json" 2>&1)"
 t_eq "and once when everything was removed" "$(grep -c 'hardening stays in place' <<<"${SUMMARY}")" 1
+
+#===============================================================================
+t_section "with everything selected, removal never touches the encryption layer"
+#===============================================================================
+# The whole script, with the installer, logging and configuration loading replaced by stubs and without its last
+# line (main). Commands that change anything only log; sudo acts on files of the fake Pi alone
+export FAKE_STATE="${T_TMP}/fake"
+t_fake_commands "${UNLOCK_FAKES[@]}"
+RM="${T_TMP}/rm"
+PI="${T_TMP}/pi"
+BOOT="${PI}/boot/firmware"
+mkdir -p "${RM}/lib" "${T_TMP}/rm-cwd"
+sed '/^main "\$@"$/d' "${REMOVE}" >"${RM}/remove.sh"
+echo 'ensure_rich_available() { :; }' >"${RM}/lib/rich_installer.sh"
+printf '%s() { :; }\n' log_init log_cleanup log_performance_start log_performance_end >"${RM}/lib/log_handler.sh"
+echo 'load_deathstar_config() { :; }' >"${RM}/lib/config_loader.sh"
+cp "${T_PI}/lib/boot_unlock.sh" "${RM}/lib/"
+
+# pi_layout <encrypted|plain>: a Pi with setup's settings in cmdline.txt and config.txt, and setup's backups of
+# both from before it
+pi_layout() {
+    rm -rf "${PI}" "${FAKE_STATE}"
+    unlock_layout "${PI}" "${FAKE_STATE}"
+    echo 'console=tty1 root=/dev/mapper/cryptroot rootwait cgroup_memory=1 cgroup_enable=memory' >"${BOOT}/cmdline.txt"
+    printf 'auto_initramfs=1\ngpu_mem=16\n' >"${BOOT}/config.txt"
+    echo 'root=PARTUUID=0a1b2c3d-02 rootwait' >"${BOOT}/cmdline.txt.backup.20251201"
+    echo 'gpu_mem=64' >"${BOOT}/config.txt.backup.20251201"
+    if [[ "$1" == "plain" ]]; then
+        rm -f "${PI}/etc/crypttab"
+        printf 'PARTUUID=0a1b2c3d-02 / ext4 defaults 0 1\n' >"${PI}/etc/fstab"
+        echo /dev/nvme0n1p2 >"${FAKE_STATE}/findmnt.source"
+        echo "/dev/nvme0n1p2 part" >"${FAKE_STATE}/lsblk.tree"
+    fi
+}
+
+# full_removal: a plan with every item enabled, executed. The backups are found wherever the code looks for them.
+# CLOBBER makes the edit of cmdline.txt destroy it
+full_removal() {
+    local home="${T_TMP}/rm-home"
+    rm -rf "${home}"
+    mkdir -p "${home}/pi-hole" "${home}/internet-monitoring" "${home}/internet-pi" "${home}/.ansible"
+    : >"${home}/pi-hole/docker-compose.yml"
+    : >"${CALLS}"
+    (
+        cd "${T_TMP}/rm-cwd" || exit 1
+        export HOME="${home}" DS_CONFIG_DIR="${home}" DS_INTERNET_PI_DIR="${home}/internet-pi" DS_STATE_FILE="${home}/state"
+        export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}"
+        # shellcheck disable=SC1091
+        source "${RM}/remove.sh"
+        sudo() {
+            echo "sudo $*" >>"${CALLS}"
+            if [[ -n "${CLOBBER:-}" && "$1" == "sed" && "${*: -1}" == "${BOOT}/cmdline.txt" ]]; then
+                : >"${BOOT}/cmdline.txt"
+            elif [[ "$1" == @(cp|rm|sed) && "${*: -1}" == "${PI}/"* ]]; then
+                "$@"
+            fi
+        }
+        docker() { echo "docker $*" >>"${CALLS}"; }
+        systemctl() { echo "systemctl $*" >>"${CALLS}"; }
+        crontab() { echo "no crontab for user" >&2; return 1; }
+        pip3() { echo "pip3 $*" >>"${CALLS}"; }
+        dpkg() { printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite; }
+        groups() { echo "user sudo docker"; }
+        hostname() { echo "deathstar-core"; }
+        sleep() { :; }
+        ansible() { :; }
+        compgen() {
+            [[ "$*" != *".txt.backup."* ]] || return 0
+            builtin compgen "$@"
+        }
+        find() {
+            case "$*" in
+                *"cmdline.txt.backup."*) echo "1000 ${BOOT}/cmdline.txt.backup.20251201" ;;
+                *"config.txt.backup."*) echo "1000 ${BOOT}/config.txt.backup.20251201" ;;
+                *) command find "$@" ;;
+            esac
+        }
+        PI5_DETECTED=true REMOVE_ALL=true
+        generate_removal_config "${T_TMP}/plan.json"
+        PIHOLE_INSTALLED=true MONITORING_INSTALLED=true SHELLY_INSTALLED=true STARLINK_INSTALLED=true
+        AIRGRADIENT_INSTALLED=true INTERNET_PI_INSTALLED=true
+        execute_removal_plan "${T_TMP}/plan.json"
+        show_removal_summary "${T_TMP}/plan.json"
+    ) >"${T_TMP}/removal.out" 2>&1
+    REMOVAL_RC=$?
+}
+CLOBBER=""
+
+pi_layout encrypted
+full_removal
+t_eq "the removal runs to the end" "${REMOVAL_RC}" 0
+t_ok "with every item of the plan enabled" jq -e '[.. | objects | select(has("enabled")) | .enabled] | all' "${T_TMP}/plan.json"
+t_eq "no item of the plan names the encryption layer" \
+    "$(jq -c '.removal_tree' "${T_TMP}/plan.json" | grep -ciE 'luks|crypt|initramfs|dropbear|pi-backup|eeprom')" 0
+t_has "and the plan says it is never touched" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "Disk encryption is never touched"
+t_not "setup's old cmdline.txt and config.txt are not put back" grep -qE '^sudo cp [^ ]*\.backup\.' "${CALLS}"
+t_eq "only setup's settings leave cmdline.txt" "$(<"${BOOT}/cmdline.txt")" "console=tty1 root=/dev/mapper/cryptroot rootwait"
+t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
+t_ok "with a copy of each from before" grep -q 'cgroup_memory=1' "${BOOT}/cmdline.txt.pre-remove"
+t_not "no autoremove" grep -q 'autoremove' "${CALLS}"
+t_ok "the named packages are still removed" grep -q '^sudo apt remove -y vim' "${CALLS}"
+t_not "nothing run reaches the encryption layer" \
+    grep -qE 'cryptsetup|crypttab|initramfs|dropbear|tailscale|pi-backup|rpi-eeprom|userdel|deluser' "${CALLS}"
+t_has "the summary says what was left" "$(<"${T_TMP}/removal.out")" "The disk encryption is left as it is"
+
+pi_layout encrypted
+CLOBBER=yes
+full_removal
+CLOBBER=""
+t_ok "a cmdline.txt that lost root= is put back" grep -q 'root=/dev/mapper/cryptroot' "${BOOT}/cmdline.txt"
+
+pi_layout plain
+full_removal
+t_ok "unencrypted: setup's backups are restored as before" \
+    grep -qE '^sudo cp [^ ]*/cmdline.txt.backup.20251201 [^ ]*/cmdline.txt$' "${CALLS}"
+t_ok "and autoremove runs as before" grep -q '^sudo apt-get autoremove -y' "${CALLS}"
+t_ok "after Ansible too" grep -q '^sudo apt autoremove -y' "${CALLS}"
+t_lacks "with nothing said about encryption" "$(<"${T_TMP}/removal.out")" "disk encryption is left"
 t_finish

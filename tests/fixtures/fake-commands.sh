@@ -7,8 +7,9 @@
 #              after the command (t_fake_commands in tests/lib/harness.sh) and
 #              acts as that command: ufw, systemctl, sshd, journalctl, crontab,
 #              passwd, loginctl, getent, dpkg-query, apt-get, sudo, pgrep, ps,
-#              vcgencmd, smartctl, nvme, rpi-eeprom-update, systemd-analyze and
-#              docker.
+#              vcgencmd, smartctl, nvme, rpi-eeprom-update, systemd-analyze,
+#              docker, findmnt, lsblk, cryptsetup, lsinitramfs, unmkinitramfs,
+#              uname, rpi-eeprom-config and tailscale.
 #
 #              What each one answers is a file in the directory FAKE_STATE (the
 #              suites create them); every call is appended to FAKE_STATE/calls.log
@@ -278,7 +279,13 @@ fake_crontab() {
 fake_passwd() {
     local status
     [[ "${1:-}" == "-S" ]] || exit 2
-    status=$(state_val passwd.status P)
+    # passwd.status.<user> is another account's, which only root may ask about
+    if [[ -f "${S}/passwd.status.${2:-}" ]]; then
+        [[ "${FAKE_AS_ROOT:-}" == "1" ]] || exit 1
+        status=$(state_val "passwd.status.${2:-}" P)
+    else
+        status=$(state_val passwd.status P)
+    fi
     echo "${2:-} ${status} 2025-12-01 0 99999 7 -1"
 }
 
@@ -304,11 +311,109 @@ fake_loginctl() {
 }
 
 fake_getent() {
-    if [[ "${1:-}" == "passwd" && "${2:-}" == "${FAKE_USER:-tester}" ]]; then
+    if [[ "${1:-}" == "passwd" && -f "${S}/getent.${2:-}" ]]; then
+        state_cat "getent.${2:-}"
+    elif [[ "${1:-}" == "passwd" && "${2:-}" == "${FAKE_USER:-tester}" ]]; then
         echo "${2}:x:1000:1000:Test User:${FAKE_HOME:?}:/bin/bash"
     else
         exit 2
     fi
+}
+
+# findmnt -no SOURCE /
+fake_findmnt() {
+    [[ "$*" == "-no SOURCE /" ]] || exit 1
+    state_cat findmnt.source || exit 1
+}
+
+fake_lsblk() {
+    case "$*" in
+        "-snlpo NAME,TYPE "*) state_cat lsblk.tree || exit 1 ;;
+        "-dnpo UUID "*) state_cat lsblk.uuid || exit 1 ;;
+        "-dnpo PARTUUID "*) state_cat lsblk.partuuid || exit 1 ;;
+        *) exit 1 ;;
+    esac
+}
+
+# cryptsetup, root only and read only: luks.version (1 or 2; none is no header), luks.uuid and luks.dump.json.
+# Any other command is refused, so a change would show
+fake_cryptsetup() {
+    local version
+    if [[ "${FAKE_AS_ROOT:-}" != "1" ]]; then
+        echo "fake cryptsetup: permission denied" >&2
+        exit 1
+    fi
+    version=$(state_val luks.version "")
+    case "${1:-}" in
+        isLuks)
+            [[ -n "${version}" ]] || exit 1
+            [[ "$*" != *"--type luks2"* || "${version}" == 2 ]] || exit 1
+            ;;
+        luksUUID) state_cat luks.uuid || exit 1 ;;
+        luksDump)
+            [[ "${2:-}" == "--dump-json-metadata" ]] || exit 2
+            state_cat luks.dump.json || exit 1
+            ;;
+        *)
+            echo "fake cryptsetup: refused: $*" >&2
+            exit 2
+            ;;
+    esac
+}
+
+# A stand-in initramfs is a text file: the paths it holds, and "#file <path> <line>" lines with the content that
+# unmkinitramfs writes. A first line of CORRUPT is an image that cannot be read
+fake_image_readable() {
+    local first=""
+    [[ -f "$1" ]] || return 1
+    read -r first <"$1" || true
+    [[ "${first}" != "CORRUPT" ]]
+}
+
+fake_lsinitramfs() {
+    fake_image_readable "${1:-}" || exit 1
+    grep -v '^#' "$1" || true
+}
+
+fake_unmkinitramfs() {
+    local path text
+    fake_image_readable "${1:-}" || exit 1
+    [[ -d "${2:-}" ]] || exit 1
+    while read -r _ path text; do
+        mkdir -p "$2/${path%/*}"
+        printf '%s\n' "${text}" >>"$2/${path}"
+    done < <(grep '^#file ' "$1" || true)
+}
+
+# uname -r answers uname.r when there is one
+fake_uname() {
+    if [[ "$*" == "-r" && -f "${S}/uname.r" ]]; then
+        state_cat uname.r
+    else
+        exec /usr/bin/uname "$@"
+    fi
+}
+
+# tailscale status [--json], connected when there is a tailscale.json
+fake_tailscale() {
+    case "$*" in
+        status) [[ -f "${S}/tailscale.json" ]] || exit 1 ;;
+        "status --json") state_cat tailscale.json || exit 1 ;;
+        *) exit 1 ;;
+    esac
+}
+
+# rpi-eeprom-config with no argument prints the configuration (eeprom-config); it needs root unless there is
+# eeprom-config.open. Anything else would change it and is refused
+fake_rpi_eeprom_config() {
+    if [[ $# -ne 0 ]]; then
+        echo "fake rpi-eeprom-config: refused: $*" >&2
+        exit 2
+    fi
+    if [[ "${FAKE_AS_ROOT:-}" != "1" && ! -f "${S}/eeprom-config.open" ]]; then
+        exit 1
+    fi
+    state_cat eeprom-config || exit 1
 }
 
 # The audit asks for ${db:Status-Status} (just "installed"), the libraries for
@@ -479,6 +584,14 @@ case "${cmd}" in
     rpi-eeprom-update) fake_rpi_eeprom_update "$@" ;;
     systemd-analyze) fake_systemd_analyze "$@" ;;
     docker) fake_docker "$@" ;;
+    findmnt) fake_findmnt "$@" ;;
+    lsblk) fake_lsblk "$@" ;;
+    cryptsetup) fake_cryptsetup "$@" ;;
+    lsinitramfs) fake_lsinitramfs "$@" ;;
+    unmkinitramfs) fake_unmkinitramfs "$@" ;;
+    uname) fake_uname "$@" ;;
+    tailscale) fake_tailscale "$@" ;;
+    rpi-eeprom-config) fake_rpi_eeprom_config "$@" ;;
     *)
         echo "fake: unknown command ${cmd}" >&2
         exit 127

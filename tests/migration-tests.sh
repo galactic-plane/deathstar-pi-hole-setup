@@ -1043,6 +1043,27 @@ t_has "an ignored-mount-points flag with no pattern after it is reported" "${OUT
 t_ok "and the file is as it was" cmp -s "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
 t_eq "it counts as left alone" "${DSM_LEFT_ALONE}" 1
 
+# PR #5 review: the pattern was taken out before the quote in it was noticed, so the flag stayed on its own
+new_home
+write_base <<'YAML'
+services:
+  nodeexp:
+    image: prom/node-exporter:v1.13.1
+    command:
+      - '--path.rootfs=/rootfs'
+      - --collector.filesystem.ignored-mount-points
+      - "^/mnt/owner's($$|/)"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+YAML
+cp "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
+run_mon
+t_has "a pattern with a quote in it is reported" "${OUTTEXT}" "nodeexp: exclude pattern has a quote in it - left alone"
+t_ok "and the flag keeps its pattern: the file is as it was" cmp -s "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
+
 #===============================================================================
 t_section "Prometheus console flags"
 #===============================================================================
@@ -1090,8 +1111,8 @@ prom_raw() {
     HELD="$(ds_migration_held_services "${MON}")"
 }
 
-# The console flags in a form the rewriter cannot edit, on a floating tag: pinning the image would give the owner
-# a Prometheus 3 that refuses to start with them, and a pull of a newer image would do the same at the next up
+# The console flags in a form the rewriter cannot edit, on a floating tag: the image is held, and not pulled,
+# until the owner takes them out
 prom_raw "prom/prometheus:latest" "    command: --config.file=/etc/prometheus/prometheus.yml --web.console.libraries=/x"
 t_has "a scalar command with the flags: the floating tag is not pinned" "${PROM}" "image: prom/prometheus:latest"
 t_ok "the file is not rewritten" cmp -s "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
@@ -1120,7 +1141,7 @@ t_eq "and not held" "${HELD}" ""
 
 prom_raw "$(ds_stack_image prometheus)" "    command: --config.file=/etc/prometheus/prometheus.yml --web.console.libraries=/x"
 t_ok "the pinned image with scalar flags is not rewritten" cmp -s "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
-t_has "but reported: it cannot start with them" "${OUTTEXT}" "the command has --web.console flags in a form this repo cannot edit, and Prometheus 3 refuses to start with them"
+t_has "but reported: they should come out by hand" "${OUTTEXT}" "the command has --web.console flags in a form this repo cannot edit - take them out by hand"
 t_eq "left alone, once" "${DSM_LEFT_ALONE}" 1
 t_eq "nothing to hold back: the image is already the new one" "${HELD}" ""
 

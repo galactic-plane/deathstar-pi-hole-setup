@@ -24,11 +24,11 @@
 #                nodeexp    also: privileged: true dropped; "/:/rootfs:ro" ->
 #                           ":ro,rslave"; the deprecated ignored-mount-points
 #                           flag -> mount-points-exclude (plus --path.rootfs)
-#                prometheus the --web.console.* flags, gone in Prometheus 3.
-#                           When they sit in a form that cannot be edited (a
-#                           scalar command) the service is HELD: its image is
-#                           neither moved nor pulled, because Prometheus 3
-#                           refuses to start with them
+#                prometheus the --web.console.* flags, which point at console
+#                           files Prometheus 3 no longer ships. When they sit in
+#                           a form that cannot be edited (a scalar command) the
+#                           service is HELD: its image is neither moved nor
+#                           pulled until they are taken out by hand
 #                every      no log limits -> "logging: *logging" (json-file,
 #                service    10m x 3) and the x-logging anchor it points at.
 #                of ours    "Of ours" is the services in stack_versions.sh plus
@@ -411,7 +411,7 @@ function load_image(s,   g) {
 
 # True when a service has a --web.console.* flag that rule_prometheus cannot take out: in a command that is
 # not a plain block list (a string, a flow list, a block scalar), in any other key, or as an item that is not
-# one flag written with "=". Prometheus 3 refuses to start with such a flag.
+# one flag written with "=".
 function prom_console_stuck(s,   gc, n, k, i, line) {
     split("", DELL)
     gc = gfind(s, "command")
@@ -440,11 +440,11 @@ function rule_image(s,   name, g, img) {
         return
     }
     if (name in PIN) {
-        # An image moves only together with the rest of its definition: the new Prometheus cannot start
-        # with console flags that were not taken out, so the image stays, and update.sh does not pull it
+        # An image moves only together with the rest of its definition: with console flags that could not be taken out
+        # the image stays, and update.sh does not pull it
         if (name == "prometheus" && prom_console_stuck(s)) {
-            say("held", name, "image " img " stays: its command has --web.console flags in a form this repo cannot edit, and " \
-                "Prometheus 3 refuses to start with them - take them out by hand, then run update.sh again")
+            say("held", name, "image " img " stays: its command has --web.console flags in a form this repo cannot edit - " \
+                "take them out by hand, then run update.sh again")
             return
         }
         repl(GL[s, g], "    image: " PIN[name])
@@ -568,11 +568,12 @@ function rule_nodeexp(s,   name, n, i, v, il, pre, rx, flags_known, has_root, pr
             if (v == IGN) {
                 if (i == n) { say("custom", name, "the deprecated ignored-mount-points flag is the last item and has no pattern after it - left alone"); break }
                 rx = ITV[i + 1]
-                del(ITL[i + 1])
             } else {
                 rx = substr(v, length(IGN) + 2)
             }
+            # Refused before anything is queued: an argument taken out with its flag left in place would stop nodeexp
             if (index(rx, SQ) > 0) { say("custom", name, "exclude pattern has a quote in it - left alone"); break }
+            if (v == IGN) del(ITL[i + 1])
             k = (rx == OLDRE)
             if (k) rx = NEWRE
             repl(il, pre "- " SQ "--collector.filesystem.mount-points-exclude=" rx SQ)
@@ -618,15 +619,14 @@ function rule_nodeexp(s,   name, n, i, v, il, pre, rx, flags_known, has_root, pr
     }
 }
 
-# prometheus: Prometheus 3 has no console flags and refuses to start with them. A service whose flags
-# cannot all be taken out is left exactly as it is (rule_image held the image of a floating tag back;
-# this reports an image that is already current)
+# prometheus: the console flags point at files Prometheus 3 no longer ships. A service whose flags cannot all be
+# taken out is left exactly as it is (rule_image held the image of a floating tag back; this reports an image that
+# is already current)
 function rule_prometheus(s,   name, g, n, i, v, gone) {
     name = SN[s]
     if (!(s in IMGOK)) return
     if (prom_console_stuck(s)) {
-        say("custom", name, "the command has --web.console flags in a form this repo cannot edit, and " \
-            "Prometheus 3 refuses to start with them - take them out by hand")
+        say("custom", name, "the command has --web.console flags in a form this repo cannot edit - take them out by hand")
         return
     }
     g = gfind(s, "command")
@@ -638,7 +638,7 @@ function rule_prometheus(s,   name, g, n, i, v, gone) {
         v = ITV[i]
         if (starts(v, "--web.console.libraries=") || starts(v, "--web.console.templates=")) { del(ITL[i]); gone++ }
     }
-    if (gone > 0) say("migrated", name, "removed the --web.console.* flags (gone in Prometheus 3)")
+    if (gone > 0) say("migrated", name, "removed the --web.console.* flags (Prometheus 3 no longer ships the consoles)")
 }
 
 # What is wrong with the healthcheck of a klutchell Unbound, as faults (see add_fault). The image is distroless: a

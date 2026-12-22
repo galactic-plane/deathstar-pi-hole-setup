@@ -845,7 +845,7 @@ check_required_software() {
         print_success "Ansible is installed (version ${ANSIBLE_VERSION})"
     else
         print_error "Ansible is not installed"
-        print_fix "pip3 install ansible"
+        print_fix "Run ./setup.sh, which installs the pinned version (after a completed setup: ./setup.sh --reset first)"
     fi
     
     # Git

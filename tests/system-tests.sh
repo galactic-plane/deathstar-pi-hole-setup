@@ -181,7 +181,7 @@ t_section "ssh: a drop-in that cannot be backed up is not replaced"
 # one would be deleted. cp fails here the way a full disk or a read-only directory makes it fail.
 new_env
 SSHD_DROPIN="${DS_SYS_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf"
-printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+printf '# my own version\nX11Forwarding yes\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
 cp "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
 (
     cp() { return 1; }
@@ -195,7 +195,7 @@ t_eq "sshd was not asked to test or reload anything" "$(events)" ""
 t_eq "a problem is recorded" "$(sed -n 's/^problems=//p' "${T_TMP}/res")" 1
 t_has "and it says why" "$(<"${T_TMP}/out")" "Could not back up the existing"
 new_env
-printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+printf '# my own version\nX11Forwarding yes\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
 : >"${FAKE_STATE}/sshd.reject"
 (
     cp() { return 1; }
@@ -204,11 +204,28 @@ printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DR
 t_ok "a failed backup and a rejection: the user's drop-in is not deleted" cmp -s "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
 # the same with a working backup: sshd rejects, the previous file is put back
 new_env
-printf '# my own version\nX11Forwarding no\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
+printf '# my own version\nX11Forwarding yes\nAllowTcpForwarding no\n' >"${SSHD_DROPIN}"
 : >"${FAKE_STATE}/sshd.reject"
 ds_sys_ssh_hardening_apply >/dev/null 2>&1
 t_eq "a rejection with a backup: apply fails" "$?" 1
 t_ok "a rejection with a backup: the previous drop-in is back" cmp -s "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
+
+t_section "ssh: a drop-in with other settings keeps them"
+# PR #5 review: the drop-in was replaced whole, so the owner's own directives in it were lost
+new_env
+printf '# mine\nAllowUsers pi\nMatch User backup\n    PermitTTY no\n' >"${SSHD_DROPIN}"
+chmod 600 "${SSHD_DROPIN}"
+cp "${SSHD_DROPIN}" "${T_TMP}/sshd.dropin.orig"
+out="$(ds_sys_ssh_hardening_apply 2>&1)"
+t_eq "apply succeeds" "$?" 0
+t_eq "X11Forwarding no comes first, ahead of the Match block" "$(grep -v '^#' "${SSHD_DROPIN}" | head -n 1)" "X11Forwarding no"
+t_eq "the owner's lines follow, byte for byte" "$(tail -n 4 "${SSHD_DROPIN}")" "$(cat "${T_TMP}/sshd.dropin.orig")"
+t_eq "the mode is kept" "$(stat -c %a "${SSHD_DROPIN}")" 600
+t_eq "it is checked before the reload" "$(events)" "sshd -t,reload ssh,"
+t_ok "the previous file is kept as a backup" files_like "${SSHD_DROPIN}.bak.*"
+: >"${FAKE_STATE}/events"
+ds_sys_ssh_hardening_apply >/dev/null 2>&1
+t_eq "a second run changes nothing" "$(events)" ""
 
 #===============================================================================
 t_section "daemon.json: the default log limits"
