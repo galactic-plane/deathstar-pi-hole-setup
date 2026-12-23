@@ -422,10 +422,17 @@ ROOT_ACCESS=denied
 ufw_status "22/tcp                     ALLOW       Anywhere"
 run check_ufw_stale_port
 t_has "rules unreadable without root" "${OUT}" "[INFO] Could not read the firewall rules"
+t_lacks "unreadable firewall rules are not reported as clear" "${OUT}" "[PASS] No UFW rule opens port 3000"
 ROOT_ACCESS=allowed
+
+ufw_status "8443,8080/tcp              ALLOW       Anywhere"
+run check_ufw_stale_port
+t_has "a comma-separated allow rule that excludes 3000 passes" "${OUT}" "[PASS] No UFW rule opens port 3000"
+t_lacks "a comma-separated allow rule that excludes 3000 is not warned" "${OUT}" "[WARN] UFW has an allow rule for port 3000"
 
 ufw_status "22/tcp                     ALLOW       Anywhere
 8443/tcp                   ALLOW       Anywhere                   # Bridge
+8443,8080/tcp              ALLOW       Anywhere
 18080                      ALLOW       Anywhere
 13000                      ALLOW       Anywhere
 30000/tcp                  ALLOW       Anywhere
@@ -828,6 +835,11 @@ unbound_live
 state "docker.port.${UB}" "5335/tcp -> 0.0.0.0:5335"
 run check_unbound
 t_has "published on all interfaces warns" "${OUT}" "[WARN] Unbound is published on 0.0.0.0:5335"
+unbound_live
+state "docker.port.${UB}" "5335/udp -> 0.0.0.0:5335"
+run check_unbound
+t_has "UDP-only publication is reported" "${OUT}" "[WARN] Unbound is published on UDP"
+t_lacks "UDP-only publication is not treated as private" "${OUT}" "[PASS] Unbound publishes no port"
 state "docker.port.${UB}" "5335/tcp -> 127.0.0.1:5335"
 run check_unbound
 t_has "published on loopback is a note" "${OUT}" "[INFO] Unbound is published on 127.0.0.1:5335"

@@ -268,7 +268,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed suite, or one that runs longer than 600 seconds (when `timeout` is installed), fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
    - That includes `tests/integrity-tests.sh`, which runs this script against drifted copies of the repository and checks that it fails them (as a normal user: those checks are skipped when you run it as root)
    - `--skip-tests` leaves the category out, and the report then says the tests were left out. The suites take a few minutes (about five to six on a two-core machine, where the `swap` suite, which runs real Docker Compose when it is installed, is the slowest)
-   - What the suites do not cover: the host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh` and `config_loader.sh`) have no suite of their own, and nothing tests `--drift` against a Pi. The drift logic gets the self-test described under *Deploy Set*; the Pi-side `status.sh` has no suite, and `setup.sh`, `update.sh`, `remove.sh` and `pi-audit.sh` are tested only where the table in the main README's [Tests](../../README.md#tests) section says so
+   - What the suites do not cover: the host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh` and `config_loader.sh`) have no suite of their own, and nothing tests `--drift` against a Pi. The drift logic gets the self-test described under *Deploy Set*. The Pi-side `status.sh` has a focused suite; `setup.sh`, `update.sh`, `remove.sh` and `pi-audit.sh` are tested only where the table in the main README's [Tests](../../README.md#tests) section says so
 
 6. **Deploy set and drift logic** (category *Deploy Set*)
    - Lists what `push_to_pi.sh` deploys and compares it with `deployment.rsync.files_to_sync` and `validation.required_files` in `config.json` (a listed file that is not deployed is an error; a deployed file that is not listed is a warning)
@@ -286,7 +286,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Core Tools**:
   - `find` and `grep` for file analysis
   - `git` (the secret-file check scans the files git would add; without git it scans every file)
-  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped and the `remove` suite fails)
+  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped and the `remove` suite skips its jq-dependent assertions)
 
 #### Optional Tools (Enhanced Features)
 - **ShellCheck**: for the script analysis. When it is missing, the checks that need it are skipped with a warning and nothing is installed
@@ -312,7 +312,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
 | Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
-| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, the audit, the unlock guard of an encrypted root, and this script itself |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the unlock guard of an encrypted root, and this script itself |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |
@@ -403,7 +403,7 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 - **Files**: Read access to `config.json`
 
 #### Dependency Notes
-- **jq**: Needed to read `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). Nothing enforces it: `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` (more than once per run) and reads nothing from `config.json`. The scripts then carry on with the built-in defaults and the `.env` values, which is rarely what you want. The Pi-side loader is different: it treats `jq` as optional, but its `grep`/`sed` fallback cannot read nested keys, so without `jq` it uses built-in defaults (see [docs/pi](../pi/README.md#common-system-requirements))
+- **jq**: Needed to read host `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). The host scripts do not stop: without `jq`, the loader prints `Error: jq is required for configuration parsing but not installed.` and returns failure while the calling scripts continue with built-in defaults and `.env` values. The Pi-side loader is separate and also requires `jq`; it prints an explicit error and returns failure instead of silently ignoring its `lib/config.json` (see [docs/pi](../pi/README.md#common-system-requirements)).
 - **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host
 
 ### Configuration Structure

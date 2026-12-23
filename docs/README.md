@@ -123,10 +123,10 @@ Each script documentation includes:
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
 | Host | 5 scripts | ~5,100 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 10 lib | ~19,500 lines | [Detailed docs](pi/README.md) |
-| **Total** | **20 components** | **~24,600 lines** | |
+| Pi | 5 main + 10 lib | ~19,600 lines | [Detailed docs](pi/README.md) |
+| **Total** | **20 components** | **~24,700 lines** | |
 
-Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The unit tests in `tests/` (eleven suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
+Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The unit tests in `tests/` (twelve suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
 
 ---
 

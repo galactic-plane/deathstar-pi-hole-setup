@@ -550,11 +550,24 @@ add_attention() {
 # Function to turn the outcome of the checked Unbound move (ds_unbound_migrate)
 # into a follow-up item when the move did not happen
 note_unbound_swap_outcome() {
-    local dir="${CONFIG_DIR}/internet-monitoring"
+    local dir="${CONFIG_DIR}/internet-monitoring" image state cid
     # shellcheck disable=SC2154  # DS_UNBOUND_SWAP and DS_UNBOUND_IMAGE are defined in lib/security_stack.sh
     case "${DS_UNBOUND_SWAP}" in
-        blocked | rolled-back)
+        blocked)
             add_attention "Unbound was NOT moved to ${DS_UNBOUND_IMAGE} and still runs its old image (details above; steps and rollback: ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        rolled-back)
+            add_attention "Unbound's checked move failed, but rollback succeeded; it is running its previous image (details above; steps and rollback: ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        rollback-failed)
+            cid="$(_dss_unbound_cid)"
+            if [[ -n "${cid}" ]]; then
+                image="$(_dss_unbound_running_image)"
+                state="$(_dsh_docker inspect --format '{{.State.Status}}' "${cid}" 2>/dev/null || true)"
+                add_attention "Unbound rollback FAILED; its container is ${state:-in an unknown state} with image ${image:-unknown} (verify immediately; recovery steps: ${dir}/unbound/ROLLBACK.txt)"
+            else
+                add_attention "Unbound rollback FAILED; no Unbound container is present (verify DNS immediately; recovery steps: ${dir}/unbound/ROLLBACK.txt)"
+            fi
             ;;
         custom)
             add_attention "Unbound's definition is not a known pattern, so it was left as it is (to use ${DS_UNBOUND_IMAGE}, see ${dir}/unbound/ROLLBACK.txt)"

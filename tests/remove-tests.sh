@@ -330,6 +330,80 @@ pihole_uses_unbound() { return 1; }
 SUMMARY="$(show_removal_summary "${T_TMP}/none.json" 2>&1)"
 t_eq "and once when everything was removed" "$(grep -c 'hardening stays in place' <<<"${SUMMARY}")" 1
 
+# Refusing root must happen before the Rich installer can install packages.
+ROOT_GUARD_LINE="$(grep -n '^if \[\[ ${EUID} -eq 0 \]\]; then$' "${REMOVE}" | cut -d: -f1)"
+RICH_INSTALL_LINE="$(grep -n '^ensure_rich_available$' "${REMOVE}" | cut -d: -f1)"
+t_ok "the root refusal precedes the Rich installer" test "${ROOT_GUARD_LINE}" -lt "${RICH_INSTALL_LINE}"
+
+if ! command -v jq >/dev/null 2>&1; then
+    t_skip "the removal-plan and full-removal checks" "jq is required to generate and inspect the removal plan"
+    t_finish
+    exit $?
+fi
+
+#===============================================================================
+t_section "the confirmation list matches the actions the plan will run"
+#===============================================================================
+CYAN="" RED="" GREEN="" YELLOW="" NC=""
+SECURITY_SERVICES_TEXT="security services"
+LEFT_IN_PLACE_TEXT="Bridge and Fing agent"
+# shellcheck disable=SC1090
+source <(cut_fn is_removal_enabled)
+# shellcheck disable=SC1090
+source <(cut_fn service_removal_enabled)
+# shellcheck disable=SC1090
+source <(cut_fn show_enabled_removals)
+pihole_uses_unbound() { return 1; }
+PLAN="${T_TMP}/confirmation-plan.json"
+jq -n '{
+    removal_tree: {
+        services: {enabled: true, children: {
+            pi_hole: {enabled: false},
+            internet_monitoring: {enabled: false},
+            shelly_monitoring: {enabled: false},
+            starlink_monitoring: {enabled: false},
+            airgradient_monitoring: {enabled: false}
+        }},
+        infrastructure: {enabled: true, children: {
+            docker: {enabled: false, children: {
+                cleanup_resources: {enabled: false},
+                remove_completely: {enabled: false}
+            }},
+            ansible: {enabled: false},
+            internet_pi_repo: {enabled: false}
+        }},
+        system_modifications: {enabled: true, children: {
+            hostname: {enabled: false},
+            rpi_connect: {enabled: false},
+            pi5_optimizations: {enabled: false},
+            padd: {enabled: false},
+            docker_group: {enabled: false}
+        }},
+        system_packages: {enabled: false},
+        cleanup_files: {enabled: true},
+        system_reboot: {enabled: false}
+    }
+}' >"${PLAN}"
+REMOVAL_LIST="$(show_enabled_removals "${PLAN}")"
+t_has "the whole services category names Pi-hole" "${REMOVAL_LIST}" "Pi-hole (DNS filtering will stop)"
+t_has "the whole services category names monitoring" "${REMOVAL_LIST}" "Internet Monitoring"
+t_has "the whole infrastructure category names Docker cleanup" "${REMOVAL_LIST}" "Docker cleanup"
+t_has "the whole infrastructure category names Ansible" "${REMOVAL_LIST}" "Ansible"
+t_has "the whole infrastructure category names internet-pi" "${REMOVAL_LIST}" "Internet-pi repository"
+t_not "the infrastructure category does not claim Docker is removed completely" grep -q "Docker complete removal" <<<"${REMOVAL_LIST}"
+t_has "the whole system category names its actions" "${REMOVAL_LIST}" "Hostname restoration"
+t_has "cleanup explains compose and env preservation" "${REMOVAL_LIST}" "only for stacks selected for removal"
+
+jq '.removal_tree.infrastructure.enabled = false
+    | .removal_tree.infrastructure.children.docker.enabled = true
+    | .removal_tree.system_modifications.enabled = false
+    | .removal_tree.system_modifications.children.rpi_connect.enabled = true' "${PLAN}" >"${PLAN}.tmp"
+mv "${PLAN}.tmp" "${PLAN}"
+REMOVAL_LIST="$(show_enabled_removals "${PLAN}")"
+t_has "a Docker parent with no selected child is explicit" "${REMOVAL_LIST}" "No action: enable a Docker child"
+t_has "RPi Connect alone is explicit as a no-op" "${REMOVAL_LIST}" "RPi Connect alone does not trigger"
+t_not "the no-op is not presented as an action" grep -q "RPi Connect console configuration" <<<"${REMOVAL_LIST}"
+
 #===============================================================================
 t_section "with everything selected, removal never touches the encryption layer"
 #===============================================================================
@@ -354,11 +428,11 @@ pi_layout() {
     unlock_layout "${PI}" "${FAKE_STATE}"
     echo 'console=tty1 root=/dev/mapper/cryptroot rootwait cgroup_memory=1 cgroup_enable=memory' >"${BOOT}/cmdline.txt"
     printf 'auto_initramfs=1\ngpu_mem=16\n' >"${BOOT}/config.txt"
-    echo 'root=PARTUUID=0a1b2c3d-02 rootwait' >"${BOOT}/cmdline.txt.backup.20251201"
+    echo 'root=/dev/example-root rootwait' >"${BOOT}/cmdline.txt.backup.20251201"
     echo 'gpu_mem=64' >"${BOOT}/config.txt.backup.20251201"
     if [[ "$1" == "plain" ]]; then
         rm -f "${PI}/etc/crypttab"
-        printf 'PARTUUID=0a1b2c3d-02 / ext4 defaults 0 1\n' >"${PI}/etc/fstab"
+        printf '/dev/example-root / ext4 defaults 0 1\n' >"${PI}/etc/fstab"
         echo /dev/nvme0n1p2 >"${FAKE_STATE}/findmnt.source"
         echo "/dev/nvme0n1p2 part" >"${FAKE_STATE}/lsblk.tree"
     fi
@@ -376,6 +450,9 @@ full_removal() {
         cd "${T_TMP}/rm-cwd" || exit 1
         export HOME="${home}" DS_CONFIG_DIR="${home}" DS_INTERNET_PI_DIR="${home}/internet-pi" DS_STATE_FILE="${home}/state"
         export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}"
+        if [[ -n "${PREV_TARGET-multi-user.target}" ]]; then
+            printf 'PI5_PREV_TARGET=%s\n' "${PREV_TARGET-multi-user.target}" >"${DS_STATE_FILE}"
+        fi
         # shellcheck disable=SC1091
         source "${RM}/remove.sh"
         sudo() {
@@ -401,8 +478,18 @@ full_removal() {
         }
         find() {
             case "$*" in
-                *"cmdline.txt.backup."*) echo "1000 ${BOOT}/cmdline.txt.backup.20251201" ;;
-                *"config.txt.backup."*) echo "1000 ${BOOT}/config.txt.backup.20251201" ;;
+                *"cmdline.txt.backup."*)
+                    echo "1000 ${BOOT}/cmdline.txt.backup.20251201"
+                    if [[ "${MULTI_BACKUPS:-}" == "1" ]]; then
+                        echo "2000 ${BOOT}/cmdline.txt.backup.20260101"
+                    fi
+                    ;;
+                *"config.txt.backup."*)
+                    echo "1000 ${BOOT}/config.txt.backup.20251201"
+                    if [[ "${MULTI_BACKUPS:-}" == "1" ]]; then
+                        echo "2000 ${BOOT}/config.txt.backup.20260101"
+                    fi
+                    ;;
                 *) command find "$@" ;;
             esac
         }
@@ -420,10 +507,15 @@ CLOBBER=""
 pi_layout encrypted
 full_removal
 t_eq "the removal runs to the end" "${REMOVAL_RC}" 0
-t_ok "with every item of the plan enabled" jq -e '[.. | objects | select(has("enabled")) | .enabled] | all' "${T_TMP}/plan.json"
-t_eq "no item of the plan names the encryption layer" \
-    "$(jq -c '.removal_tree' "${T_TMP}/plan.json" | grep -ciE 'luks|crypt|initramfs|dropbear|pi-backup|eeprom')" 0
-t_has "and the plan says it is never touched" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "Disk encryption is never touched"
+if command -v jq >/dev/null 2>&1; then
+    t_ok "with every item of the plan enabled" jq -e '[.. | objects | select(has("enabled")) | .enabled] | all' "${T_TMP}/plan.json"
+    t_eq "no item of the plan names the encryption layer" \
+        "$(jq -c '.removal_tree' "${T_TMP}/plan.json" | grep -ciE 'luks|crypt|initramfs|dropbear|pi-backup|eeprom')" 0
+    t_has "and the plan says it is never touched" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "Disk encryption is never touched"
+    t_has "the plan explains the Docker parent exception" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "infrastructure category includes Docker cleanup, but not Docker's complete removal"
+else
+    t_skip "the jq plan assertions" "jq is missing"
+fi
 t_not "setup's old cmdline.txt and config.txt are not put back" grep -qE '^sudo cp [^ ]*\.backup\.' "${CALLS}"
 t_eq "only setup's settings leave cmdline.txt" "$(<"${BOOT}/cmdline.txt")" "console=tty1 root=/dev/mapper/cryptroot rootwait"
 t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
@@ -433,6 +525,47 @@ t_ok "the named packages are still removed" grep -q '^sudo apt remove -y vim' "$
 t_not "nothing run reaches the encryption layer" \
     grep -qE 'cryptsetup|crypttab|initramfs|dropbear|tailscale|pi-backup|rpi-eeprom|userdel|deluser' "${CALLS}"
 t_has "the summary says what was left" "$(<"${T_TMP}/removal.out")" "The disk encryption is left as it is"
+t_ok "the original boot target is restored rather than forcing graphical" grep -q '^sudo systemctl set-default multi-user.target$' "${CALLS}"
+
+pi_layout plain
+echo 'root=reset-root' >"${BOOT}/cmdline.txt.backup.20260101"
+echo 'gpu_mem=32' >"${BOOT}/config.txt.backup.20260101"
+MULTI_BACKUPS=1 full_removal
+unset MULTI_BACKUPS
+t_eq "the pre-setup cmdline backup is restored" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+t_ok "the backup from a later reset is preserved" test -f "${BOOT}/cmdline.txt.backup.20260101"
+t_ok "the original cmdline backup is removed only after it was restored" test ! -f "${BOOT}/cmdline.txt.backup.20251201"
+t_eq "the pre-setup config backup is restored" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+t_ok "the later config backup is preserved" test -f "${BOOT}/config.txt.backup.20260101"
+
+PREV_TARGET="" full_removal
+unset PREV_TARGET
+t_not "unknown previous boot target is never forced to graphical" grep -q 'set-default graphical.target' "${CALLS}"
+
+# A selected stack loses its files; a kept stack's compose definition and credentials survive.
+CONFIG_DIR="${T_TMP}/cleanup-config"
+HOME="${T_TMP}/cleanup-home"
+INTERNET_PI_DIR="${T_TMP}/cleanup-internet-pi"
+DS_REPO_BASE="${T_TMP}/cleanup-repo"
+REMOVAL_CONFIG_FILE="${T_TMP}/cleanup-plan.json"
+mkdir -p "${HOME}" "${INTERNET_PI_DIR}" "${DS_REPO_BASE}"
+for stack in pi-hole internet-monitoring shelly-plug-prometheus starlink-exporter airgradient-prometheus; do
+    mkdir -p "${CONFIG_DIR}/${stack}"
+    : >"${CONFIG_DIR}/${stack}/docker-compose.yml"
+    : >"${CONFIG_DIR}/${stack}/.env"
+done
+service_removal_enabled() { [[ "$2" == "pi_hole" || "$2" == "starlink_monitoring" ]]; }
+# shellcheck disable=SC1090
+source <(cut_fn perform_final_cleanup)
+perform_final_cleanup >/dev/null 2>&1
+for stack in pi-hole starlink-exporter; do
+    t_not "${stack} compose removed" test -e "${CONFIG_DIR}/${stack}/docker-compose.yml"
+    t_not "${stack} credentials removed" test -e "${CONFIG_DIR}/${stack}/.env"
+done
+for stack in internet-monitoring shelly-plug-prometheus airgradient-prometheus; do
+    t_ok "${stack} compose survives" test -f "${CONFIG_DIR}/${stack}/docker-compose.yml"
+    t_ok "${stack} credentials survive" test -f "${CONFIG_DIR}/${stack}/.env"
+done
 
 pi_layout encrypted
 CLOBBER=yes

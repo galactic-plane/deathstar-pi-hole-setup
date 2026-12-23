@@ -30,6 +30,15 @@ T_NAME="setup"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
 
+t_section "configuration loading fails clearly without jq"
+printf '{}\n' >"${T_TMP}/config.json"
+CONFIG_OUT=$(CONFIG_SCRIPT_DIR="${T_PI}/lib" CONFIG_JSON_FILE="${T_TMP}/config.json" PATH="${T_TMP}/empty-path" \
+    /bin/bash -c 'source "$1"' _ "${T_PI}/lib/config_loader.sh" 2>&1)
+CONFIG_RC=$?
+t_not "missing jq is not a successful load" test "${CONFIG_RC}" -eq 0
+t_has "the message names the missing dependency and ignored config" "${CONFIG_OUT}" "jq is required to read"
+t_has "the message says configuration was not loaded" "${CONFIG_OUT}" "configuration was not loaded"
+
 #===============================================================================
 t_section "a suite never waits on its caller's stdin"
 #===============================================================================
@@ -107,7 +116,8 @@ _dsh_err() { echo "ERR: $*" >>"${OUT}"; }
 _dsh_fix() { echo "FIX: $*" >>"${OUT}"; }
 
 for fn in set_state record_state_fact state_fact record_state_fact_once get_current_state rpi_connect_pkg_installed rpi_connect_opted_in \
-    configure_rpi_connect_for_console configure_docker_log_defaults harden_pi_security offer_autologin_removal; do
+    configure_rpi_connect_for_console configure_docker_log_defaults harden_pi_security offer_autologin_removal \
+    normalize_prompt_answer answer_is_yes answer_is_no normalize_yes_no_choice; do
     # shellcheck disable=SC1090
     source <(cut_fn "${fn}")
 done
@@ -308,6 +318,8 @@ prompt_case() {
         echo "STATE_FILE='${STATE_FILE}'; OUT='${OUT}'; DRY_RUN=0; CYAN=''; NC=''"
         echo 'print_step() { :; }; print_status() { :; }; print_success() { :; }; print_warning() { :; }; print_debug() { :; }; log_info() { :; }'
         echo 'is_state_complete() { return 1; }'
+        cut_fn normalize_prompt_answer
+        cut_fn answer_is_yes
         echo 'pgrep() { return 1; }'
         echo 'sudo() { echo "sudo $*" >>"${FAKE_STATE}/sudo.log"; case "$1" in apt) echo "apt $*" >>"${FAKE_STATE}/apt.log";; esac; return 0; }'
         if [[ -n "${preset}" ]]; then
@@ -704,6 +716,10 @@ main_case() {
                 *) ;;
             esac
         }
+        if [[ "${mode}" == reboot-early ]]; then
+            check_reboot_required() { echo reboot-check >>"${T_TMP}/main.steps"; return 0; }
+            perform_reboot() { echo reboot >>"${T_TMP}/main.steps"; exit 0; }
+        fi
         # shellcheck disable=SC1090
         source <(cut_fn main)
         main
@@ -747,6 +763,9 @@ t_lacks "it does not claim the setup completed" "${MAIN_OUT}" "setup completed s
 main_case completed
 t_lacks "a real run prints no preview notice" "${MAIN_OUT}" "nothing is recorded"
 t_has "and still says the setup completed" "${MAIN_OUT}" "setup completed successfully"
+main_case reboot-early
+t_eq "a required reboot exits successfully" "${MAIN_RC}" 0
+t_eq "a required reboot happens before post-install setup steps" "$(<"${T_TMP}/main.steps")" "$(printf 'reboot-check\nreboot')"
 
 #===============================================================================
 t_section "the autologin offer: made on every run, and not by harden_pi_security"
@@ -856,6 +875,27 @@ echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
 preview_step "Tailscale, answered yes" "y" setup_tailscale
 t_has "Tailscale says what it would do" "$(out_text)" "[DRY-RUN] Would install Tailscale and run tailscale up"
 preview_step "Tailscale, answered no" "n" setup_tailscale
+
+t_section "Tailscale negative answers are normalized"
+new_env
+(
+    sudo() { printf 'sudo %s\n' "$*" >>"${FAKE_STATE}/tailscale.log"; return 0; }
+    ip() {
+        case "$*" in
+            "-4 route show default") echo "default via 192.0.2.1 dev eth0" ;;
+            "-4 route show dev eth0 proto kernel scope link") echo "192.0.2.0/24 dev eth0 proto kernel scope link" ;;
+        esac
+    }
+    tailscale() { :; }
+    HAVE_TAILSCALE=1
+    DS_NEW_HOSTNAME=""
+    setup_tailscale
+) >"${OUT}" 2>&1 <<< $'y\nNo\n NO \nno'
+t_has "the setup remains opted in" "$(<"${FAKE_STATE}/tailscale.log")" "sudo tailscale set --accept-dns=false"
+t_lacks "No declines Tailscale SSH" "$(<"${FAKE_STATE}/tailscale.log")" "--ssh"
+t_lacks "trimmed uppercase NO declines subnet routing" "$(<"${FAKE_STATE}/tailscale.log")" "--advertise-routes="
+t_lacks "no declines exit-node advertising" "$(<"${FAKE_STATE}/tailscale.log")" "--advertise-exit-node"
+
 pi5_preview() {
     detect_pi_model() { echo pi5; }
     systemctl() { echo graphical.target; }
@@ -894,6 +934,27 @@ t_has "it says it would have" "$(out_text)" "[DRY-RUN] Would reboot"
 ) >>"${OUT}" 2>&1
 t_ok "a real run still does" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
 
+new_env
+echo "DOCKER_VERIFY" >"${STATE_FILE}"
+cp "${STATE_FILE}" "${T_TMP}/reboot-state.before"
+(
+    set -e
+    ds_unlock_update_verify() { return 0; }
+    sudo() { echo "sudo $*" >>"${FAKE_STATE}/sudo.log"; return 0; }
+    safe_reboot
+    echo "continued" >"${T_TMP}/after-reboot"
+)
+t_ok "a successful reboot request does not record a later step" cmp -s "${STATE_FILE}" "${T_TMP}/reboot-state.before"
+t_not "setup does not continue after a successful reboot request" test -e "${T_TMP}/after-reboot"
+REBOOT_RC=0
+(
+    set -e
+    ds_unlock_update_verify() { return 0; }
+    sudo() { return 42; }
+    safe_reboot
+) >/dev/null 2>&1 || REBOOT_RC=$?
+t_eq "a failed reboot request remains a failure" "${REBOOT_RC}" 42
+
 # The sequence this is for: a preview, then the real run, from a state before stack hardening. The real functions of the
 # steps a preview prints run inside the real main; the steps that need a Pi (packages, Docker, the playbook, the containers)
 # are stubs, and the ones that work on the stack log that they ran. The control is a real run with no preview before it:
@@ -917,6 +978,7 @@ main_seq() {
         # the answers are on stdin, and the suite's sudo mock drains its input, so the commands here must not see it
         sudo() {
             echo "sudo $*" >>"${FAKE_STATE}/sudo.log"
+            [[ "$*" != *"tailscale set"* ]] || echo "tailscale" >>"${T_TMP}/seq.steps"
             case "$1" in
                 ufw | systemctl | apt-get | loginctl | journalctl | sshd) "$@" </dev/null ;;
                 *) ;;
@@ -956,6 +1018,7 @@ t_eq "control: the setup is complete" "$(get_current_state)" "COMPLETE"
 t_ok "control: the fact survived" state_has "PI5_PREV_TARGET=graphical.target"
 t_has "control: stack hardening ran" "$(<"${T_TMP}/seq.steps")" "stack hardening"
 t_has "control: the security services ran" "$(<"${T_TMP}/seq.steps")" "security services"
+t_ok "Tailscale is configured before ntfy is written" awk '/^tailscale$/ {ts=NR} /^security services$/ {security=NR} END {exit !(ts && security && ts < security)}' "${T_TMP}/seq.steps"
 t_ok "control: the firewall was enabled" ufw_ran enable
 t_has "control: Tailscale was set up" "$(seq_commands)" "sudo tailscale set"
 cp "${STATE_FILE}" "${T_TMP}/control.state"
@@ -1061,6 +1124,27 @@ main_end 0 TAILSCALE_SETUP $'y'
 t_ok "a yes does" grep -q 'sudo reboot' "${FAKE_STATE}/sudo.log"
 
 # --reset throws the state and the saved answers away, which is the opposite of a preview that changes nothing
+# for the next run; the same goes for a DRY_RUN=1 --reset, so it only says what it would delete
+for fn in generate_ansible_config; do
+    # shellcheck disable=SC1090
+    source <(cut_fn "${fn}")
+done
+new_env
+CONFIG_FILE="${T_TMP}/env/config"
+DS_INTERNET_PI_DIR="${T_TMP}/env/internet-pi"
+mkdir -p "${DS_INTERNET_PI_DIR}" "${T_TMP}/env/pi-hole"
+printf 'original compose\n' >"${T_TMP}/env/pi-hole/docker-compose.yml"
+printf 'ENABLE_PIHOLE=Y\nENABLE_MONITORING=N\nENABLE_SHELLY=N\nENABLE_AIRGRADIENT=N\nENABLE_STARLINK=N\n' >"${CONFIG_FILE}"
+DS_CONFIG_DIR="${T_TMP}/env"
+PIHOLE_ENV_FILE="${DS_CONFIG_DIR}/pi-hole/.env"
+get_timezone() { echo UTC; }
+ds_pihole_dir() { echo "${DS_CONFIG_DIR}/pi-hole"; }
+ds_env_ensure() { return 0; }
+generate_ansible_config >/dev/null 2>&1
+t_has "reset does not re-enable Pi-hole in the playbook config" "$(<"${DS_INTERNET_PI_DIR}/config.yml")" "pihole_enable: false"
+t_eq "the existing compose file is preserved" "$(<"${DS_CONFIG_DIR}/pi-hole/docker-compose.yml")" "original compose"
+
+# --reset throws away the state and the saved answers, which is the opposite of a preview that changes nothing
 # for the next run; the same goes for a DRY_RUN=1 --reset, so it only says what it would delete
 # shellcheck disable=SC1090
 source <(cut_fn reset_setup_state)

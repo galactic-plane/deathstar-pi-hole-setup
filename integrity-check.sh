@@ -332,7 +332,7 @@ print_check() {
     # Extract script name if check name contains .sh
     if [[ "${check_name}" =~ ([a-z-]+\.sh) ]]; then
         local script_name="${BASH_REMATCH[1]}"
-        track_script_status "${script_name}" "${status}"
+        track_script_status "$(basename "${script_name}")" "${status}"
     fi
     
     # Use rich helper wrapper
@@ -1070,7 +1070,7 @@ print_script_status_table() {
                 local script_name
                 script_name=$(basename "${script}")  # Show just the filename
                 local status
-                status="${SCRIPT_STATUS[${script}]:-PASS}"
+                status="${SCRIPT_STATUS[${script_name}]:-PASS}"
                 local status_display=""
                 
                 case "${status}" in
@@ -1119,7 +1119,7 @@ console.print(table)
             local script_name
             script_name=$(basename "${script}")
             local status
-            status="${SCRIPT_STATUS[${script}]:-PASS}"
+            status="${SCRIPT_STATUS[${script_name}]:-PASS}"
             local status_icon=""
             local status_color=""
             

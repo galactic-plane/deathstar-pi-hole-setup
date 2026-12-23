@@ -511,7 +511,7 @@ ds_security_ensure_override() {
 
     if [[ "${moving}" == false ]]; then
         case "${DS_UNBOUND_SWAP}" in
-            blocked | rolled-back | custom) held="${DS_UNBOUND_SWAP}" ;;
+            blocked | rolled-back | rollback-failed | custom) held="${DS_UNBOUND_SWAP}" ;;
             *) ;;
         esac
         if [[ -f "${override}" ]] && grep -qE '^  unbound:' "${override}"; then
@@ -533,6 +533,7 @@ ds_security_ensure_override() {
         case "${held}" in
             blocked) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} is blocked (see above)" ;;
             rolled-back) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} was rolled back (the next update.sh tries it again)" ;;
+            rollback-failed) _dsh_err "Leaving ${override} as it is: Unbound's rollback failed; inspect its actual state before changing its definition" ;;
             waiting) _dsh_info "Leaving ${override} as it is: its Unbound is a retired image that the checked move to ${DS_UNBOUND_IMAGE} replaces first" ;;
             *) _dsh_info "Leaving ${override} as it is: its definition of Unbound is not one this repo knows, so it is yours" ;;
         esac
@@ -1659,11 +1660,12 @@ _dss_unbound_swap_rollback() {
     local old_image="$1" restored=true
     _dsh_err "Rolling Unbound back to ${old_image} from the copies taken before the move..."
     _dss_unbound_restore_copies || restored=false
-    DS_UNBOUND_SWAP="rolled-back"
     if [[ "${restored}" == "true" ]] && _dss_unbound_swap_start "${old_image}" answers; then
+        DS_UNBOUND_SWAP="rolled-back"
         _dsh_ok "The previous Unbound (${old_image}) runs again and DNS answers - the update did not change the resolver"
         return 0
     fi
+    DS_UNBOUND_SWAP="rollback-failed"
     _dsh_err "THE ROLLBACK DID NOT COMPLETE - DNS may not be answering"
     _dsh_fix "Follow $(ds_monitoring_dir)/unbound/ROLLBACK.txt (it also has a way to answer DNS from a public resolver meanwhile)"
     return 1

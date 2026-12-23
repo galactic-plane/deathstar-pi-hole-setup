@@ -772,6 +772,18 @@ published_bindings() {
     done <<<"${out}"
 }
 
+# The host bindings a container publishes for UDP, one "address:port" per line.
+published_udp_bindings() {
+    local out line
+    have docker || return 0
+    out=$(timeout 10 docker port "$1" 2>/dev/null) || out=""
+    while IFS= read -r line; do
+        if [[ "${line}" == *"/udp -> "* ]]; then
+            printf '%s\n' "${line#*"/udp -> "}"
+        fi
+    done <<<"${out}"
+}
+
 # How far the "address:port" lines in $1 reach: all (every interface), address
 # (one address other than loopback), loopback, or none
 bindings_scope() {
@@ -1419,7 +1431,7 @@ check_monitoring() {
 # Security services
 #===============================================================================
 check_unbound() {
-    local out rc last value tcp_conns answer ad_re logs log_lines bindings image mounts conf conf_file
+    local out rc last value tcp_conns answer ad_re logs log_lines bindings udp_bindings image mounts conf conf_file
     section "Unbound"
     check_container unbound "Unbound" || return 0
 
@@ -1496,7 +1508,20 @@ check_unbound() {
 
     bindings=$(published_bindings "${C_NAME}")
     case "$(bindings_scope "${bindings}")" in
-        none) pass "Unbound publishes no port - only Pi-hole, on the same Docker network, can reach it" ;;
+        none)
+            udp_bindings=$(published_udp_bindings "${C_NAME}")
+            if [[ -z "${udp_bindings}" ]]; then
+                pass "Unbound publishes no port - only Pi-hole, on the same Docker network, can reach it"
+            else
+                case "$(bindings_scope "${udp_bindings}")" in
+                    loopback) note "Unbound is published only on UDP (${udp_bindings//$'\n'/, }) and has no TCP publication; the live Pi publishes nothing" ;;
+                    *)
+                        warn "Unbound is published on UDP (${udp_bindings//$'\n'/, }) but has no TCP publication; the live Pi publishes nothing"
+                        fix "Remove the ports: lines of the unbound service in ~/internet-monitoring/docker-compose.yml, then docker compose up -d unbound"
+                        ;;
+                esac
+            fi
+            ;;
         loopback) note "Unbound is published on ${bindings//$'\n'/, } - harmless, but the live Pi publishes nothing" ;;
         *)
             warn "Unbound is published on ${bindings//$'\n'/, } - other hosts can query it; the live Pi publishes nothing"

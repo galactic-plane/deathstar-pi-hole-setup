@@ -538,6 +538,7 @@ fake_docker() {
             ctr="${*: -1}"
             case "$*" in
                 *".Config.Image"*) state_cat "docker.image.${ctr}" || exit 1 ;;
+                *".State.Status"*) state_cat "docker.status.${ctr}" || exit 1 ;;
                 *".Mounts"*) state_cat "docker.mounts.${ctr}" || true ;;
                 *) exit 1 ;;
             esac

@@ -544,6 +544,7 @@ export ASK_NEW=no-dnssec UP_FAIL_AT=2
 run_swap "${WORK}/s2c.out"
 t_eq "returns 1" "${RC}" 1
 t_ok "it says the rollback did not complete" grep -q 'ROLLBACK DID NOT COMPLETE' "${WORK}/s2c.out"
+t_eq "an unverified rollback is recorded as failed" "${DS_UNBOUND_SWAP}" "rollback-failed"
 t_ok "and points at ROLLBACK.txt" grep -q 'ROLLBACK.txt' "${WORK}/s2c.out"
 t_has "the problem is recorded" "${DS_SECURITY_PROBLEMS[*]}" "incomplete"
 
@@ -1495,5 +1496,22 @@ printf '%s\n' "c1 sha-b" >"${ST}/cimg"
 t_eq "the retired mvance image is listed without any record" "$(ds_rollback_images)" "${OLD_IMG}"
 printf '%s\n' "${OLD_IMG}" >"${DIR}/unbound/replaced-image"
 t_eq "and listed once when the record names it too" "$(ds_rollback_images)" "${OLD_IMG}"
+
+# update.sh must not claim the old image runs when the rollback did not complete.
+UPDATE="${T_PI}/update.sh"
+for fn in add_attention note_unbound_swap_outcome; do
+    # shellcheck disable=SC1090
+    source <(sed -n "/^${fn}() {/,/^}/p" "${UPDATE}")
+done
+UPDATE_ATTENTION=()
+CONFIG_DIR="${HOME_DIR}"
+DS_UNBOUND_SWAP="rollback-failed"
+_dss_unbound_cid() { printf 'unbound-id'; }
+_dss_unbound_running_image() { printf 'resolver-test-image'; }
+_dsh_docker() { printf 'exited'; }
+note_unbound_swap_outcome
+t_has "rollback failure is explicit" "${UPDATE_ATTENTION[*]}" "rollback FAILED"
+t_has "the actual container state is reported" "${UPDATE_ATTENTION[*]}" "exited with image resolver-test-image"
+t_lacks "failed rollback is not reported as running the old image" "${UPDATE_ATTENTION[*]}" "still runs its old image"
 
 t_finish
