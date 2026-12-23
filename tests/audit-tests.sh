@@ -29,11 +29,14 @@
 T_NAME="audit"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/unlock.sh"
 
 export FAKE_STATE="${T_TMP}/state"
 export HOME="${T_TMP}/home"
 export DS_AUDIT_ROOT="${T_TMP}/root"
-t_fake_commands sudo systemctl sshd dpkg-query pgrep ps vcgencmd smartctl nvme rpi-eeprom-update systemd-analyze docker ufw
+t_fake_commands sudo systemctl sshd dpkg-query pgrep ps vcgencmd smartctl nvme rpi-eeprom-update systemd-analyze docker ufw \
+    "${UNLOCK_FAKES[@]}"
 
 # shellcheck disable=SC1091
 source "${T_PI}/pi-audit.sh"
@@ -1151,14 +1154,336 @@ rm -rf "${DS_AUDIT_ROOT}/proc"
 eval "${BRIDGE_FNS}"
 
 #===============================================================================
+t_section "piped into a shell, the audit still runs"
+#===============================================================================
+# PR #5: "bash -s" leaves BASH_SOURCE empty, so the audit ran nothing and exited 0
+piped="$(bash -s -- --help <"${T_PI}/pi-audit.sh" 2>&1)"
+t_eq "bash -s -- --help succeeds" "$?" 0
+t_has "and prints the help" "${piped}" "Usage:"
+piped="$(bash -s -- --nonsense <"${T_PI}/pi-audit.sh" 2>&1)"
+t_eq "an unknown option is refused, not passed over" "$?" 64
+
+#===============================================================================
+t_section "SSH Include files are read in the order sshd reads them"
+#===============================================================================
+# PR #5 review: compgen answers in directory order, and sshd -T is root-only, so a later file could win
+reset
+ROOT_ACCESS=denied
+put "${DS_AUDIT_ROOT}/etc/ssh/sshd_config" "Include /etc/ssh/sshd_config.d/*.conf"
+put "${DS_AUDIT_ROOT}/etc/ssh/sshd_config.d/50-cloud.conf" "X11Forwarding yes"
+put "${DS_AUDIT_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf" "X11Forwarding no"
+(
+    compgen() { command compgen "$@" | sort -r; }
+    check_ssh_x11
+) >"${T_TMP}/out" 2>&1
+t_has "50-cloud.conf is read first, so its yes wins" "$(<"${T_TMP}/out")" "[WARN] SSH X11 forwarding is on"
+
+#===============================================================================
+t_section "disk encryption: an encrypted root as it should be"
+#===============================================================================
+FW="${DS_AUDIT_ROOT}/boot/firmware"
+encrypted() {
+    reset
+    unlock_layout "${DS_AUDIT_ROOT}" "${FAKE_STATE}"
+    unlock_backup_user "${DS_AUDIT_ROOT}" "${FAKE_STATE}"
+}
+encrypted
+mkdir -p "${T_TMP}/unpack"
+TMPDIR="${T_TMP}/unpack" run check_encryption
+t_has "its own section" "${OUT}" "== Disk encryption =="
+t_has "/ and crypttab agree" "${OUT}" "[PASS] / is on the dm-crypt mapping cryptroot, and its crypttab entry names the LUKS container it is opened from (/dev/nvme0n1p2)"
+t_has "the initramfs option" "${OUT}" "[PASS] crypttab unlocks cryptroot in the initramfs"
+t_has "the cipher" "${OUT}" "[PASS] The root is a LUKS2 container encrypted with aes-xts-plain64"
+t_has "the KDF" "${OUT}" "[PASS] The keyslots derive their keys with Argon2id"
+t_has "two keyslots" "${OUT}" "[PASS] 2 LUKS keyslots are in use"
+t_has "the hooks" "${OUT}" "[PASS] The initramfs hooks of the remote unlock are in place and executable"
+t_has "the image" "${OUT}" "[PASS] The boot image initramfs_2712 holds Dropbear, Tailscale, cryptsetup, the cryptroot entry and authorized_keys (2 key(s) authorized)"
+t_has "the boot order" "${OUT}" "[PASS] EEPROM BOOT_ORDER is 0xf146: NVMe first"
+t_has "the backup account is locked" "${OUT}" "[PASS] pi-backup is locked"
+t_has "and its key restricted" "${OUT}" "[PASS] pi-backup's 1 authorized key(s) carry a forced command and a source restriction"
+t_has "the command line" "${OUT}" "[PASS] The kernel command line's root= selects the encrypted root"
+counts "healthy" 11 0 0
+t_lacks "no key material is printed" "${OUT}" "AAAAFAKE"
+t_lacks "nor a key's comment" "${OUT}" "owner-"
+t_lacks "nor the LUKS UUID" "${OUT}" "${UNLOCK_UUID}"
+t_eq "the unpacked image, which holds key material, is removed" "$(find "${T_TMP}/unpack" -mindepth 1 | wc -l | tr -d ' ')" 0
+
+#===============================================================================
+t_section "disk encryption: a machine without an encrypted root"
+#===============================================================================
+reset
+put "${DS_AUDIT_ROOT}/etc/fstab" "PARTUUID=0a1b2c3d-02 / ext4 defaults,noatime 0 1"
+state findmnt.source /dev/nvme0n1p2
+state lsblk.tree "/dev/nvme0n1p2 part
+/dev/nvme0n1 disk"
+run check_encryption
+t_has "it is said plainly" "${OUT}" "[INFO] The root file system is not encrypted (/ is on /dev/nvme0n1p2"
+counts "and is not a finding" 0 0 0
+t_eq "no header is read and no image opened" "$(calls | grep -cE '^(cryptsetup|lsinitramfs|unmkinitramfs) ' || true)" 0
+put "${DS_AUDIT_ROOT}/etc/crypttab" "data /dev/sda1 /root/data.key luks"
+run check_encryption
+t_has "an encrypted data disk is not an encrypted root" "${OUT}" "[INFO] The root file system is not encrypted"
+put "${DS_AUDIT_ROOT}/etc/crypttab" "data UUID=11111111-2222-3333-4444-555555555555 none luks,initramfs"
+run check_encryption
+t_has "nor one unlocked early, beside a root fstab names by its partition" "${OUT}" "[INFO] The root file system is not encrypted"
+
+#===============================================================================
+t_section "disk encryption: the LUKS container"
+#===============================================================================
+encrypted
+unlock_luks_json 1 >"${FAKE_STATE}/luks.dump.json"
+run check_encryption
+t_has "a single keyslot fails" "${OUT}" "[FAIL] Only 1 LUKS keyslot is in use"
+t_eq "and counts as a failure" "${FAIL_COUNT}" 1
+encrypted
+unlock_luks_json 2 aes-cbc-essiv:sha256 pbkdf2 >"${FAKE_STATE}/luks.dump.json"
+run check_encryption
+t_has "another cipher fails" "${OUT}" "[FAIL] The LUKS2 container is encrypted with aes-cbc-essiv:sha256, not aes-xts-plain64"
+t_has "a PBKDF2 keyslot fails" "${OUT}" "[FAIL] A keyslot derives its key with argon2id,pbkdf2, not Argon2id"
+encrypted
+state luks.version 1
+run check_encryption
+t_has "LUKS1 fails" "${OUT}" "[FAIL] /dev/nvme0n1p2 holds a LUKS1 container, not LUKS2"
+encrypted
+rm -f "${FAKE_STATE}/luks.version"
+run check_encryption
+t_has "no LUKS header fails" "${OUT}" "[FAIL] /dev/nvme0n1p2 holds no LUKS header"
+encrypted
+ROOT_ACCESS=denied
+run check_encryption
+t_has "without root the header is not guessed at" "${OUT}" "[INFO] The LUKS header was not checked: reading it needs root"
+t_eq "and nothing fails for want of root" "${FAIL_COUNT}" 0
+
+#===============================================================================
+t_section "disk encryption: crypttab and the root it names"
+#===============================================================================
+encrypted
+printf 'cryptroot UUID=deadbeef-0000-0000-0000-000000000000 none luks,initramfs\n' >"${DS_AUDIT_ROOT}/etc/crypttab"
+run check_encryption
+t_has "another container's UUID fails" "${OUT}" "[FAIL] The crypttab entry of cryptroot does not name the LUKS container"
+encrypted
+printf 'cryptroot UUID=%s none luks\n' "${UNLOCK_UUID}" >"${DS_AUDIT_ROOT}/etc/crypttab"
+run check_encryption
+t_has "no initramfs option fails" "${OUT}" "[FAIL] The crypttab entry of cryptroot lacks the initramfs option"
+encrypted
+: >"${DS_AUDIT_ROOT}/etc/crypttab"
+run check_encryption
+t_has "no crypttab entry fails" "${OUT}" "[FAIL] / is on the dm-crypt mapping cryptroot (on /dev/nvme0n1p2), but /etc/crypttab has no entry for it"
+encrypted
+state findmnt.source /dev/nvme0n1p3
+state lsblk.tree "/dev/nvme0n1p3 part"
+run check_encryption
+t_has "crypttab sets up a root that / is not on" "${OUT}" "[FAIL] crypttab sets up cryptroot as an encrypted root, but / is mounted from /dev/nvme0n1p3"
+
+#===============================================================================
+t_section "disk encryption: the hooks and the boot image"
+#===============================================================================
+encrypted
+rm -f "${DS_AUDIT_ROOT}/etc/initramfs-tools/hooks/tailscale"
+run check_encryption
+t_has "a missing hook fails" "${OUT}" "[FAIL] /etc/initramfs-tools/hooks/tailscale is missing"
+encrypted
+chmod 644 "${DS_AUDIT_ROOT}/etc/initramfs-tools/hooks/pi-encryption-modules"
+run check_encryption
+t_has "a hook that is not executable fails" "${OUT}" "[FAIL] /etc/initramfs-tools/hooks/pi-encryption-modules is not executable"
+for part in "dropbear:Dropbear" "tailscaled:the Tailscale daemon" "state:the Tailscale state" "cryptsetup:cryptsetup" \
+    "keys-file:authorized_keys" "keys:a key in authorized_keys" "crypttab:cryptroot in its cryptroot/crypttab" \
+    "modules:the modules of the boot kernel (${UNLOCK_KERNEL})"; do
+    encrypted
+    unlock_image "${FW}/initramfs_2712" "${part%%:*}"
+    run check_encryption
+    t_has "an image without ${part#*:} fails" "${OUT}" "[FAIL] The boot image initramfs_2712 lacks ${part#*:}"
+done
+encrypted
+unlock_image "${FW}/initramfs_2712" tree
+run check_encryption
+t_has "an image with no module tree at all fails" "${OUT}" "[FAIL] The boot image initramfs_2712 lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
+encrypted
+UNLOCK_IMAGE_SOURCE="UUID=deadbeef-0000-0000-0000-000000000000" unlock_image "${FW}/initramfs_2712"
+run check_encryption
+t_has "an image that unlocks another device fails" "${OUT}" "lacks a crypttab source that names /dev/nvme0n1p2"
+encrypted
+UNLOCK_IMAGE_SOURCE="LABEL=other-disk" unlock_image "${FW}/initramfs_2712"
+run check_encryption
+t_has "a source that cannot be compared is reported unchecked" "${OUT}" "but whether its cryptroot entry opens /dev/nvme0n1p2 was not checked (a LABEL= source)"
+t_lacks "not as a complete image" "${OUT}" "[PASS] The boot image"
+t_eq "as a warning" "${WARN_COUNT} ${FAIL_COUNT}" "1 0"
+encrypted
+state lsblk.label.nvme0n1p2 cryptpi
+printf 'cryptroot LABEL=cryptpi none luks,initramfs\n' >"${DS_AUDIT_ROOT}/etc/crypttab"
+UNLOCK_IMAGE_SOURCE="LABEL=cryptpi" unlock_image "${FW}/initramfs_2712"
+run check_encryption
+t_has "the container's label in crypttab is compared" "${OUT}" "[PASS] / is on the dm-crypt mapping cryptroot"
+t_eq "and nothing is left unchecked" "${WARN_COUNT} ${FAIL_COUNT}" "0 0"
+encrypted
+printf 'initramfs initrd.img-6.1.0+rpt-rpi-2712 followkernel\n' >>"${FW}/config.txt"
+unlock_image "${FW}/initrd.img-6.1.0+rpt-rpi-2712" modules
+run check_encryption
+t_has "an older release's initramfs beside a newer kernel fails" "${OUT}" \
+    "[FAIL] The boot image initrd.img-6.1.0+rpt-rpi-2712 lacks the modules of the boot kernel (${UNLOCK_KERNEL})"
+encrypted
+rm -f "${FW}/config.txt"
+unlock_image "${DS_AUDIT_ROOT}/boot/initrd.img-9.9.9-generic"
+run check_encryption
+t_has "away from a Pi the initrd's name still says which modules it needs" "${OUT}" \
+    "lacks the modules of the boot kernel (9.9.9-generic)"
+encrypted
+echo CORRUPT >"${FW}/initramfs_2712"
+run check_encryption
+t_has "an unreadable image fails" "${OUT}" "[FAIL] The boot image initramfs_2712 is missing or is not a readable initramfs"
+encrypted
+: >"${FW}/config.txt"
+run check_encryption
+t_has "a config.txt that loads no initramfs fails" "${OUT}" "[FAIL] The firmware loads no initramfs"
+encrypted
+echo "kern" >"${FW}/kernel_2712.img"
+run check_encryption
+t_has "a kernel that is no copy of an installed one is a warning" "${OUT}" "[WARN] kernel_2712.img on the boot partition is not a copy of any installed kernel"
+t_eq "and nothing fails" "${FAIL_COUNT}" 0
+
+#===============================================================================
+t_section "disk encryption: boot settings that load other files, and the kernel command line"
+#===============================================================================
+for line in "include extra.txt:config.txt includes another file" "os_prefix=next/:config.txt sets os_prefix"; do
+    encrypted
+    echo "${line%%:*}" >>"${FW}/config.txt"
+    run check_encryption
+    t_has "${line%%:*} fails" "${OUT}" "[FAIL] ${line#*:}: which files the firmware boots cannot be told"
+    t_lacks "${line%%:*}: no image is certified" "${OUT}" "[PASS] The boot image"
+    t_eq "${line%%:*}: one failure" "${FAIL_COUNT}" 1
+done
+encrypted
+printf '[pi4]\nkernel=kernel8.img\n[all]\n' >>"${FW}/config.txt"
+run check_encryption
+t_has "another model's settings do not count" "${OUT}" "[PASS] The boot image initramfs_2712"
+encrypted
+printf 'console=tty1 root=PARTUUID=0a1b2c3d-02 rootwait\n' >"${FW}/cmdline.txt"
+run check_encryption
+t_has "a command line naming the raw partition fails" "${OUT}" "[FAIL] The kernel command line's root= does not select the encrypted root"
+t_eq "and it is the only failure" "${FAIL_COUNT}" 1
+
+#===============================================================================
+t_section "disk encryption: the EEPROM boot order"
+#===============================================================================
+# boot_order <eeprom configuration>
+boot_order() {
+    encrypted
+    state eeprom-config "$1"
+    run check_encryption
+}
+boot_order "[all]
+BOOT_ORDER=0xf1462"
+t_has "a network-first order is a warning" "${OUT}" "[WARN] EEPROM BOOT_ORDER is 0xf1462: network boot is tried first"
+t_eq "one warning, no failure" "${WARN_COUNT} ${FAIL_COUNT}" "1 0"
+boot_order "[all]
+BOOT_ORDER=0xf41"
+t_has "another order is a warning" "${OUT}" "[WARN] EEPROM BOOT_ORDER is 0xf41, not the normal NVMe-first 0xf146"
+boot_order "[all]
+BOOT_UART=1"
+t_has "no order at all is a warning" "${OUT}" "[WARN] The EEPROM sets no BOOT_ORDER"
+boot_order "[pi4]
+BOOT_ORDER=0xf41
+[all]
+BOOT_ORDER=0xf146"
+t_has "another model's section is not read" "${OUT}" "[PASS] EEPROM BOOT_ORDER is 0xf146"
+encrypted
+printf 'Raspberry Pi 4 Model B Rev 1.5\0' >"${DS_AUDIT_ROOT}/proc/device-tree/model"
+run check_encryption
+t_has "on another model the Pi 5 order is not expected" "${OUT}" "[INFO] EEPROM BOOT_ORDER is 0xf146 (Raspberry Pi 4 Model B"
+encrypted
+HIDDEN="rpi-eeprom-config"
+run check_encryption
+t_has "without rpi-eeprom-config" "${OUT}" "[INFO] The EEPROM boot order was not checked"
+t_eq "rpi-eeprom-config is only ever asked to print" "$(calls | grep -c '^rpi-eeprom-config .' || true)" 0
+
+#===============================================================================
+t_section "disk encryption: the pull-backup account"
+#===============================================================================
+encrypted
+rm -f "${FAKE_STATE}/getent.pi-backup"
+run check_encryption
+t_has "no account is only said" "${OUT}" "[INFO] There is no pi-backup user"
+t_eq "and is not a finding" "${WARN_COUNT} ${FAIL_COUNT}" "0 0"
+for status in P NP; do
+    encrypted
+    echo "${status}" >"${FAKE_STATE}/passwd.status.pi-backup"
+    run check_encryption
+    t_has "a password status of ${status} fails" "${OUT}" "[FAIL] pi-backup is not locked: passwd -S shows ${status}"
+done
+# key_case <name> <expected line> <authorized_keys line>...
+key_case() {
+    local name="$1" want="$2"
+    shift 2
+    encrypted
+    unlock_backup_user "${DS_AUDIT_ROOT}" "${FAKE_STATE}" "$@"
+    run check_encryption
+    t_has "${name}" "${OUT}" "${want}"
+}
+unrestricted="[FAIL] 1 of pi-backup's 1 authorized key(s) lack"
+key_case "a plain key fails" "${unrestricted}" 'ssh-ed25519 AAAAFAKE backup-host'
+key_case "no from= fails" "${unrestricted}" 'command="/usr/local/bin/backup-read" ssh-ed25519 AAAAFAKE backup-host'
+key_case "no command= fails" "${unrestricted}" 'from="192.0.2.10" ssh-ed25519 AAAAFAKE backup-host'
+key_case "from=\"*\" restricts nothing" "${unrestricted}" 'command="/bin/true",from="*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "nor does every address" "${unrestricted}" 'command="/bin/true",from="0.0.0.0/0,::/0" ssh-ed25519 AAAAFAKE backup-host'
+key_case "an allow-all pattern opens a list" "${unrestricted}" 'command="/bin/true",from="192.0.2.10,*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "so does a wildcard-only address" "${unrestricted}" 'command="/bin/true",from="*.*.*.*" ssh-ed25519 AAAAFAKE backup-host'
+key_case "or half of the internet" "${unrestricted}" 'command="/bin/true",from="0.0.0.0/1" ssh-ed25519 AAAAFAKE backup-host'
+key_case "only exceptions restrict nothing" "${unrestricted}" 'command="/bin/true",from="!192.0.2.1" ssh-ed25519 AAAAFAKE backup-host'
+key_case "exceptions to real networks are fine" "[PASS] pi-backup's 1 authorized key(s)" \
+    'command="/bin/true",from="!192.0.2.1,192.0.2.0/24,10.0.0.0/8" ssh-ed25519 AAAAFAKE backup-host'
+key_case "options inside a quoted command do not count" "${unrestricted}" 'command="x from=y",no-pty ssh-ed25519 AAAAFAKE backup-host'
+key_case "quoted blanks and commas are part of the command" "[PASS] pi-backup's 1 authorized key(s)" \
+    'command="rsync --server -logDtpr . /, x",from="192.0.2.10,198.51.100.0/24" ssh-ed25519 AAAAFAKE backup-host'
+key_case "one restricted and one not" "[FAIL] 1 of pi-backup's 2 authorized key(s) lack" \
+    'command="/bin/true",from="192.0.2.10" ssh-ed25519 AAAAFAKE backup-host' 'ssh-rsa AAAAFAKE someone'
+key_case "no key is a warning" "[WARN] pi-backup has no authorized key" '# removed'
+
+#===============================================================================
+t_section "disk encryption: without the library"
+#===============================================================================
+encrypted
+(
+    unset -f ds_unlock_is_encrypted
+    check_encryption
+) >"${T_TMP}/out" 2>&1
+t_has "an encrypted machine is not passed over silently" "$(<"${T_TMP}/out")" "[WARN] Disk encryption was not checked: lib/boot_unlock.sh"
+reset
+(
+    unset -f ds_unlock_is_encrypted
+    check_encryption
+) >"${T_TMP}/out" 2>&1
+t_has "without a crypttab entry it is only said" "$(<"${T_TMP}/out")" "[INFO] Disk encryption was not checked"
+
+#===============================================================================
+t_section "the unlock node is expected to be offline on an encrypted root"
+#===============================================================================
+t_fake_commands tailscale
+tailnet='{"Self":{"ExitNodeOption":true},"Peer":{"a":{"HostName":"unlock-node","OS":"linux","Online":false,"Tags":["tag:initramfs"]},
+    "b":{"HostName":"laptop","OS":"linux","Online":true}}}'
+encrypted
+state tailscale.json "${tailnet}"
+run check_tailscale
+t_has "its offline node is expected" "${OUT}" "[PASS] No tailnet device is offline unexpectedly (off as expected: unlock-node)"
+t_eq "and not a warning" "${WARN_COUNT}" 0
+state tailscale.json "${tailnet/\"Online\":true/\"Online\":false}"
+run check_tailscale
+t_has "another offline device still warns" "${OUT}" "[WARN] Tailnet devices that are offline: laptop (linux)"
+reset
+state tailscale.json "${tailnet}"
+run check_tailscale
+t_has "without an encrypted root it warns as before" "${OUT}" "[WARN] Tailnet devices that are offline: unlock-node (linux)"
+rm -f "${T_TMP}/bin/tailscale"
+
+#===============================================================================
 t_section "the live Pi is healthy"
 #===============================================================================
-# The state the Pi is in after 2026-12-19: persistent journal, no autologin, a hand-made
+# The state the Pi is in after 2026-12-21: persistent journal, no autologin, a hand-made
 # NOPASSWD rule, Connect installed but off, no rule for 3000, X11 off, ModemManager off,
 # a healthy NVMe, no throttling (readable by root only, as /dev/vcio is), a current EEPROM, the
-# new Unbound with the old shim mounted, Pi-hole blocking switched off by its owner, and the two
+# new Unbound with the old shim mounted, Pi-hole blocking switched off by its owner, the two
 # noises that are known and not faults: a trickle of FTL "Connection prematurely closed" lines
-# and the speedtest target waiting for its first hourly scrape
+# and the speedtest target waiting for its first hourly scrape - and the LUKS2 root with its
+# remote unlock and pull-backup account
 unbound_live
 state "docker.mounts.${UB}" "/etc/localtime
 /etc/unbound/custom.conf.d
@@ -1193,10 +1518,13 @@ state docker.exec.pihole-FTL.dns.blocking.active "false"
 prom_targets prometheus:up nodeexp:up pihole:up ping:up speedtest:unknown
 ROOT_ACCESS=allowed
 rm -f "${FAKE_STATE}/vcgencmd.open"
+unlock_layout "${DS_AUDIT_ROOT}" "${FAKE_STATE}"
+unlock_backup_user "${DS_AUDIT_ROOT}" "${FAKE_STATE}"
 
 PASS_COUNT=0 WARN_COUNT=0 FAIL_COUNT=0
 {
     check_system_hardening
+    check_encryption
     check_throttling
     check_nvme
     check_eeprom
@@ -1220,5 +1548,6 @@ t_has "ModemManager is off" "${OUT}" "[PASS] ModemManager is off"
 t_has "NVMe" "${OUT}" "[PASS] NVMe nvme0 SMART is healthy"
 t_has "no throttling" "${OUT}" "[PASS] No under-voltage or throttling since boot"
 t_has "EEPROM" "${OUT}" "[PASS] The EEPROM bootloader is up to date"
+t_has "the encrypted root can be unlocked remotely" "${OUT}" "[PASS] The boot image initramfs_2712 holds Dropbear"
 
 t_finish

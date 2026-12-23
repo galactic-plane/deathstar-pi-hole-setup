@@ -17,6 +17,27 @@
 #===============================================================================
 
 #===============================================================================
+# Function: _rich_apt_unguarded
+# Description: Whether an apt install must be left alone: the root is encrypted
+#              and no unlock guard watches (lib/boot_unlock.sh), so the install
+#              could rebuild the initramfs unchecked (status.sh, remove.sh)
+# Parameters: None
+# Returns: 0 when apt must not be used
+#===============================================================================
+_rich_apt_unguarded() {
+    [[ "${DS_UNLOCK_GUARDED:-false}" != "true" ]] || return 1
+    if ! declare -F ds_unlock_is_encrypted >/dev/null; then
+        # shellcheck disable=SC1091
+        if ! source "$(dirname "${BASH_SOURCE[0]}")/boot_unlock.sh" 2>/dev/null; then
+            echo "⚠️  lib/boot_unlock.sh is missing, so no system package is installed: re-run push_to_pi.sh"
+            return 0
+        fi
+    fi
+    ds_unlock_is_encrypted || return 1
+    echo "⚠️  Encrypted root: packages are only installed by update.sh and setup.sh, which check the remote unlock"
+}
+
+#===============================================================================
 # Function: ensure_rich_available
 # Description: Ensures Rich library is installed and up-to-date for enhanced output
 # Parameters: None
@@ -27,6 +48,7 @@ ensure_rich_available() {
     
     # Check if python3 is available
     if ! command -v python3 >/dev/null 2>&1; then
+        ! _rich_apt_unguarded || return 1
         echo "❌ Python3 not found - installing Python3..."
         if sudo apt update >/dev/null 2>&1 && sudo apt install -y python3 >/dev/null 2>&1; then
             echo "✅ Python3 installed successfully"
@@ -38,6 +60,7 @@ ensure_rich_available() {
     
     # Check if pip3 is available
     if ! command -v pip3 >/dev/null 2>&1; then
+        ! _rich_apt_unguarded || return 1
         echo "❌ pip3 not found - installing pip3..."
         if sudo apt install -y python3-pip >/dev/null 2>&1; then
             echo "✅ pip3 installed successfully"
@@ -98,7 +121,7 @@ install_rich_with_fallback() {
     
     # Method 2: apt system package
     echo "🔄 Trying system package installation..."
-    if sudo apt update >/dev/null 2>&1 && sudo apt install -y python3-rich >/dev/null 2>&1; then
+    if ! _rich_apt_unguarded && sudo apt update >/dev/null 2>&1 && sudo apt install -y python3-rich >/dev/null 2>&1; then
         echo "✅ Rich installed via apt (system package)"
         return 0
     fi

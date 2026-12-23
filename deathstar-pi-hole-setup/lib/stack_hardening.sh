@@ -344,6 +344,33 @@ _dsh_restart_if_changed() {
     fi
 }
 
+# The monitoring stack is not restarted with a plain "up": that would recreate Unbound outside its checked move and let
+# Compose pull an image the update leaves alone (a held Prometheus, ntopng). Every other service starts as the update
+# starts it (_dss_up_services, lib/security_stack.sh); without that library nothing is pulled at all.
+_dsh_restart_monitoring() {
+    local dir="$1" flag="${2:-}" name="The monitoring stack" list svc
+    local -a services=()
+    if [[ "${DSH_CHANGED}" != "true" || "${flag}" == "--no-restart" ]]; then
+        return 0
+    fi
+    list="$(cd "${dir}" && _dsh_docker compose config --services 2>/dev/null)" || list=""
+    while IFS= read -r svc; do
+        [[ -n "${svc}" && "${svc}" != "unbound" ]] && services+=("${svc}")
+    done <<<"${list}"
+    if [[ ${#services[@]} -eq 0 ]]; then
+        _dsh_err "Docker Compose could not list the services of ${dir}, so ${name} was not restarted - check: cd ${dir} && docker compose config"
+        return 1
+    fi
+    _dsh_info "Restarting ${name} (not Unbound) to apply the updated configuration..."
+    if declare -F _dss_up_services >/dev/null; then
+        _dss_up_services --no-deps "${services[@]}" || return 1
+    elif ! (cd "${dir}" && _dsh_docker compose up -d --no-build --no-deps --pull never "${services[@]}"); then
+        _dsh_err "${name} failed to restart - check: cd ${dir} && docker compose logs"
+        return 1
+    fi
+    _dsh_ok "${name} restarted"
+}
+
 #===============================================================================
 # Pi-hole
 #===============================================================================
@@ -351,6 +378,24 @@ _dsh_restart_if_changed() {
 # Compatibility wrappers used by setup.sh
 ds_read_env_password()  { ds_env_read "$(ds_pihole_dir)" "PIHOLE_PASSWORD"; }
 ds_write_env_password() { ds_env_write "$(ds_pihole_dir)" "PIHOLE_PASSWORD" "$1"; }
+
+#-------------------------------------------------------------------------------
+# Function: ds_install_padd
+# Installs the pinned PADD release (stack_versions.sh) into the Pi-hole
+# container: downloaded next to the installed copy, checked against its
+# SHA-256 and only then moved into place, so a failed or altered download
+# leaves what was there. setup.sh and update.sh use it.
+#-------------------------------------------------------------------------------
+ds_install_padd() {
+    _dsh_docker exec pihole bash -c '
+        new=/usr/local/bin/padd.sh.new
+        if curl -fsSL --connect-timeout 15 --max-time 120 "$1" -o "$new" && echo "$2  $new" | sha256sum -c - >/dev/null 2>&1; then
+            chmod 755 "$new" && mv -f "$new" /usr/local/bin/padd.sh
+        else
+            rm -f "$new"
+            exit 1
+        fi' _ "https://raw.githubusercontent.com/pi-hole/PADD/${DS_PADD_VERSION}/padd.sh" "${DS_PADD_SHA256}"
+}
 
 #-------------------------------------------------------------------------------
 # Function: ds_harden_pihole [--no-restart]
@@ -632,7 +677,7 @@ ds_apply_stack_hardening() {
         _dsh_info "Checking ${monitoring_dir}/docker-compose.yml for known-old definitions..."
         ds_migrate_monitoring || rc=1
         left_alone=$((left_alone + DSM_LEFT_ALONE))
-        _dsh_restart_if_changed "${monitoring_dir}" "The monitoring stack" "${restart_flag}" || rc=1
+        _dsh_restart_monitoring "${monitoring_dir}" "${restart_flag}" || rc=1
     fi
     # shellcheck disable=SC2034  # read by update.sh
     DS_HARDEN_LEFT_ALONE="${left_alone}"

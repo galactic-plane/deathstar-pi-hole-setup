@@ -27,7 +27,10 @@
 #                  created when missing; an existing file is never overwritten.
 #                - ntopng has no registry image. Its Dockerfile and the three
 #                  ntop .deb packages live in ~/internet-monitoring/ntopng and
-#                  the image is built on the Pi: ntopng-arm64:7.1.
+#                  the image is built on the Pi: ntopng-arm64:7.1. An update
+#                  rebuilds it only when those files, its build definition or
+#                  the base image changed since the last build that refreshed
+#                  the base image (~/internet-monitoring/ntopng.build-inputs).
 #
 #              Should be sourced by other scripts (setup.sh, update.sh).
 #              Uses print_* helpers when the caller has them.
@@ -207,8 +210,8 @@ ds_monitoring_base_services() {
     # four spaces are both common), and a line ending in a carriage return is
     # read like any other. It reads block style with unquoted names only: a
     # "services: {...}" on one line or a quoted name is not seen. The guard
-    # (ds_playbook_guard) relies on this answer, so an install written that way
-    # needs Compose to be able to render the file.
+    # (ds_playbook_guard) does not rely on it for such a file: it refuses one
+    # _dss_base_inspectable cannot vouch for.
     awk '
         { sub(/\r$/, "") }
         /^services:/ { in_services = 1; width = 0; next }
@@ -603,6 +606,39 @@ ds_security_ensure_override() {
 }
 
 #-------------------------------------------------------------------------------
+# Function: _dss_base_inspectable
+# Whether every service of the BASE docker-compose.yml can be told for certain:
+# Compose renders it, or its layout is one in which the line reader of
+# ds_monitoring_base_services cannot miss a name (one block-style "services:",
+# unquoted names at one indentation, nothing included from another file). The
+# playbook guard refuses a file that is neither: a quoted or flow-style service
+# it did not see would be overwritten.
+#-------------------------------------------------------------------------------
+_dss_base_inspectable() {
+    local dir
+    dir="$(ds_monitoring_dir)"
+    if (cd "${dir}" && _dsh_docker compose -f docker-compose.yml config --services >/dev/null 2>&1); then
+        return 0
+    fi
+    awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*(#.*)?$/ || /^---[ \t]*$/ { next }
+        /^services:[ \t]*(#.*)?$/ { seen++; in_services = 1; width = 0; next }
+        /^[^ #]/ {
+            if ($0 !~ /^[A-Za-z0-9_.-]+:([ \t].*)?$/ || $1 == "include:") bad = 1
+            in_services = 0
+            next
+        }
+        in_services {
+            match($0, /^ */)
+            if (!width) width = RLENGTH
+            if (RLENGTH < width || (RLENGTH == width && $0 !~ /^ +[A-Za-z0-9_.-]+:([ \t].*)?$/)) bad = 1
+        }
+        END { exit (bad || seen != 1) }
+    ' "${dir}/docker-compose.yml"
+}
+
+#-------------------------------------------------------------------------------
 # Function: ds_monitoring_hand_defined
 # Prints, one per line, the security services the BASE docker-compose.yml
 # defines itself. internet-pi's template has none of the five and the override
@@ -624,9 +660,11 @@ ds_monitoring_hand_defined() {
 #-------------------------------------------------------------------------------
 # Function: ds_playbook_guard
 # Says whether the internet-pi playbook may run over the monitoring stack. It may
-# not when the base docker-compose.yml defines security services by hand: returns
-# 0 to go ahead, and 1 - after saying why - to refuse. update.sh (menu and
-# update_via_playbook) and setup.sh (run_ansible_playbook) both ask.
+# not when the base docker-compose.yml defines security services by hand, cannot
+# be read at all, or cannot be read reliably enough to tell
+# (_dss_base_inspectable): returns 0 to go ahead, and 1 - after saying why - to
+# refuse. update.sh (menu and update_via_playbook) and setup.sh
+# (run_ansible_playbook) both ask.
 #
 # The playbook replaces docker-compose.yml with the file it renders from its own
 # template, which has none of the five services. Every definition written by
@@ -641,9 +679,34 @@ ds_monitoring_hand_defined() {
 # update.sh updates the same stacks in place, so nothing is lost by refusing.
 #-------------------------------------------------------------------------------
 ds_playbook_guard() {
-    local file
+    local dir file rc=0
     local -a hand=()
-    file="$(ds_monitoring_dir)/docker-compose.yml"
+    dir="$(ds_monitoring_dir)"
+    file="${dir}/docker-compose.yml"
+    # A base file that cannot be read cannot be judged. grep answers 0 when it has settings, 1 when it holds only
+    # blank lines and comments, and more when it cannot read it
+    if [[ -d "${dir}" && ! ( -r "${dir}" && -x "${dir}" ) ]]; then
+        rc=2
+    elif [[ -e "${file}" || -L "${file}" ]]; then
+        if [[ -f "${file}" ]]; then
+            grep -qvE '^[[:space:]]*(#|$)' "${file}" 2>/dev/null || rc=$?
+        else
+            rc=2
+        fi
+    else
+        rc=1
+    fi
+    if [[ "${rc}" -gt 1 ]]; then
+        _dsh_warn "The Ansible playbook is NOT run: ${file} cannot be read, so whether it defines security services by hand is unknown"
+        _dsh_fix "Make it readable for your user (ls -ld ${dir} ${file}), or use the Docker Compose method, ./update.sh option 1"
+        return 1
+    fi
+    if [[ "${rc}" -eq 0 ]] && ! _dss_base_inspectable; then
+        _dsh_warn "The Ansible playbook is NOT run: ${file} cannot be read reliably (Docker Compose cannot render it, and its layout is not one this script reads)"
+        _dsh_info "It may define security services by hand, and the playbook would replace the whole file with its own template"
+        _dsh_fix "See what Compose says: cd $(ds_monitoring_dir) && docker compose config   (the Docker Compose method, ./update.sh option 1, keeps your file)"
+        return 1
+    fi
     mapfile -t hand < <(ds_monitoring_hand_defined)
     [[ ${#hand[@]} -gt 0 ]] || return 0
     _dsh_warn "The Ansible playbook is NOT run: ${file} defines ${hand[*]} by hand"
@@ -793,17 +856,114 @@ ds_ntopng_image_exists() {
     _dsh_docker image inspect "${DS_NTOPNG_IMAGE}" >/dev/null 2>&1
 }
 
-# Function: ds_ntopng_build
-# Builds ntopng from ~/internet-monitoring/ntopng. The ntopng image is never
-# pulled: it exists only on this Pi.
+# The build: section Compose resolves for ntopng (with an absolute context and the Dockerfile's name): its build:
+# line and the more deeply indented lines after it. "config ntopng" also prints the services ntopng depends on
+_dss_ntopng_build_section() {
+    _dss_compose config ntopng 2>/dev/null | awk '
+        /^[^ ]/ || /^  [^ ]/ { ntopng = ($0 == "  ntopng:") }
+        ntopng && /^    build:/ { build = 1; print; next }
+        build && !/^      / { build = 0 }
+        build'
+}
+
+# True when ntopng is built the shipped way, from ./ntopng and its Dockerfile and nothing else: that is all
+# ds_ntopng_build_inputs reads, so another context, Dockerfile or build option could change unnoticed
+_dss_ntopng_build_is_shipped() {
+    local dir line context="" dockerfile="Dockerfile"
+    while IFS= read -r line; do
+        case "${line}" in
+            "    build:") ;;
+            "      context: "*) context="${line#      context: }" ;;
+            "      dockerfile: "*) dockerfile="${line#      dockerfile: }" ;;
+            *) return 1 ;;
+        esac
+    done < <(_dss_ntopng_build_section || true)
+    dir="$(ds_monitoring_dir)"
+    context="${context#\"}"
+    context="${context%\"}"
+    [[ -n "${context}" && "${dockerfile}" == "Dockerfile" ]] || return 1
+    [[ "$(cd "${dir}" 2>/dev/null && readlink -m "${context}")" == "$(readlink -m "${dir}/ntopng")" ]]
+}
+
+# What ntopng's image is built from: a checksum of the files in its build context and of the compose build
+# definition, then one line per base image of the Dockerfile with the registry's digest of it now (asked without
+# pulling it; "unknown" when the registry cannot be asked)
+ds_ntopng_build_inputs() {
+    local dir files build base digest
+    dir="$(ds_monitoring_dir)/ntopng"
+    files="$(cd "${dir}" 2>/dev/null && find . -type f ! -name '*.part' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)" || files=""
+    build="$(_dss_ntopng_build_section)" || build=""
+    printf 'files %s\n' "$(printf '%s\n%s\n' "${files}" "${build}" | sha256sum | cut -d' ' -f1)"
+    while read -r base; do
+        digest="$(_dsh_docker buildx imagetools inspect "${base}" --format '{{println .Manifest.Digest}}' 2>/dev/null)" || digest=""
+        [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || digest="unknown"
+        printf 'base %s %s\n' "${base}" "${digest}"
+    done < <(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }' "${dir}/Dockerfile" 2>/dev/null)
+}
+
+# True when the inputs recorded at the last build ($1) match the current ones ($2). A digest the registry did not
+# give now is not a change
+_dss_ntopng_inputs_unchanged() {
+    local recorded=$'\n'"$1"$'\n' line
+    [[ -n "$1" ]] || return 1
+    while IFS= read -r line; do
+        if [[ "${line}" == *" unknown" ]]; then
+            [[ "${recorded}" == *$'\n'"${line% unknown} "* ]] || return 1
+        else
+            [[ "${recorded}" == *$'\n'"${line}"$'\n'* ]] || return 1
+        fi
+    done <<<"$2"
+}
+
+_dss_ntopng_record_file() { echo "$(ds_monitoring_dir)/ntopng.build-inputs"; }
+
+# Function: ds_ntopng_build [build options]
+# Builds ntopng from ~/internet-monitoring/ntopng and, for a --pull build, records
+# what it was built from. The ntopng image is never pulled: it exists only on
+# this Pi.
 ds_ntopng_build() {
+    local inputs record
+    record="$(_dss_ntopng_record_file)"
+    inputs="$(ds_ntopng_build_inputs)"
     _dsh_info "Building ${DS_NTOPNG_IMAGE} locally (there is no registry image to pull)..."
-    if _dss_compose build ntopng; then
+    if _dss_compose build "$@" ntopng; then
+        # Only a --pull build used the registry's current base image; after another one no record is kept, so
+        # that the next update builds it again
+        if [[ " $* " == *" --pull "* ]]; then
+            printf '%s\n' "${inputs}" >"${record}" ||
+                _dsh_warn "Could not record what ${DS_NTOPNG_IMAGE} was built from, so the next update builds it again"
+        elif ! rm -f "${record}"; then
+            _dsh_warn "Could not remove ${record}: delete it, or an update may not rebuild ntopng from the current base image"
+        fi
         _dsh_ok "Built ${DS_NTOPNG_IMAGE}"
         return 0
     fi
     _dsh_err "Building ntopng failed - check the output above"
     return 1
+}
+
+# Builds ntopng only when something it is built from changed, or its image is gone, so that an update that
+# changes nothing does not recreate it. A definition other than the shipped one is built every time
+ds_ntopng_build_if_changed() {
+    local recorded="" file inputs
+    # shellcheck disable=SC2310  # the answer decides
+    if ! _dss_ntopng_build_is_shipped; then
+        _dsh_info "ntopng is not built from the shipped ./ntopng definition, so what changed cannot be told - building it"
+        ds_ntopng_build --pull
+        return
+    fi
+    file="$(_dss_ntopng_record_file)"
+    [[ -f "${file}" ]] && recorded="$(<"${file}")"
+    inputs="$(ds_ntopng_build_inputs)"
+    if ds_ntopng_image_exists && _dss_ntopng_inputs_unchanged "${recorded}" "${inputs}"; then
+        if [[ "${inputs}" == *" unknown"* ]]; then
+            _dsh_ok "ntopng's build files are unchanged - not rebuilt (the registry could not be asked about its base image)"
+        else
+            _dsh_ok "ntopng's build files and base image are unchanged - not rebuilt"
+        fi
+        return 0
+    fi
+    ds_ntopng_build --pull
 }
 
 # Fetch the packages and build the image when it does not exist yet
@@ -971,28 +1131,52 @@ ds_unbound_ensure_custom_config() {
 }
 
 #-------------------------------------------------------------------------------
-# Function: _dss_unbound_checkconf_run [unbound-checkconf options]
+# Function: _dss_unbound_checkconf_run [--service] [unbound-checkconf options]
 # Runs unbound-checkconf on the image's own config in a throw-away container.
 # The image is distroless: there is no shell, so the binary itself is the
 # entrypoint and nothing goes through "sh -c".
-#   Service already on the pinned image  through Compose, so the mounts are
-#                                        exactly the ones a recreate loads
-#   anything else (the old image, which  the pinned image run directly, with
-#   is not migrated yet)                 the settings folder mounted where the
-#                                        new definition mounts it
+#   Service already on the pinned image,  through Compose, so the mounts are
+#   or --service                          exactly the ones a recreate loads
+#   anything else (the old image, which   the pinned image run directly, with
+#   is not migrated yet)                  the settings folder mounted where the
+#                                         new definition mounts it
 #-------------------------------------------------------------------------------
 _dss_unbound_checkconf_run() {
-    if [[ "$(ds_monitoring_service_image unbound)" == "${DS_UNBOUND_IMAGE}" ]]; then
-        _dss_compose run --rm --no-deps -T --entrypoint unbound-checkconf unbound "$@" "${DS_UNBOUND_IMAGE_CONF}"
+    local service=false
+    if [[ "${1:-}" == "--service" ]]; then
+        service=true
+        shift
+    fi
+    if [[ "${service}" == "true" || "$(ds_monitoring_service_image unbound)" == "${DS_UNBOUND_IMAGE}" ]]; then
+        _dss_unbound_checkconf_in_service "$@"
     else
         _dsh_docker run --rm --pull=never --entrypoint unbound-checkconf \
             -v "$(ds_unbound_config_dir):/etc/unbound/custom.conf.d:ro" "${DS_UNBOUND_IMAGE}" "$@" "${DS_UNBOUND_IMAGE_CONF}"
     fi
 }
 
+# Compose runs the check with the service's own image and mounts. A second container cannot take a static address the
+# definition gives Unbound while the running one holds it: then the resolved definition is run without any network
+_dss_unbound_checkconf_in_service() {
+    local tmp rc=0
+    tmp="$(mktemp -d)" || return 125
+    _dss_compose run --rm --no-deps -T --entrypoint unbound-checkconf unbound "$@" "${DS_UNBOUND_IMAGE_CONF}" 2>"${tmp}/err" || rc=$?
+    if [[ "${rc}" -ne 0 ]] && grep -qi 'address already in use' "${tmp}/err" && _dss_compose config >"${tmp}/resolved.yml" 2>/dev/null; then
+        printf 'services:\n  unbound:\n    network_mode: none\n    networks: !reset []\n    ports: !reset []\n' >"${tmp}/offline.yml"
+        rc=0
+        _dss_compose --project-directory "$(ds_monitoring_dir)" -f "${tmp}/resolved.yml" -f "${tmp}/offline.yml" \
+            run --rm --no-deps -T --entrypoint unbound-checkconf unbound "$@" "${DS_UNBOUND_IMAGE_CONF}" || rc=$?
+    else
+        cat "${tmp}/err" >&2
+    fi
+    rm -rf "${tmp}"
+    return "${rc}"
+}
+
 # Best effort on a machine without the container: the settings are checked
 # inside a minimal config of their own, and everything the container supplies
-# (user, chroot, paths) is left out of them.
+# (user, chroot, paths) is left out of them. It can find fault, never pass:
+# returns 1 invalid, else 2 (the container's mounts were not checked)
 _dss_unbound_checkconf_host() {
     local conf_dir="$1"
     local tmp out rc port file
@@ -1021,12 +1205,12 @@ _dss_unbound_checkconf_host() {
         _dsh_err "${conf_dir} does not make Unbound listen on ${DS_UNBOUND_PORT} (found: ${port:-nothing}), where Pi-hole looks for it"
         return 1
     fi
-    _dsh_ok "unbound-checkconf: ${conf_dir} is valid"
-    return 0
+    _dsh_warn "${conf_dir} looks valid on this host, but was not checked in the Unbound container, so it does not count as checked"
+    return 2
 }
 
 #-------------------------------------------------------------------------------
-# Function: ds_unbound_checkconf
+# Function: ds_unbound_checkconf [--service]
 # Validates ~/internet-monitoring/unbound/custom.conf.d/ (as part of the image's
 # own config) before Unbound is (re)started. The check runs in a throw-away
 # container with the same mounts a recreate would load, so it tests exactly what
@@ -1034,23 +1218,26 @@ _dss_unbound_checkconf_host() {
 # may not be what it sees, and it would validate yesterday's config.
 # It also requires the config to put Unbound on port 5335: the image defaults to
 # 53, which would pass the syntax check and still leave Pi-hole without upstream.
+# --service: only the check inside the service Compose defines counts.
 # Returns 0 valid, 1 invalid, 2 not checked.
 #-------------------------------------------------------------------------------
 ds_unbound_checkconf() {
-    local conf_dir out rc port
+    local conf_dir out rc port where="${1:-}"
+    local -a service=()
+    [[ "${where}" == "--service" ]] && service=(--service)
     conf_dir="$(ds_unbound_config_dir)"
     if ! compgen -G "${conf_dir}/*.conf" >/dev/null; then
         _dsh_err "Unbound config not found: ${conf_dir}/*.conf"
         return 1
     fi
 
-    if ds_monitoring_has_service unbound || _dsh_docker image inspect "${DS_UNBOUND_IMAGE}" >/dev/null 2>&1; then
+    if [[ "${where}" == "--service" ]] || ds_monitoring_has_service unbound || _dsh_docker image inspect "${DS_UNBOUND_IMAGE}" >/dev/null 2>&1; then
         rc=0
-        out=$(_dss_unbound_checkconf_run 2>&1) || rc=$?
+        out=$(_dss_unbound_checkconf_run "${service[@]}" 2>&1) || rc=$?
         # unbound-checkconf exits 0 (valid) or 1 (errors) and says so. Anything
         # else, such as Docker's 125 to 127, means the tool could not run.
         if [[ "${rc}" -eq 0 && "${out}" == *"no errors in"* ]]; then
-            port=$(_dss_unbound_checkconf_run -o port 2>/dev/null | tail -n 1 || true)
+            port=$(_dss_unbound_checkconf_run "${service[@]}" -o port 2>/dev/null | tail -n 1 || true)
             if [[ "${port}" != "${DS_UNBOUND_PORT}" ]]; then
                 _dsh_err "${conf_dir} is valid, but Unbound would listen on port ${port:-?} instead of ${DS_UNBOUND_PORT}, where Pi-hole looks for it"
                 return 1
@@ -1061,6 +1248,11 @@ ds_unbound_checkconf() {
             printf '%s\n' "${out}" | tail -n 4 | while IFS= read -r line; do _dsh_err "   ${line}"; done
             _dsh_err "${conf_dir} is not valid - Unbound will not be restarted with it"
             return 1
+        fi
+        if [[ "${where}" == "--service" ]]; then
+            printf '%s\n' "${out}" | tail -n 4 | while IFS= read -r line; do _dsh_err "   ${line}"; done
+            _dsh_err "Could not run unbound-checkconf inside the Unbound service Compose defines"
+            return 2
         fi
         _dsh_warn "Could not run unbound-checkconf in the Unbound image; trying this host"
     fi
@@ -1208,7 +1400,9 @@ ds_unbound_recreated_hint() {
 #   1  put the settings in place, pull the new image and check the settings with
 #      it. Nothing has stopped. A failure here ends the move.
 #   2  rewrite the definition that declares the old image (docker-compose.yml,
-#      or the generated override), after a timestamped copy of it
+#      or the generated override), after a timestamped copy of it, and check the
+#      settings again with the mounts the new definition has (base file and
+#      override merged). A failure here puts the copies back; nothing stopped.
 #   3  recreate Unbound only and wait for its healthcheck
 #   4  restart Pi-hole, which looks up the address of "unbound" only at start
 #   5  verify: Unbound answers, dnssec-failed.org is SERVFAIL (DNSSEC fails
@@ -1444,10 +1638,9 @@ _dss_unbound_swap_start() {
     ds_unbound_verify "${mode}"
 }
 
-# Step 6: put the copies back and bring the old resolver back
-_dss_unbound_swap_rollback() {
-    local old_image="$1" pair backup target restored=true
-    _dsh_err "Rolling Unbound back to ${old_image} from the copies taken before the move..."
+# Puts the copies taken before the move back over the definitions; fails when one could not be restored
+_dss_unbound_restore_copies() {
+    local pair backup target rc=0
     for pair in "${DS_UNBOUND_UNDO[@]}"; do
         backup="${pair%%|*}"
         target="${pair#*|}"
@@ -1455,9 +1648,17 @@ _dss_unbound_swap_rollback() {
             _dsh_info "Restored ${target} from ${backup}"
         else
             _dsh_err "Could not restore ${target} from ${backup}"
-            restored=false
+            rc=1
         fi
     done
+    return "${rc}"
+}
+
+# Step 6: put the copies back and bring the old resolver back
+_dss_unbound_swap_rollback() {
+    local old_image="$1" restored=true
+    _dsh_err "Rolling Unbound back to ${old_image} from the copies taken before the move..."
+    _dss_unbound_restore_copies || restored=false
     DS_UNBOUND_SWAP="rolled-back"
     if [[ "${restored}" == "true" ]] && _dss_unbound_swap_start "${old_image}" answers; then
         _dsh_ok "The previous Unbound (${old_image}) runs again and DNS answers - the update did not change the resolver"
@@ -1568,6 +1769,17 @@ ds_unbound_migrate() {
         DS_SECURITY_PROBLEMS+=("unbound definition not rewritten")
         _dsh_warn "Unbound's definition could not be moved to ${DS_UNBOUND_IMAGE} (see above) - ${old_image} keeps running"
         _dsh_fix "Settings of your own in that definition are never guessed at: change its image to ${DS_UNBOUND_IMAGE} and mount ./unbound/custom.conf.d as docker-compose.security.yml shows"
+        return 1
+    fi
+
+    # The check before the rewrite mounted only custom.conf.d. Now that the definition names the new image, it is
+    # checked again inside the service Compose defines (base file and override merged), which is what a recreate
+    # loads: a mount of the owner's could put another unbound.conf in front of it. Only that check counts
+    if ! ds_unbound_checkconf --service; then
+        _dss_unbound_restore_copies || _dsh_fix "Restore the definition by hand from the copy named above before the next 'docker compose up'"
+        DS_UNBOUND_SWAP="blocked"
+        DS_SECURITY_PROBLEMS+=("unbound config with the service's own mounts")
+        _dsh_warn "Unbound was NOT changed: inside its new definition, ${DS_UNBOUND_IMAGE} did not pass unbound-checkconf - ${old_image} keeps running"
         return 1
     fi
 
@@ -1791,8 +2003,10 @@ _dss_up_group() {
 
 # Start the given services; if the whole start fails, retry one by one so a
 # single broken service (an image that cannot be pulled, an address that cannot
-# be bound) cannot stop the others. A first argument of --no-recreate leaves
-# containers that already exist alone (the install uses it; the update does not).
+# be bound) cannot stop the others. Leading flags: --no-recreate leaves
+# containers that already exist alone (the install uses it; the update does
+# not); --no-deps starts nothing the named services depend on (the restart after
+# a migration uses it, so that Unbound is never started behind its checked move).
 # The services that still would not start are left in DS_SECURITY_START_FAILED
 # and in DS_SECURITY_PROBLEMS.
 #
@@ -1805,12 +2019,13 @@ _dss_up_group() {
 # in a call that may pull.
 _dss_up_services() {
     local svc
-    local -a flags=(-d --no-build) never_pulled=() sealed=() free=() unpullable=() pullable=()
+    local -a flags=(-d --no-build) never_pulled=() sealed=() free=() unpullable=() pullable=() apart=(--no-deps)
     DS_SECURITY_START_FAILED=()
-    if [[ "${1-}" == "--no-recreate" ]]; then
-        flags+=(--no-recreate)
+    while [[ "${1-}" == "--no-recreate" || "${1-}" == "--no-deps" ]]; do
+        flags+=("$1")
+        [[ "$1" != "--no-deps" ]] || apart=()
         shift
-    fi
+    done
     # "up" without a service name would start every service, including one the
     # caller left out on purpose
     [[ $# -gt 0 ]] || return 0
@@ -1825,8 +2040,8 @@ _dss_up_services() {
     if [[ ${#sealed[@]} -eq 0 ]]; then
         _dss_up_group "${flags[@]}" -- "${free[@]}"
     else
-        _dss_up_group "${flags[@]}" --pull never --no-deps -- "${sealed[@]}"
-        [[ ${#free[@]} -eq 0 ]] || _dss_up_group "${flags[@]}" --no-deps -- "${free[@]}"
+        _dss_up_group "${flags[@]}" --pull never "${apart[@]}" -- "${sealed[@]}"
+        [[ ${#free[@]} -eq 0 ]] || _dss_up_group "${flags[@]}" "${apart[@]}" -- "${free[@]}"
     fi
     if [[ ${#DS_SECURITY_START_FAILED[@]} -gt 0 ]]; then
         DS_SECURITY_PROBLEMS+=("could not start: ${DS_SECURITY_START_FAILED[*]}")
@@ -1849,19 +2064,19 @@ _dss_up_services() {
 # Function: ds_update_monitoring_stack
 # Updates every service of ~/internet-monitoring. An old Unbound goes first, by
 # the checked move in ds_unbound_migrate (pulled and checked before anything
-# stops, verified after, rolled back on a failure). ntopng is built locally and
-# never pulled - by name (DS_LOCAL_BUILD_SERVICES), and so is any other service
-# with a build: section; a service the migration holds back (its definition
-# cannot take the newer image yet) is not pulled either, and is started under
-# --pull never so the start cannot fetch it (_dss_up_services). The others are
-# pulled one at a time. A failed build or pull never stops the rest, the stack is
-# always started, and Unbound is only restarted with a config that passes
-# unbound-checkconf - and is recreated when that config changed, so an edit is
-# applied rather than only checked. Fills DS_SECURITY_PROBLEMS; returns 1 if
-# there were any.
+# stops, verified after, rolled back on a failure). ntopng is built locally (only
+# when its inputs changed: ds_ntopng_build_if_changed) and never pulled - by name
+# (DS_LOCAL_BUILD_SERVICES), and so is any other service with a build: section;
+# a service the migration holds back (its definition cannot take the newer image
+# yet) is not pulled either, and is started under --pull never so the start
+# cannot fetch it (_dss_up_services). The others are pulled one at a time. A
+# failed build or pull never stops the rest, the stack is always started, and
+# Unbound is only restarted with a config that passes unbound-checkconf - and is
+# recreated when that config changed, so an edit is applied rather than only
+# checked. Fills DS_SECURITY_PROBLEMS; returns 1 if there were any.
 #-------------------------------------------------------------------------------
 ds_update_monitoring_stack() {
-    local dir svc out skip_unbound=false check_unbound=true unbound_before unbound_after
+    local dir svc out rc skip_unbound=false check_unbound=true unbound_before unbound_after
     local -a services=() buildable=() held=() to_pull=() to_start=()
     dir="$(ds_monitoring_dir)"
     DS_SECURITY_PROBLEMS=()
@@ -1899,8 +2114,13 @@ ds_update_monitoring_stack() {
     fi
 
     for svc in "${buildable[@]}"; do
-        if [[ "${svc}" == "ntopng" ]] && ! ds_ntopng_fetch_debs; then
-            DS_SECURITY_PROBLEMS+=("ntopng packages")
+        if [[ "${svc}" == "ntopng" ]]; then
+            if ! ds_ntopng_fetch_debs; then
+                DS_SECURITY_PROBLEMS+=("ntopng packages")
+            elif ! ds_ntopng_build_if_changed; then
+                DS_SECURITY_PROBLEMS+=("build ntopng")
+                _dsh_warn "The running ntopng container is left as it is"
+            fi
             continue
         fi
         _dsh_info "Building ${svc} locally (it is never pulled)..."
@@ -1933,10 +2153,18 @@ ds_update_monitoring_stack() {
         fi
     done
 
-    if [[ "${check_unbound}" == "true" ]] && printf '%s\n' "${services[@]}" | grep -qx unbound && ! ds_unbound_checkconf; then
-        skip_unbound=true
-        DS_SECURITY_PROBLEMS+=("unbound config invalid")
-        _dsh_warn "Unbound was NOT restarted; fix the files in ${dir}/unbound/custom.conf.d/ (see unbound/ROLLBACK.txt)"
+    if [[ "${check_unbound}" == "true" ]] && printf '%s\n' "${services[@]}" | grep -qx unbound; then
+        rc=0
+        ds_unbound_checkconf || rc=$?
+        if [[ "${rc}" -eq 1 ]]; then
+            skip_unbound=true
+            DS_SECURITY_PROBLEMS+=("unbound config invalid")
+            _dsh_warn "Unbound was NOT restarted; fix the files in ${dir}/unbound/custom.conf.d/ (see unbound/ROLLBACK.txt)"
+        elif [[ "${rc}" -ne 0 ]]; then
+            skip_unbound=true
+            DS_SECURITY_PROBLEMS+=("unbound config not checked")
+            _dsh_warn "Unbound was NOT restarted: its settings could not be checked in its container, so it keeps running as it is"
+        fi
     fi
 
     for svc in "${services[@]}"; do

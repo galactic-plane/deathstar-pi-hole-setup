@@ -12,13 +12,19 @@
 #              agent, the Death Star Bridge, the system hardening (persistent
 #              journal, console autologin and NOPASSWD sudo, Raspberry Pi
 #              Connect, a stale firewall rule for port 3000, SSH X11
-#              forwarding, ModemManager), Tailscale (exit node, devices
-#              offline) and OS updates.
+#              forwarding, ModemManager), the disk encryption (on an
+#              encrypted root: the LUKS container and crypttab, the initramfs
+#              hooks and what the boot image holds, the EEPROM boot order and
+#              the pi-backup account), Tailscale (exit node, devices offline)
+#              and OS updates.
 #
 #              It changes nothing: no restarts, no configuration, firewall or
-#              file changes, and it writes no files. status.sh runs it with
-#              --security for the security-stack checks. It also works on its
-#              own, for example from a daily cron job.
+#              file changes, and it writes no files (to count the authorized
+#              keys it unpacks the boot image into a private temporary
+#              directory that is removed at once). status.sh runs it with
+#              --security for the security-stack checks. It also works from a
+#              daily cron job; the encryption checks need lib/boot_unlock.sh
+#              next to it.
 #
 # Two copies:  This script is not the pi-audit.sh that cron runs on the Pi
 #              (~/pi-audit.sh). They are separate files with separate output
@@ -43,10 +49,12 @@
 #   OS: Raspberry Pi OS / Debian 13 (trixie) aarch64
 #   Dependencies: bash, curl, docker
 #   Optional: dig, ss, ip, ps, openssl, python3, tailscale, vcgencmd (raspi-utils),
-#             smartctl (smartmontools) or nvme (nvme-cli), rpi-eeprom-update
-#             (rpi-eeprom), sshd, ufw, and sudo for what only root can read (the
-#             firewall rules, sudoers, NVMe SMART, the throttling flags, the
-#             EEPROM version). It is only ever called as "sudo -n", so it never
+#             smartctl (smartmontools) or nvme (nvme-cli), rpi-eeprom-update and
+#             rpi-eeprom-config (rpi-eeprom), sshd, ufw, findmnt, lsblk,
+#             cryptsetup, lsinitramfs and unmkinitramfs (initramfs-tools-core),
+#             and sudo for what only root can read (the firewall rules, sudoers,
+#             NVMe SMART, the throttling flags, the EEPROM, the LUKS header,
+#             pi-backup's keys). It is only ever called as "sudo -n", so it never
 #             waits for a password; what it cannot read is reported as a note.
 #
 # Author: galactic-plane
@@ -137,8 +145,12 @@ CERT_WARN_DAYS=30
 # expected, not as a warning.
 TAILNET_EXPECTED_OFFLINE="stormtrooper"
 # DS_AUDIT_TAILNET_IGNORE replaces that list for one run; set to nothing, every
-# offline device warns
+# offline device warns (but for the unlock node below)
 TAILNET_IGNORE="${DS_AUDIT_TAILNET_IGNORE-${TAILNET_EXPECTED_OFFLINE}}"
+# On an encrypted root the initramfs joins the tailnet as a node of its own, so that
+# the Pi can be unlocked; while the Pi runs that node is offline. Offline devices
+# with this tag are expected then
+TAILNET_UNLOCK_TAG="tag:initramfs"
 # Newest part of eve.json that is scanned for alerts (bytes)
 EVE_TAIL_BYTES=16777216
 
@@ -155,6 +167,25 @@ NVME_DEVICE_GLOB="${AUDIT_ROOT}/dev/nvme[0-9]"
 PROC_DIR="${AUDIT_ROOT}/proc"
 # ntopng listens on 127.0.0.1 only, so an allow rule for its port is stale
 UFW_STALE_PORT=3000
+# The pull-backup account another machine logs in to (its key must stay restricted), and the
+# EEPROM boot order of a Pi 5 that boots from NVMe first (then USB, then SD)
+BACKUP_USER="pi-backup"
+NVME_BOOT_ORDER="0xf146"
+
+# The disk-encryption checks share lib/boot_unlock.sh with update.sh. When this script is piped into a
+# shell, or copied somewhere on its own, the library is not there and that section says so.
+AUDIT_LIB=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    AUDIT_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/boot_unlock.sh"
+fi
+if [[ -f "${AUDIT_LIB}" ]]; then
+    # shellcheck disable=SC1090,SC1091
+    source "${AUDIT_LIB}"
+    # shellcheck disable=SC2034  # read by the library
+    DS_UNLOCK_ROOT="${AUDIT_ROOT}"
+    # shellcheck disable=SC2034
+    DS_UNLOCK_AS_ROOT=(run_root)
+fi
 
 SECURITY_ONLY=false
 COLOR_MODE="auto"
@@ -274,7 +305,8 @@ print(max(0, int(time.time() - epoch)))
 '
 
 # Tailnet state (stdin: tailscale status --json; argument 1: the device names
-# that are expected to be offline, comma separated). Prints three lines: whether
+# that are expected to be offline, comma separated; argument 2: a tag whose
+# devices are expected to be offline, or empty). Prints three lines: whether
 # this node is offered as an exit node (yes/no), the other devices that are
 # offline as "name (OS), name (OS)", and the offline ones that were expected to
 # be (names only; they are left out of the second line).
@@ -287,13 +319,14 @@ try:
 except ValueError:
     sys.exit(1)
 expected_names = {n.strip().lower() for n in sys.argv[1].split(",") if n.strip()}
+expected_tag = sys.argv[2] if len(sys.argv) > 2 else ""
 offline = []
 expected = []
 for peer in (status.get("Peer") or {}).values():
     name = peer.get("HostName") or peer.get("DNSName") or "?"
     if peer.get("Online") is not False:
         continue
-    if name.lower() in expected_names:
+    if name.lower() in expected_names or (expected_tag and expected_tag in (peer.get("Tags") or [])):
         expected.append(name)
     else:
         offline.append("%s (%s)" % (name, peer.get("OS") or "?"))
@@ -417,6 +450,100 @@ function rule(text,   n, w, i, who, key) {
 END { if (pending != "") rule(pending) }
 '
 
+# LUKS2 metadata (stdin: cryptsetup luksDump --dump-json-metadata). Prints the data segments'
+# cipher(s), the number of LUKS2 keyslots that open them and those keyslots' KDF(s). Nothing
+# else of the header is printed.
+LUKS_PY='
+import json
+import sys
+
+try:
+    meta = json.load(sys.stdin)
+    data = {k for k, s in meta["segments"].items() if s.get("type") == "crypt"}
+    slots = set()
+    for digest in meta["digests"].values():
+        if data & set(digest.get("segments", [])):
+            slots.update(digest.get("keyslots", []))
+    keys = [meta["keyslots"][k] for k in slots if meta["keyslots"].get(k, {}).get("type") == "luks2"]
+except (KeyError, TypeError, ValueError, AttributeError):
+    sys.exit(1)
+print(",".join(sorted({meta["segments"][k].get("encryption", "?") for k in data})) or "?")
+print(len(keys))
+print(",".join(sorted({k.get("kdf", {}).get("type", "?") for k in keys})) or "?")
+'
+
+# The keys of an authorized_keys file (stdin). Prints "<keys> <unrestricted>": a key is restricted
+# when its options hold command= and a from= that restricts the source. from= is a list of patterns:
+# a source matches when one that is not negated matches it and no negated one does. It restricts
+# nothing when a pattern admits (nearly) every address: only wildcards, or a network wider than /8
+# (IPv4) or /7 (IPv6). The options end at the first blank outside quotes, and are split at commas
+# outside quotes.
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+AUTHORIZED_KEYS_AWK='
+function restricts(list,   n, i, p, bits, parts, positive) {
+    n = split(list, parts, ",")
+    for (i = 1; i <= n; i++) {
+        p = parts[i]
+        gsub(/[ \t]/, "", p)
+        if (p == "" || p ~ /^!/) continue
+        if (p ~ /^[*?.:]*\*[*?.:]*$/) return 0
+        if (p ~ /\/[0-9]+$/) {
+            bits = p
+            sub(/^.*\//, "", bits)
+            if (bits + 0 < (index(p, ":") ? 7 : 8)) return 0
+        }
+        positive = 1
+    }
+    return positive
+}
+function option(o,   name, value) {
+    name = tolower(o)
+    sub(/=.*/, "", name)
+    if (name == "command") forced = 1
+    if (name == "from") {
+        value = o
+        sub(/^[^=]*=/, "", value)
+        gsub(/^"|"$/, "", value)
+        if (restricts(value)) source = 1
+        else anywhere = 1
+    }
+}
+/^[[:space:]]*(#|$)/ { next }
+{
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    total++
+    if (line ~ /^(ssh-|ecdsa-sha2-|sk-)/) { bad++; next }
+    quoted = 0; forced = 0; source = 0; anywhere = 0; word = ""
+    for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (quoted && c == "\\") { word = word c substr(line, ++i, 1); continue }
+        if (c == "\"") quoted = !quoted
+        if (!quoted && (c == "," || c == " " || c == "\t")) {
+            option(word)
+            word = ""
+            if (c != ",") break
+            continue
+        }
+        word = word c
+    }
+    if (word != "") option(word)
+    if (!(forced && source) || anywhere) bad++
+}
+END { print total + 0, bad + 0 }
+'
+
+# The last BOOT_ORDER an EEPROM configuration (stdin) sets for a Pi 5: outside a section, in [all]
+# or in [pi5]
+# shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
+BOOT_ORDER_AWK='
+{ gsub(/\r/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+/^\[.*\]$/ { section = substr($0, 2, length($0) - 2); next }
+section != "" && section != "all" && section != "pi5" { next }
+/^BOOT_ORDER=/ { value = substr($0, 12) }
+END { print value }
+'
+
 # The inbound ALLOW and LIMIT rules of "ufw status" (stdin) that open the port named by the
 # awk variable "port": it counts as a whole word in the To column, alone or in a list
 # (3000,9050/tcp), not as part of 13000. With kind=range it is the rules that open it through
@@ -464,15 +591,15 @@ Usage: pi-audit.sh [OPTIONS]
 
 Options:
   --security   Only the security services (Unbound, Suricata, ntopng,
-               Alertmanager, ntfy), the Fing agent, the Bridge and the system
+               Alertmanager, ntfy), the Fing agent, the Bridge, the system
                hardening checks (journal, autologin, Raspberry Pi Connect,
-               firewall, SSH, ModemManager)
+               firewall, SSH, ModemManager) and the disk encryption
   --no-color   Plain output (always plain when not run in a terminal)
   -h, --help   Show this help
 
 It changes nothing on the Pi. What only root can read (firewall rules,
-sudoers, NVMe SMART) is read with "sudo -n", which never asks for a password:
-without it those checks print a note instead.
+sudoers, NVMe SMART, the LUKS header) is read with "sudo -n", which never
+asks for a password: without it those checks print a note instead.
 Exit status: 0 all checks passed, 1 warnings, 2 failures, 64 unknown option.
 
 Environment:
@@ -2223,9 +2350,11 @@ sshd_scan() {
                     if [[ "${pattern}" != /* ]]; then
                         pattern="/etc/ssh/${pattern}"
                     fi
+                    # sshd reads an Include's matches in lexical order; compgen lists them as the
+                    # directory does, and the first value of a keyword wins
                     while IFS= read -r inc; do
                         sshd_scan "${inc}"
-                    done < <(compgen -G "${AUDIT_ROOT}${pattern}" || true)
+                    done < <(compgen -G "${AUDIT_ROOT}${pattern}" | sort || true)
                 done
                 ;;
             *) ;;
@@ -2294,10 +2423,296 @@ check_system_hardening() {
 }
 
 #===============================================================================
+# Disk encryption
+#===============================================================================
+# An encrypted root and its remote unlock (lib/boot_unlock.sh, shared with update.sh). Read only,
+# like every check here; on a machine without an encrypted root it is one note.
+
+# The library is missing: warn only if this machine has a crypttab entry that goes unchecked
+check_encryption_unavailable() {
+    local file="${AUDIT_ROOT}/etc/crypttab"
+    if [[ -r "${file}" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "${file}"; then
+        warn "Disk encryption was not checked: lib/boot_unlock.sh is not next to this script, and /etc/crypttab has entries"
+        fix "Run the deployed copy: cd ~/Repo/deathstar-pi-hole-setup && ./pi-audit.sh (push_to_pi.sh deploys lib/ with it)"
+    else
+        note "Disk encryption was not checked: lib/boot_unlock.sh is not next to this script"
+    fi
+}
+
+# The crypttab entry must name the container / is on, and unlock it in the initramfs
+check_unlock_mapping() {
+    local mapping="$1" device="$2" entry source options uuid rebuild rc=0
+    entry=$(ds_unlock_crypttab_entry "${mapping}")
+    rebuild=$(ds_unlock_rebuild_command)
+    if [[ -z "${entry}" ]]; then
+        fail "/ is on the dm-crypt mapping ${mapping} (on ${device}), but /etc/crypttab has no entry for it"
+        fix "Add ${mapping} to /etc/crypttab with the initramfs option, then: ${rebuild}"
+        return 0
+    fi
+    read -r _ source _ options <<<"${entry}"
+    uuid=$(ds_unlock_luks_uuid "${device}")
+    ds_unlock_source_matches "${source}" "${device}" "${uuid}" || rc=$?
+    case "${rc}" in
+        0) pass "/ is on the dm-crypt mapping ${mapping}, and its crypttab entry names the LUKS container it is opened from (${device})" ;;
+        1)
+            fail "The crypttab entry of ${mapping} does not name the LUKS container / is opened from (${device})"
+            fix "Compare /etc/crypttab with: sudo cryptsetup luksUUID ${device}"
+            ;;
+        *) note "Could not compare the crypttab entry of ${mapping} with ${device}" ;;
+    esac
+    if [[ ",${options}," == *",initramfs,"* ]]; then
+        pass "crypttab unlocks ${mapping} in the initramfs (the initramfs option)"
+    else
+        fail "The crypttab entry of ${mapping} lacks the initramfs option, which this unlock setup needs for early boot"
+        fix "Add initramfs to its options in /etc/crypttab, then: ${rebuild}"
+    fi
+}
+
+# LUKS2, aes-xts-plain64, Argon2id and a second keyslot for recovery
+check_luks_header() {
+    local device="$1" json facts cipher slots kdfs
+    if ! run_root true >/dev/null 2>&1; then
+        note "The LUKS header was not checked: reading it needs root (run the audit with sudo, or allow cryptsetup through sudo -n)"
+        return 0
+    fi
+    if ! have cryptsetup; then
+        note "The LUKS header was not checked: cryptsetup is not installed"
+        return 0
+    fi
+    if ! run_root cryptsetup isLuks --type luks2 "${device}" >/dev/null 2>&1; then
+        if run_root cryptsetup isLuks "${device}" >/dev/null 2>&1; then
+            fail "${device} holds a LUKS1 container, not LUKS2"
+            fix "Converting is a planned job with a backup first, not an update: see man cryptsetup-convert"
+        else
+            fail "${device} holds no LUKS header, so the root below it is not the container it should be"
+            fix "sudo cryptsetup luksDump ${device} (and check what / is really on: lsblk)"
+        fi
+        return 0
+    fi
+    if ! have python3; then
+        note "The LUKS2 metadata was not checked: python3 is not installed"
+        return 0
+    fi
+    json=$(run_root cryptsetup luksDump --dump-json-metadata "${device}" 2>/dev/null) || json=""
+    facts=$(python3 -c "${LUKS_PY}" <<<"${json}" 2>/dev/null) || facts=""
+    if [[ -z "${facts}" ]]; then
+        note "Could not read the LUKS2 metadata of ${device} (cryptsetup luksDump --dump-json-metadata)"
+        return 0
+    fi
+    cipher="" slots=0 kdfs=""
+    {
+        read -r cipher
+        read -r slots
+        read -r kdfs
+    } <<<"${facts}"
+    if [[ "${cipher}" == "aes-xts-plain64" ]]; then
+        pass "The root is a LUKS2 container encrypted with aes-xts-plain64"
+    else
+        fail "The LUKS2 container is encrypted with ${cipher}, not aes-xts-plain64"
+        fix "Changing the cipher means re-encrypting: a planned job with a backup first (man cryptsetup-reencrypt)"
+    fi
+    if [[ "${kdfs}" == "argon2id" ]]; then
+        pass "The keyslots derive their keys with Argon2id"
+    else
+        fail "A keyslot derives its key with ${kdfs}, not Argon2id"
+        fix "sudo cryptsetup luksConvertKey --pbkdf argon2id --key-slot <n> ${device} (keep the other slot working)"
+    fi
+    if ((slots >= 2)); then
+        pass "${slots} LUKS keyslots are in use (unlock and recovery)"
+    else
+        fail "Only ${slots} LUKS keyslot is in use: with no recovery slot, a forgotten or damaged passphrase loses the data"
+        fix "Add a recovery passphrase: sudo cryptsetup luksAddKey ${device}"
+    fi
+}
+
+check_unlock_hooks() {
+    local problems line
+    if problems=$(ds_unlock_hook_problems); then
+        pass "The initramfs hooks of the remote unlock are in place and executable (tailscale, pi-encryption-modules)"
+        return 0
+    fi
+    while IFS= read -r line; do
+        fail "${line}: the next initramfs rebuild would silently drop part of the remote unlock"
+        fix "Restore it (or sudo chmod +x ${line%% *}) before the next update, then run this audit again"
+    done <<<"${problems}"
+}
+
+# What the firmware actually boots: the hooks being there does not prove the image holds anything
+check_unlock_image() {
+    local mapping="$1" device="$2" image name missing rebuild kernel rc=0
+    if ! image=$(ds_unlock_boot_image); then
+        fail "The firmware loads no initramfs, or which one cannot be told: an encrypted root cannot be unlocked without it"
+        fix "Check config.txt on the boot partition (auto_initramfs=1, or an initramfs line)"
+        return 0
+    fi
+    name="${image##*/}"
+    ds_unlock_inspect "${image}" "${mapping}" "${device}" || rc=$?
+    rebuild=$(ds_unlock_rebuild_command)
+    # shellcheck disable=SC2154  # DS_UNLOCK_KEYS and DS_UNLOCK_UNVERIFIED are set by ds_unlock_inspect (lib/boot_unlock.sh)
+    case "${rc}" in
+        0) pass "The boot image ${name} holds Dropbear, Tailscale, cryptsetup, the ${mapping} entry and authorized_keys (${DS_UNLOCK_KEYS} key(s) authorized)" ;;
+        1)
+            missing=$(ds_unlock_missing_text)
+            fail "The boot image ${name} lacks ${missing}"
+            fix "Do not reboot yet. Fix the hooks or Dropbear's initramfs config, then: ${rebuild}"
+            ;;
+        2) note "The boot image ${name} was not inspected: lsinitramfs or unmkinitramfs (initramfs-tools-core) is missing, or it needs root" ;;
+        4)
+            warn "The boot image ${name} holds the unlock pieces (${DS_UNLOCK_KEYS} key(s) authorized), but whether its ${mapping} entry opens ${device} was not checked (${DS_UNLOCK_UNVERIFIED})"
+            fix "Use UUID= for ${mapping} in /etc/crypttab, then: ${rebuild} (update.sh and setup.sh stop until it can be checked)"
+            ;;
+        *)
+            fail "The boot image ${name} is missing or is not a readable initramfs"
+            fix "Do not reboot yet. Rebuild it: ${rebuild}"
+            ;;
+    esac
+    # unattended-upgrades and manual package work run outside update.sh's guard
+    if kernel=$(ds_unlock_stray_kernel); then
+        warn "${kernel} on the boot partition is not a copy of any installed kernel (/boot/vmlinuz-*): a copy cut short would leave the Pi unbootable"
+        fix "Before any reboot, copy the newest installed kernel and its initramfs again: ${rebuild}"
+    fi
+}
+
+# Settings this cannot follow would have the checks below look at files the firmware does not load
+check_boot_settings() {
+    local problems line
+    problems=$(ds_unlock_boot_config_problems) && return 0
+    while IFS= read -r line; do
+        fail "${line}: which files the firmware boots cannot be told, so the boot image and command line were not checked"
+    done <<<"${problems}"
+    fix "Use plain boot settings on the boot partition (auto_initramfs=1 or one initramfs line; no include, os_prefix or filtered boot settings)"
+    return 1
+}
+
+# The next boot must reach the encrypted root through the kernel command line
+check_unlock_cmdline() {
+    local rc=0
+    ds_unlock_firmware_dir >/dev/null || return 0
+    ds_unlock_cmdline_selects_root || rc=$?
+    case "${rc}" in
+        0) pass "The kernel command line's root= selects the encrypted root" ;;
+        1)
+            fail "The kernel command line's root= does not select the encrypted root: the next boot would not find it"
+            fix "Do not reboot yet. Set root= in cmdline.txt on the boot partition to the file system of the encrypted root (findmnt -no SOURCE /)"
+            ;;
+        *) note "Could not tell whether the kernel command line's root= selects the encrypted root" ;;
+    esac
+}
+
+# A network-first order left from a maintenance window boots whatever a server on the LAN offers
+check_boot_order() {
+    local out value model
+    if ! have rpi-eeprom-config; then
+        note "The EEPROM boot order was not checked: rpi-eeprom-config is not installed (sudo apt install rpi-eeprom)"
+        return 0
+    fi
+    out=$(timeout 30 rpi-eeprom-config 2>/dev/null) || out=""
+    if [[ -z "${out}" ]]; then
+        out=$(run_root rpi-eeprom-config 2>/dev/null) || out=""
+    fi
+    if [[ -z "${out}" ]]; then
+        note "Could not read the EEPROM configuration (rpi-eeprom-config may need root: run the audit with sudo)"
+        return 0
+    fi
+    value=$(awk "${BOOT_ORDER_AWK}" <<<"${out}")
+    model=$(tr -d '\0' <"${PROC_DIR}/device-tree/model" 2>/dev/null) || model=""
+    if [[ -n "${model}" && "${model}" != *"Raspberry Pi 5"* && "${model}" != *"Compute Module 5"* ]]; then
+        note "EEPROM BOOT_ORDER is ${value:-not set} (${model}: the NVMe-first order this check knows is the Pi 5's)"
+    elif [[ -z "${value}" ]]; then
+        warn "The EEPROM sets no BOOT_ORDER, so the bootloader tries the SD card and then USB, not NVMe first"
+        fix "sudo rpi-eeprom-config --edit, set BOOT_ORDER=${NVME_BOOT_ORDER} (applies at the next reboot, which needs the remote unlock)"
+    elif [[ ! "${value}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+        note "EEPROM BOOT_ORDER is ${value}: not a value this audit can read"
+    elif ((value == NVME_BOOT_ORDER)); then
+        pass "EEPROM BOOT_ORDER is ${value}: NVMe first, the normal order"
+    elif (((value & 0xf) == 2)); then
+        warn "EEPROM BOOT_ORDER is ${value}: network boot is tried first, left over from a maintenance window? A boot server on the LAN would start before the encrypted system"
+        fix "sudo rpi-eeprom-config --edit, set BOOT_ORDER=${NVME_BOOT_ORDER} (applies at the next reboot, which needs the remote unlock)"
+    else
+        warn "EEPROM BOOT_ORDER is ${value}, not the normal NVMe-first ${NVME_BOOT_ORDER}"
+        fix "sudo rpi-eeprom-config --edit, set BOOT_ORDER=${NVME_BOOT_ORDER} (applies at the next reboot, which needs the remote unlock)"
+    fi
+}
+
+# Another machine pulls a weekly backup with this account: it must stay locked and its key restricted
+check_backup_user() {
+    local entry home status file keys="" counts total bad
+    entry=$(getent passwd "${BACKUP_USER}" 2>/dev/null) || entry=""
+    if [[ -z "${entry}" ]]; then
+        note "There is no ${BACKUP_USER} user (no pull-backup account on this machine)"
+        return 0
+    fi
+    IFS=: read -r _ _ _ _ _ home _ <<<"${entry}"
+    status=$(run_root passwd -S "${BACKUP_USER}" 2>/dev/null) || status=""
+    read -r _ status _ <<<"${status}"
+    case "${status}" in
+        L) pass "${BACKUP_USER} is locked (no usable password)" ;;
+        "") note "Could not read ${BACKUP_USER}'s password state (passwd -S needs root)" ;;
+        *)
+            fail "${BACKUP_USER} is not locked: passwd -S shows ${status} (L is locked; P a usable password, NP none needed)"
+            fix "sudo passwd -l ${BACKUP_USER}"
+            ;;
+    esac
+    if ! run_root true >/dev/null 2>&1; then
+        note "${BACKUP_USER}'s authorized keys were not read (needs root)"
+        return 0
+    fi
+    # sshd also reads authorized_keys2 unless AuthorizedKeysFile says otherwise
+    for file in "${AUDIT_ROOT}${home}/.ssh/authorized_keys" "${AUDIT_ROOT}${home}/.ssh/authorized_keys2"; do
+        if run_root test -f "${file}"; then
+            keys+="$(run_root cat "${file}" 2>/dev/null)"$'\n'
+        fi
+    done
+    total=0 bad=0
+    counts=$(awk "${AUTHORIZED_KEYS_AWK}" <<<"${keys}") || counts=""
+    read -r total bad <<<"${counts}"
+    if ((total == 0)); then
+        warn "${BACKUP_USER} has no authorized key, so the weekly backup cannot log in"
+        fix "Put its key back in ${home}/.ssh/authorized_keys with command= and from= restrictions"
+    elif ((bad > 0)); then
+        fail "${bad} of ${BACKUP_USER}'s ${total} authorized key(s) lack the forced command (command=) or the source restriction (from=)"
+        fix "Restore command=\"...\",from=\"...\" on those lines of ${home}/.ssh/authorized_keys"
+    else
+        pass "${BACKUP_USER}'s ${total} authorized key(s) carry a forced command and a source restriction"
+    fi
+}
+
+check_encryption() {
+    local mapping="" device="" source
+    section "Disk encryption"
+    if ! declare -F ds_unlock_is_encrypted >/dev/null; then
+        check_encryption_unavailable
+        return 0
+    fi
+    if ! ds_unlock_is_encrypted; then
+        source=$(ds_unlock_root_source) || source="an unknown device"
+        note "The root file system is not encrypted (/ is on ${source}, and crypttab sets up no encrypted root): there is no unlock to check"
+        return 0
+    fi
+    read -r mapping device < <(ds_unlock_root_mapping) || true
+    if [[ -n "${mapping}" ]]; then
+        check_unlock_mapping "${mapping}" "${device}"
+        check_luks_header "${device}"
+    else
+        mapping=$(ds_unlock_expected_mapping) || mapping=""
+        source=$(ds_unlock_root_source) || source="an unknown device"
+        fail "crypttab sets up ${mapping} as an encrypted root, but / is mounted from ${source}"
+        fix "Check how the Pi booted: findmnt /, /etc/crypttab and cmdline.txt on the boot partition"
+    fi
+    check_unlock_hooks
+    if check_boot_settings; then
+        check_unlock_image "${mapping}" "${device}"
+        check_unlock_cmdline
+    fi
+    check_boot_order
+    check_backup_user
+}
+
+#===============================================================================
 # Tailscale and OS updates
 #===============================================================================
 check_tailscale() {
-    local status_json summary exit_node offline expected
+    local status_json summary exit_node offline expected unlock_tag
     section "Tailscale"
     if ! have tailscale; then
         note "Tailscale is not installed (optional)"
@@ -2316,7 +2731,12 @@ check_tailscale() {
         return 0
     fi
     status_json=$(timeout 20 tailscale status --json 2>/dev/null) || status_json=""
-    summary=$(python3 -c "${TAILNET_PY}" "${TAILNET_IGNORE}" <<<"${status_json}" 2>/dev/null) || summary=""
+    unlock_tag=""
+    # shellcheck disable=SC2310  # the answer decides the value
+    if declare -F ds_unlock_is_encrypted >/dev/null && ds_unlock_is_encrypted; then
+        unlock_tag="${TAILNET_UNLOCK_TAG}"
+    fi
+    summary=$(python3 -c "${TAILNET_PY}" "${TAILNET_IGNORE}" "${unlock_tag}" <<<"${status_json}" 2>/dev/null) || summary=""
     if [[ -z "${summary}" ]]; then
         note "Could not read the tailnet details (tailscale status --json)"
         return 0
@@ -2408,7 +2828,7 @@ main() {
         USE_COLOR=true
     fi
     if [[ "${SECURITY_ONLY}" == "true" ]]; then
-        scope="security services, Fing agent, Bridge and system hardening"
+        scope="security services, Fing agent, Bridge, system hardening and disk encryption"
     fi
     now=$(date '+%Y-%m-%d %H:%M:%S')
     printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
@@ -2425,6 +2845,7 @@ main() {
     check_fing
     check_bridge
     check_system_hardening
+    check_encryption
     if [[ "${SECURITY_ONLY}" != "true" ]]; then
         check_tailscale
         check_os_updates
@@ -2433,8 +2854,9 @@ main() {
     print_verdict
 }
 
-# Run only when executed, so the functions can be sourced by tests
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+# Run when executed, also when piped into "bash -s" (which leaves BASH_SOURCE empty), but not when
+# sourced by the tests
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
     main "$@"
     exit $?
 fi

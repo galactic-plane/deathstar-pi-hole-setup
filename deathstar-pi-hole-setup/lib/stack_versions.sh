@@ -88,6 +88,23 @@ DS_FING_IMAGE="${DS_FING_IMAGE:-fing/fing-agent:latest}"
 DS_LOCAL_BUILD_SERVICES=(ntopng)
 
 #-------------------------------------------------------------------------------
+# Tools installed outside the compose stacks, pinned here the same way
+#-------------------------------------------------------------------------------
+# Ansible: the "ansible" package from PyPI, which brings the collections
+# internet-pi's requirements.yml lists, so nothing upgrades them separately.
+# setup.sh installs this version and update.sh keeps the venv at it.
+# shellcheck disable=SC2034  # read by setup.sh and update.sh
+DS_ANSIBLE_VERSION="14.7.0"
+# PADD (Pi-hole's text dashboard): a release tag of pi-hole/PADD and the
+# SHA-256 of its padd.sh, checked before the script replaces the installed one.
+# Change both together: curl -fsSL <url> | sha256sum (the url is in
+# ds_install_padd, lib/stack_hardening.sh)
+# shellcheck disable=SC2034  # read by lib/stack_hardening.sh
+DS_PADD_VERSION="v4.2.0"
+# shellcheck disable=SC2034
+DS_PADD_SHA256="5f62569868b9e081eba539c79c06e504cbb43a59cd0af052783e87b901ec2a24"
+
+#-------------------------------------------------------------------------------
 # Lookups
 #-------------------------------------------------------------------------------
 

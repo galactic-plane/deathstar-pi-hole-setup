@@ -13,9 +13,10 @@
 #              only then are the renamed files compressed, because Suricata
 #              keeps writing to the old file until it reopens. If Suricata
 #              does not confirm the reopen, the names are put back and nothing
-#              is compressed or deleted. Archives beyond the newest seven of
-#              each log are removed; only archives named <log>.<YYYYMMDD>*.gz
-#              are ever touched.
+#              is compressed or deleted. A log that cannot be renamed is
+#              reported and the run exits non-zero; the others are rotated.
+#              Archives beyond the newest seven of each log are removed; only
+#              archives named <log>.<YYYYMMDD>*.gz are ever touched.
 #
 #              Lives in <monitoring dir>/suricata/ (default
 #              ~/internet-monitoring/suricata/) and finds the Compose project in
@@ -73,6 +74,7 @@ shift
 cd /var/log/suricata || exit 1
 stamp=$(date +%Y%m%d)
 moved=""
+status=0
 for log in "$@"; do
     [ -s "$log" ] || continue
     suffix="$stamp"
@@ -81,11 +83,14 @@ for log in "$@"; do
     fi
     if mv "$log" "$log.$suffix"; then
         moved="$moved $log.$suffix"
+    else
+        echo "rotate-suricata-logs: could not rename $log - it was not rotated and keeps growing" >&2
+        status=1
     fi
 done
 if [ -z "$moved" ]; then
-    echo "rotate-suricata-logs: nothing to rotate"
-    exit 0
+    [ "$status" -eq 0 ] && echo "rotate-suricata-logs: nothing to rotate"
+    exit "$status"
 fi
 
 reply=$(suricatasc -c reopen-log-files 2>&1)
@@ -100,7 +105,6 @@ case "$reply" in
         ;;
 esac
 
-status=0
 for f in $moved; do
     if gzip -f "$f"; then
         echo "rotate-suricata-logs: rotated $f.gz"

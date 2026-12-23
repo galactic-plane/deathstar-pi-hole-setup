@@ -48,6 +48,7 @@
       "options": ["-avz", "--progress"],
       "files_to_sync": [
         "LICENSE",
+        "deathstar-pi-hole-setup/lib/boot_unlock.sh",
         "deathstar-pi-hole-setup/lib/config.json",
         "deathstar-pi-hole-setup/lib/config_loader.sh",
         "deathstar-pi-hole-setup/lib/log_handler.sh",
@@ -85,6 +86,7 @@
     "validation": {
       "required_files": [
         "LICENSE",
+        "deathstar-pi-hole-setup/lib/boot_unlock.sh",
         "deathstar-pi-hole-setup/lib/config.json",
         "deathstar-pi-hole-setup/lib/config_loader.sh",
         "deathstar-pi-hole-setup/lib/log_handler.sh",
@@ -123,6 +125,7 @@
         "deathstar-pi-hole-setup/update.sh",
         "deathstar-pi-hole-setup/remove.sh",
         "deathstar-pi-hole-setup/pi-audit.sh",
+        "deathstar-pi-hole-setup/lib/boot_unlock.sh",
         "deathstar-pi-hole-setup/lib/security_stack.sh",
         "deathstar-pi-hole-setup/lib/stack_hardening.sh",
         "deathstar-pi-hole-setup/lib/stack_migration.sh",

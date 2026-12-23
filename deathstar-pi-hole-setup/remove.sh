@@ -62,6 +62,24 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
+# The remote unlock of an encrypted root: removal never restores boot files or autoremoves packages there.
+# Required: without it a removal could leave an encrypted Pi unable to unlock
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/boot_unlock.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/boot_unlock.sh"
+else
+    echo "Error: lib/boot_unlock.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+# The guard reports through its _dsh_* helpers
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh"
+else
+    echo "Error: lib/stack_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+
 # Ensure configuration is loaded
 load_deathstar_config
 
@@ -229,6 +247,8 @@ LEFT_IN_PLACE_TEXT="the Death Star Bridge, the Fing agent (FingAgent container) 
 # apart should not lose its firewall or its SSH settings on the way)
 HARDENING_STAYS_TEXT="the firewall (UFW) rules, fail2ban, the SSH and sysctl hardening, automatic security updates,"
 HARDENING_STAYS_TEXT+=" the persistent journal, Docker's log defaults (daemon.json) and the disabled services"
+# The disk encryption of an encrypted Pi is never part of a removal
+UNLOCK_LEFT_TEXT="the LUKS container, /etc/crypttab, the initramfs hooks, Dropbear's initramfs config, the pi-backup user and the EEPROM boot order"
 FING_CONTAINER="FingAgent"
 MONITORING_PROJECT="internet-monitoring"
 # Set by remove_monitoring_stack: removed, incomplete or unchecked
@@ -296,7 +316,8 @@ generate_removal_config() {
     "If you remove a parent, all children will be removed too",
     "You can selectively remove children while keeping the parent",
     "Removing internet_monitoring also removes Unbound, Suricata, ntopng, Alertmanager and ntfy - they run in that stack",
-    "The Death Star Bridge, the Fing agent and pi-audit.sh are never removed by this script"
+    "The Death Star Bridge, the Fing agent and pi-audit.sh are never removed by this script",
+    "Disk encryption is never touched: LUKS, crypttab, the initramfs hooks, Dropbear, the pi-backup user and the EEPROM boot order"
   ],
   "removal_tree": {
     "services": {
@@ -992,6 +1013,18 @@ has_system_modification_removals() {
 }
 
 # Non-interactive versions of removal functions
+
+# Runs "apt autoremove" (the arguments) unless the root is encrypted: it could remove a package the remote unlock
+# needs, or a kernel its initramfs was built for
+unlock_safe_autoremove() {
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if ds_unlock_is_encrypted; then
+        print_status "🔐 Encrypted root: apt autoremove is not run (check what it would remove with: apt-get -s autoremove)"
+        return 0
+    fi
+    "$@"
+}
+
 remove_docker_non_interactive() {
     if command -v docker >/dev/null 2>&1; then
         print_status "🗑️ Removing Docker completely..."
@@ -1002,7 +1035,7 @@ remove_docker_non_interactive() {
         
         # Remove Docker packages
         sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        sudo apt-get autoremove -y
+        unlock_safe_autoremove sudo apt-get autoremove -y
         
         # Remove Docker directories
         sudo rm -rf /var/lib/docker
@@ -1036,7 +1069,7 @@ remove_ansible_non_interactive() {
         
         # Remove system packages
         sudo apt remove -y ansible ansible-core python3-resolvelib 2>/dev/null || true
-        sudo apt autoremove -y 2>/dev/null || true
+        unlock_safe_autoremove sudo apt autoremove -y 2>/dev/null || true
         
         print_success "✅ Ansible removed"
     fi
@@ -1065,7 +1098,7 @@ remove_system_packages_non_interactive() {
         fi
     done
     
-    sudo apt autoremove -y || true
+    unlock_safe_autoremove sudo apt autoremove -y || true
     print_success "✅ Additional packages removed"
 }
 
@@ -1107,6 +1140,14 @@ perform_final_cleanup() {
 print_hardening_note() {
     echo -e "${CYAN}🛡️  System hardening stays in place:${NC} ${HARDENING_STAYS_TEXT}."
     echo -e "   remove.sh does not undo any of it (what each piece is, and how to undo it: docs/pi/README.md in the repository)."
+}
+
+# On an encrypted root: what was left alone, and what the next reboot needs
+print_unlock_note() {
+    # shellcheck disable=SC2310  # the answer is the result
+    ds_unlock_is_encrypted || return 0
+    echo -e "${CYAN}🔐 The disk encryption is left as it is:${NC} ${UNLOCK_LEFT_TEXT}."
+    echo -e "   A reboot of this Pi waits until you unlock it remotely."
 }
 
 # Function to show removal summary
@@ -1171,6 +1212,7 @@ show_removal_summary() {
     
     echo
     print_hardening_note
+    print_unlock_note
     echo
     echo -e "${CYAN}💡 Next Steps:${NC}"
     echo -e "  • Configuration file will be automatically cleaned up"
@@ -1462,7 +1504,20 @@ restore_hostname() {
 remove_pi5_optimizations() {
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         print_status "🔧 Removing Pi 5 optimizations..."
-        
+        local boot="${DS_BOOT_DIR:-/boot/firmware}" encrypted=false name
+        # shellcheck disable=SC2310  # the answer is only recorded
+        if ds_unlock_is_encrypted; then
+            encrypted=true
+            # setup.sh's copies of cmdline.txt and config.txt predate the encryption: put back, they would point the
+            # kernel at a root that is gone and the Pi could not unlock it
+            print_warning "⚠️ Encrypted root: setup's boot file backups are NOT restored (they predate the encryption); only setup's own settings are removed"
+            for name in cmdline.txt config.txt; do
+                if [[ -f "${boot}/${name}" ]]; then
+                    sudo cp "${boot}/${name}" "${boot}/${name}.pre-remove"
+                fi
+            done
+        fi
+
         # Restore original boot files from backups if they exist
         local backup_found=false
         local cmdline_restored=false
@@ -1472,9 +1527,9 @@ remove_pi5_optimizations() {
         local latest_cmdline_backup
         local latest_config_backup
         
-        if compgen -G "/boot/firmware/cmdline.txt.backup.*" > /dev/null; then
+        if [[ "${encrypted}" != "true" ]] && compgen -G "${boot}/cmdline.txt.backup.*" > /dev/null; then
             local find_output
-            find_output=$(find /boot/firmware -name "cmdline.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
+            find_output=$(find "${boot}" -name "cmdline.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
             local sort_output
             sort_output=$(echo "${find_output}" | sort -nr) || true
             local head_output
@@ -1482,16 +1537,16 @@ remove_pi5_optimizations() {
             latest_cmdline_backup=$(echo "${head_output}" | cut -d' ' -f2-)
             if [[ -f "${latest_cmdline_backup}" ]]; then
                 print_status "📝 Restoring cmdline.txt from backup: $(basename "${latest_cmdline_backup}")"
-                sudo cp "${latest_cmdline_backup}" /boot/firmware/cmdline.txt
+                sudo cp "${latest_cmdline_backup}" "${boot}/cmdline.txt"
                 print_success "✅ cmdline.txt restored from backup"
                 cmdline_restored=true
                 backup_found=true
             fi
         fi
         
-        if compgen -G "/boot/firmware/config.txt.backup.*" > /dev/null; then
+        if [[ "${encrypted}" != "true" ]] && compgen -G "${boot}/config.txt.backup.*" > /dev/null; then
             local find_output2
-            find_output2=$(find /boot/firmware -name "config.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
+            find_output2=$(find "${boot}" -name "config.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
             local sort_output2
             sort_output2=$(echo "${find_output2}" | sort -nr) || true
             local head_output2
@@ -1499,7 +1554,7 @@ remove_pi5_optimizations() {
             latest_config_backup=$(echo "${head_output2}" | cut -d' ' -f2-)
             if [[ -f "${latest_config_backup}" ]]; then
                 print_status "🎮 Restoring config.txt from backup: $(basename "${latest_config_backup}")"
-                sudo cp "${latest_config_backup}" /boot/firmware/config.txt
+                sudo cp "${latest_config_backup}" "${boot}/config.txt"
                 print_success "✅ config.txt restored from backup"
                 config_restored=true
                 backup_found=true
@@ -1542,33 +1597,38 @@ remove_pi5_optimizations() {
             print_status "⚠️  No backup files found, performing manual cleanup..."
             
             # Remove memory cgroups from cmdline.txt
-            if grep -q "cgroup_memory=1 cgroup_enable=memory" /boot/firmware/cmdline.txt; then
+            if grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt"; then
                 print_status "📝 Removing memory cgroups from boot configuration..."
-                sudo sed -i 's/ cgroup_memory=1 cgroup_enable=memory//g' /boot/firmware/cmdline.txt
+                sudo sed -i 's/ cgroup_memory=1 cgroup_enable=memory//g' "${boot}/cmdline.txt"
                 print_success "✅ Memory cgroups configuration removed"
             fi
             
             # Remove GPU memory optimization (handle both old and new patterns)
-            if grep -q "^gpu_mem=16$" /boot/firmware/config.txt; then
+            if grep -q "^gpu_mem=16$" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization..."
-                sudo sed -i '/^gpu_mem=16$/d' /boot/firmware/config.txt
+                sudo sed -i '/^gpu_mem=16$/d' "${boot}/config.txt"
                 print_success "✅ GPU memory configuration restored to default"
-                elif grep -q "gpu_mem=16" /boot/firmware/config.txt; then
+                elif grep -q "gpu_mem=16" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization (legacy pattern)..."
-                sudo sed -i '/gpu_mem=16/d' /boot/firmware/config.txt
+                sudo sed -i '/gpu_mem=16/d' "${boot}/config.txt"
                 print_success "✅ GPU memory configuration restored to default"
+            fi
+            # The kernel command line of an encrypted root must still name it
+            if [[ "${encrypted}" == "true" && -f "${boot}/cmdline.txt" ]] && ! grep -q 'root=' "${boot}/cmdline.txt"; then
+                sudo cp "${boot}/cmdline.txt.pre-remove" "${boot}/cmdline.txt"
+                print_error "❌ cmdline.txt lost its root= setting, so the copy from before was put back"
             fi
         else
             # Clean up backup files after successful restoration
             print_status "🧹 Cleaning up backup files..."
             
             if [[ "${cmdline_restored}" == "true" ]]; then
-                sudo rm -f /boot/firmware/cmdline.txt.backup.*
+                sudo rm -f "${boot}"/cmdline.txt.backup.*
                 print_success "✅ cmdline.txt backup files removed"
             fi
             
             if [[ "${config_restored}" == "true" ]]; then
-                sudo rm -f /boot/firmware/config.txt.backup.*
+                sudo rm -f "${boot}"/config.txt.backup.*
                 print_success "✅ config.txt backup files removed"
             fi
         fi
@@ -1750,6 +1810,20 @@ remove_docker_group() {
     fi
 }
 
+# On an encrypted root removing and installing packages can rebuild the initramfs: as in update.sh, the unlock is
+# checked and the boot files saved first, and what changed is checked before a reboot and when the run ends
+finish_removal() {
+    local status=$?
+    ds_unlock_update_verify || status=1
+    log_cleanup
+    exit "${status}"
+}
+
+safe_reboot() {
+    ds_unlock_update_verify || exit 1
+    sudo reboot
+}
+
 # Main removal function
 main() {
     # Start performance monitoring for entire script
@@ -1832,6 +1906,16 @@ main() {
         echo
     fi
     
+    # Before the first package operation (reading the configuration may install jq)
+    # shellcheck disable=SC2034  # read by lib/boot_unlock.sh
+    DS_UNLOCK_AS_ROOT=(sudo)
+    # shellcheck disable=SC2310  # it says why it refuses
+    ds_unlock_update_begin || exit 1
+    # shellcheck disable=SC2154  # DS_UNLOCK_GUARDED is set by lib/boot_unlock.sh
+    if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
+        trap 'finish_removal' EXIT
+    fi
+
     # Read and validate configuration file
     if ! read_removal_config "${REMOVAL_CONFIG_FILE}"; then
         print_error "❌ Failed to read removal configuration file: ${REMOVAL_CONFIG_FILE}"
@@ -1912,6 +1996,9 @@ main() {
     
     # Execute removal plan based on configuration
     execute_removal_plan "${REMOVAL_CONFIG_FILE}"
+    # Success is not reported over a boot image that cannot unlock
+    # shellcheck disable=SC2310  # it says why
+    ds_unlock_update_verify || exit 1
     
     # Success message
     echo
@@ -1931,7 +2018,7 @@ main() {
         print_status "🔄 Rebooting system in 5 seconds (as configured)..."
         print_status "Press Ctrl+C to cancel..."
         sleep 5
-        sudo reboot
+        safe_reboot
     else
         # Ask about reboot if hostname or docker group was changed
         local reboot_recommended=false
@@ -1952,7 +2039,7 @@ main() {
                     print_status "🔄 Rebooting system in 5 seconds..."
                     print_status "Press Ctrl+C to cancel..."
                     sleep 5
-                    sudo reboot
+                    safe_reboot
                     break
                     elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
                     print_status "ℹ️  Reboot skipped. Remember to reboot later for complete effect."

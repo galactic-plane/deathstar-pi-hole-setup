@@ -94,6 +94,11 @@ sudo() {
 
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
+# The unlock guard of an encrypted root: not this machine's disk but an unencrypted one here (the guard itself is
+# tested in unlock-tests.sh)
+# shellcheck disable=SC1091
+source "${T_PI}/lib/boot_unlock.sh"
+ds_unlock_is_encrypted() { return 1; }
 # the library prints with the caller's helpers when it has them
 _dsh_info() { echo "INFO: $*" >>"${OUT}"; }
 _dsh_ok() { echo "OK: $*" >>"${OUT}"; }
@@ -435,6 +440,20 @@ t_lacks "the autologin question is not part of the hardening state" "${out}" "co
 t_not "no sudoers command" grep -q 'sudoers\|visudo\|NOPASSWD' "${FAKE_STATE}/sudo.log"
 
 #===============================================================================
+t_section "harden_pi_security: on an encrypted root what the upgrade rebuilt is verified at once"
+#===============================================================================
+new_env
+CONFIG_FILE="${T_TMP}/env/config"
+echo 'ENABLE_MONITORING=Y' >"${CONFIG_FILE}"
+(
+    ds_unlock_update_verify() { return 1; }
+    harden_pi_security >>"${OUT}" 2>&1
+)
+t_eq "an upgrade that left a broken boot image stops setup" "$?" 1
+t_ok "right after the upgrade" grep -q 'apt-get upgrade' "${FAKE_STATE}/sudo.log"
+t_not "before the firewall is touched" ufw_ran reset
+
+#===============================================================================
 t_section "harden_pi_security: the live Pi's rules"
 #===============================================================================
 new_env
@@ -666,7 +685,7 @@ main_case() {
             [[ "$1" != "HARDENING" && "$1" != "TAILSCALE_SETUP" ]] || [[ "$1" == "HARDENING" && -f "${T_TMP}/hardened" ]] ||
                 [[ "$1" == "TAILSCALE_SETUP" && -f "${T_TMP}/tailscale" ]]
         }
-        for fn in init_logging print_header get_current_state configure_docker_log_defaults install_security_stack; do
+        for fn in init_logging print_header get_current_state start_unlock_guard configure_docker_log_defaults install_security_stack; do
             eval "${fn}() { :; }"
         done
         setup_tailscale() { echo tailscale >>"${T_TMP}/main.steps"; }
@@ -784,7 +803,7 @@ t_section "DRY_RUN=1: a preview records nothing, so a real run after it starts w
 # The state is one linear high-water mark. A preview that recorded a step it only printed (stack hardening, the
 # security services, Tailscale, the firewall step) made the next real run skip that step, and every one before
 # it that the preview had not reached, without a word. A preview writes neither the state nor a fact now.
-for fn in secure_service_stacks install_security_stack setup_tailscale apply_pi5_optimizations perform_reboot; do
+for fn in secure_service_stacks install_security_stack setup_tailscale apply_pi5_optimizations perform_reboot safe_reboot; do
     # shellcheck disable=SC1090
     source <(cut_fn "${fn}")
 done
@@ -887,7 +906,7 @@ main_seq() {
         DRY_RUN="${dry}"
         HAVE_TAILSCALE=1
         eval "$(sed -n '/^STATES=(/,/^)/p' "${SETUP}")"
-        for fn in is_state_complete main secure_service_stacks install_security_stack setup_tailscale harden_pi_security offer_autologin_removal; do
+        for fn in is_state_complete main start_unlock_guard secure_service_stacks install_security_stack setup_tailscale harden_pi_security offer_autologin_removal; do
             # shellcheck disable=SC1090
             source <(cut_fn "${fn}")
         done

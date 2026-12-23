@@ -1885,6 +1885,41 @@ check_template_log_limits() {
     fi
 }
 
+#-------------------------------------------------------------------------------
+# The tools pinned outside the compose stacks
+#-------------------------------------------------------------------------------
+# Ansible and PADD come at the versions of lib/stack_versions.sh: a script that installs them any other way would
+# move past the pin without anyone changing the list
+check_pinned_tools() {
+    local name="Ansible and PADD are installed at the pinned versions"
+    local file found="" hits pins
+    local float_re='pi-hole/PADD/(master|development)|ansible-galaxy[^|;&]*--upgrade'
+    float_re+='|pip[^|;&]*[[:space:]]install[[:space:]]+([^|;&]*[[:space:]])?"?ansible(["[:space:]]|$)'
+
+    # shellcheck disable=SC1091
+    pins=$(source "deathstar-pi-hole-setup/lib/stack_versions.sh" && printf '%s %s %s' "${DS_ANSIBLE_VERSION-}" "${DS_PADD_VERSION-}" "${DS_PADD_SHA256-}") || pins=""
+    if [[ ! "${pins}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\ v[0-9]+\.[0-9]+(\.[0-9]+)?\ [0-9a-f]{64}$ ]]; then
+        category_check "${name}" "FAIL" "lib/stack_versions.sh must set DS_ANSIBLE_VERSION, DS_PADD_VERSION (a release tag) and DS_PADD_SHA256"
+        return
+    fi
+    load_shipped_files
+    for file in "${SHIPPED_FILES[@]}"; do
+        if [[ "${file}" != deathstar-pi-hole-setup/*.sh ]]; then
+            continue
+        fi
+        hits=$(grep -nE -e "${float_re}" -- "${file}" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+        if [[ -n "${hits}" ]]; then
+            found+=" ${file}:${hits%%:*}"
+        fi
+    done
+
+    if [[ -z "${found}" ]]; then
+        category_check "${name}" "PASS" "No script installs PADD from a branch, installs ansible without its version or upgrades the collections"
+    else
+        category_check "${name}" "FAIL" "These install a floating Ansible or PADD (use lib/stack_versions.sh):${found}"
+    fi
+}
+
 check_stack_versions() {
     print_section "CONTAINER VERSIONS"
     begin_category
@@ -1896,6 +1931,7 @@ check_stack_versions() {
     check_unbound_healthcheck
     check_drill_argument_order
     check_template_log_limits
+    check_pinned_tools
     end_category "Container Versions"
 }
 
@@ -2461,8 +2497,9 @@ main() {
     generate_report
 }
 
-# Run only when executed, so the unit tests can source the functions
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+# Run when executed, also when piped into "bash -s" (which leaves BASH_SOURCE empty and would otherwise
+# check nothing and exit 0), but not when the unit tests source the functions
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then
     # Check if running as root
     if [[ ${EUID} -eq 0 ]]; then
         echo -e "${RED}❌ This script should not be run as root${NC}"

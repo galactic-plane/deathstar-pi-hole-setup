@@ -385,6 +385,46 @@ t_has "a missing README fails" "${IN_OUT}" "FAILS=1"
 t_has "and the message says so" "${IN_OUT}" "README.md not found"
 
 #-------------------------------------------------------------------------------
+t_section "Ansible and PADD may only be installed at their pinned versions"
+#-------------------------------------------------------------------------------
+
+# check_tools_in <dir>: check_pinned_tools over the scratch repository (or this one)
+check_tools_in() {
+    IN_DIR="$1"
+    in_script 'check_pinned_tools; echo "FAILS=${FAILED_CHECKS}"'
+    IN_DIR="${T_TMP}"
+}
+# tools_repo <name> <line of a script>
+tools_repo() {
+    mkdir -p "${T_TMP}/$1/${LIB_REL}"
+    cp "${T_ROOT}/${LIB_REL}/stack_versions.sh" "${T_TMP}/$1/${LIB_REL}/stack_versions.sh"
+    printf '%s\n' '#!/bin/bash' "$2" >"${T_TMP}/$1/deathstar-pi-hole-setup/demo.sh"
+    check_tools_in "${T_TMP}/$1"
+}
+
+check_tools_in "${T_ROOT}"
+t_has "this repository passes" "${IN_OUT}" "FAILS=0"
+n=0
+for line in 'curl -sSL https://raw.githubusercontent.com/pi-hole/PADD/master/padd.sh -o /usr/local/bin/padd.sh' \
+    '"${venv}/bin/pip" install ansible' 'pip3 install --upgrade ansible "resolvelib<1.1.0"' \
+    'ansible-galaxy collection install --upgrade community.docker'; do
+    n=$((n + 1))
+    tools_repo "tools-${n}" "${line}"
+    t_has "fails: ${line}" "${IN_OUT}" "FAILS=1"
+done
+tools_repo tools-pinned '"${venv}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" "ansible==${DS_ANSIBLE_VERSION}"'
+t_has "the pinned install passes" "${IN_OUT}" "FAILS=0"
+tools_repo tools-comment '# pip install ansible (how it was before the pin)'
+t_has "a comment does not count" "${IN_OUT}" "FAILS=0"
+
+#-------------------------------------------------------------------------------
+t_section "Piped into a shell, the script still runs"
+#-------------------------------------------------------------------------------
+# PR #5: "bash -s" leaves BASH_SOURCE empty, so nothing ran and the status was 0
+piped="$(cd "${T_ROOT}" && bash -s -- --help <integrity-check.sh 2>&1)"
+t_has "bash -s -- --help prints the help" "${piped}" "Exit status:"
+
+#-------------------------------------------------------------------------------
 t_section "The help text and the option parser"
 #-------------------------------------------------------------------------------
 

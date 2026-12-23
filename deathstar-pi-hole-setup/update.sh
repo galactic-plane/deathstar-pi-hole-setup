@@ -22,12 +22,9 @@
 # Remove the exit on error for more resilient operation
 # set -e  # Exit on any error
 
-# Source the Rich installer utility first to ensure enhanced terminal output
+# The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
-
-# Ensure Rich library is available for enhanced terminal output
-ensure_rich_available
 
 # Load advanced logging system
 # shellcheck disable=SC1091
@@ -61,6 +58,16 @@ if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/system_hardening.sh" ]]; then
     source "$(dirname "${BASH_SOURCE[0]}")/lib/system_hardening.sh"
 else
     echo "Error: lib/system_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+
+# Load the remote-unlock guard of an encrypted root. Required: without it an update could leave an encrypted Pi
+# with a boot image that cannot unlock it
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/boot_unlock.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/boot_unlock.sh"
+else
+    echo "Error: lib/boot_unlock.sh is missing - re-run push_to_pi.sh" >&2
     exit 1
 fi
 
@@ -324,13 +331,14 @@ update_ansible_venv() {
             sudo apt install -y python3-venv python3-full >/dev/null 2>&1 || true
         fi
         rm -rf "${ANSIBLE_VENV}"
+        # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
         if python3 -m venv "${ANSIBLE_VENV}" >>"${log_file}" 2>&1 && \
            "${ANSIBLE_VENV}/bin/pip" install --upgrade pip >>"${log_file}" 2>&1 && \
-           "${ANSIBLE_VENV}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" ansible >>"${log_file}" 2>&1; then
+           "${ANSIBLE_VENV}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" "ansible==${DS_ANSIBLE_VERSION}" >>"${log_file}" 2>&1; then
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible" /usr/local/bin/ansible
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible-playbook" /usr/local/bin/ansible-playbook
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible-galaxy" /usr/local/bin/ansible-galaxy
-            print_success "✅ Ansible virtual environment rebuilt"
+            print_success "✅ Ansible virtual environment rebuilt (Ansible ${DS_ANSIBLE_VERSION})"
         else
             print_warning "⚠️ Could not rebuild Ansible's virtual environment. Last output:"
             tail -n 15 "${log_file}"
@@ -338,10 +346,18 @@ update_ansible_venv() {
         rm -f "${log_file}"
         return 0
     fi
-    
-    print_status "📦 Updating Ansible in ${ANSIBLE_VENV}..."
-    if "${ANSIBLE_VENV}/bin/pip" install --upgrade ansible "resolvelib>=0.5.3,<1.1.0" >"${log_file}" 2>&1; then
-        print_success "✅ Ansible updated (virtual environment)"
+
+    local installed
+    installed=$("${ANSIBLE_VENV}/bin/python" -c 'import importlib.metadata as m; print(m.version("ansible"))' 2>/dev/null || true)
+    if [[ "${installed}" == "${DS_ANSIBLE_VERSION}" ]]; then
+        print_success "✅ Ansible is at the pinned version (${DS_ANSIBLE_VERSION})"
+        rm -f "${log_file}"
+        return 0
+    fi
+
+    print_status "📦 Installing Ansible ${DS_ANSIBLE_VERSION} in ${ANSIBLE_VENV} (installed: ${installed:-unknown})..."
+    if "${ANSIBLE_VENV}/bin/pip" install "ansible==${DS_ANSIBLE_VERSION}" "resolvelib>=0.5.3,<1.1.0" >"${log_file}" 2>&1; then
+        print_success "✅ Ansible ${DS_ANSIBLE_VERSION} installed (virtual environment)"
     else
         print_warning "⚠️ Ansible update failed, continuing. Last output:"
         tail -n 15 "${log_file}"
@@ -659,9 +675,11 @@ refresh_padd() {
     # Check if Pi-hole container is running
     DOCKER_PS_OUTPUT=$(docker ps)
     if echo "${DOCKER_PS_OUTPUT}" | grep -q pihole; then
-        # Download and install PADD script directly to ensure latest version
-        if docker exec pihole bash -c 'curl -sSL https://raw.githubusercontent.com/pi-hole/PADD/master/padd.sh -o /usr/local/bin/padd.sh && chmod +x /usr/local/bin/padd.sh' >/dev/null 2>&1; then
-            print_success "✅ PADD refreshed successfully"
+        # The pinned release, checked before it replaces the installed copy (lib/stack_hardening.sh)
+        # shellcheck disable=SC2310  # the answer decides the branch
+        if ds_install_padd >/dev/null 2>&1; then
+            # shellcheck disable=SC2154  # DS_PADD_VERSION is defined in lib/stack_versions.sh
+            print_success "✅ PADD refreshed successfully (${DS_PADD_VERSION})"
             
             # Create improved PADD alias that works properly in TTY
             PADD_ALIAS='alias padd="docker exec -it pihole /usr/local/bin/padd.sh"'
@@ -773,10 +791,10 @@ update_via_playbook() {
             playbook_cmd="${ANSIBLE_VENV}/bin/ansible-playbook"
         fi
         
-        # Update Ansible collections
-        print_status "📚 Updating Ansible collections..."
+        # Install the collections internet-pi needs. No --upgrade: the pinned Ansible package brings them
+        print_status "📚 Checking Ansible collections..."
         if [[ -f "requirements.yml" ]]; then
-            "${galaxy_cmd}" collection install -r requirements.yml --upgrade
+            "${galaxy_cmd}" collection install -r requirements.yml
         fi
         
         # Never let the playbook overwrite the hardened Pi-hole compose file
@@ -841,13 +859,13 @@ check_non_docker_updates() {
         fi
     fi
     
-    # --- Update Ansible collections if available ---
+    # --- Install missing Ansible collections if available (never upgraded: see lib/stack_versions.sh) ---
     if command -v ansible-galaxy >/dev/null 2>&1; then
-        print_status "📦 Updating Ansible collections..."
-        if ansible-galaxy collection install --upgrade community.general community.docker; then
-            print_success "✅ Ansible collections updated"
+        print_status "📦 Checking Ansible collections..."
+        if ansible-galaxy collection install community.general community.docker; then
+            print_success "✅ Ansible collections are present"
         else
-            print_warning "⚠️ Failed to update Ansible collections"
+            print_warning "⚠️ Failed to install Ansible collections"
             exit_code=1
         fi
     fi
@@ -942,6 +960,15 @@ choose_update_method() {
     done
 }
 
+# The EXIT trap of a run on an encrypted root: whatever ended it, a rebuilt boot image is checked (and the saved
+# one put back if it could not unlock the Pi), then the log is closed as log_init meant it to be
+finish_update() {
+    local status=$?
+    ds_unlock_update_verify || status=1
+    log_cleanup
+    exit "${status}"
+}
+
 # Main update function
 main() {
     local attention_item ntfy_url ntfy_note
@@ -967,12 +994,31 @@ main() {
         exit 1
     fi
     
+    # On an encrypted root (lib/boot_unlock.sh): before anything can rebuild the initramfs, the remote unlock is
+    # checked and the boot files saved; a rebuilt image is checked after the packages and again before reporting
+    # shellcheck disable=SC2034  # read by lib/boot_unlock.sh
+    DS_UNLOCK_AS_ROOT=(sudo)
+    # shellcheck disable=SC2310  # it says why it refuses
+    if ! ds_unlock_update_begin; then
+        exit 1
+    fi
+    # shellcheck disable=SC2154  # DS_UNLOCK_GUARDED is set by lib/boot_unlock.sh
+    if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
+        trap 'finish_update' EXIT
+    fi
+    # Installs python3 or pip when they are missing, which can rebuild the initramfs: never before the guard
+    ensure_rich_available
+
     # Update system packages first (continue even if this fails)
     print_status "📦 Updating system packages..."
     if sudo apt update && sudo apt full-upgrade -y; then
         print_success "✅ System packages updated"
     else
         print_warning "⚠️ System package update failed, continuing..."
+    fi
+    # shellcheck disable=SC2310  # it says why, and nothing else may run over a boot image that was put back
+    if ! ds_unlock_update_verify; then
+        exit 1
     fi
     
     # Update Fastfetch if installed or install if not present
@@ -1139,6 +1185,11 @@ main() {
     
     echo
     print_status "🔍 Checking updated services..."
+    # Later steps install packages too (Fastfetch, the diagnostic tools, the playbook)
+    # shellcheck disable=SC2310  # it says why
+    if ! ds_unlock_update_verify; then
+        exit 1
+    fi
     
     # Check service status
     sleep 10  # Give services time to fully start
@@ -1199,6 +1250,9 @@ main() {
     if [[ "${REBOOT_REQUIRED}" == "true" ]]; then
         echo
         echo -e "${YELLOW}⚠️  System optimizations were applied that require a reboot.${NC}"
+        if [[ "${DS_UNLOCK_GUARDED}" == "true" ]]; then
+            print_warning "🔐 This Pi's root is encrypted: after the reboot it waits for you to unlock it (cryptroot-unlock); DNS is down until then"
+        fi
         echo
         while true; do
             read -p "Would you like to reboot now? (Y/n): " -n 1 -r
@@ -1206,6 +1260,9 @@ main() {
             if [[ ${REPLY} =~ ^[Yy]$ ]] || [[ -z ${REPLY} ]]; then
                 echo -e "${BLUE}🔄 Rebooting in 5 seconds... (Ctrl+C to cancel)${NC}"
                 sleep 5
+                # The prompt may have waited for hours: whatever rebuilt the boot files meanwhile is checked first
+                # shellcheck disable=SC2310  # it says why
+                ds_unlock_update_verify || exit 1
                 sudo reboot
                 exit 0
                 elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
@@ -1248,7 +1305,7 @@ main() {
     echo
     echo -e "${BLUE}📊 Updated Components:${NC}"
     echo -e "  • System packages (apt update/upgrade)"
-    echo -e "  • Ansible (latest version, in its virtual environment)"
+    echo -e "  • Ansible (${DS_ANSIBLE_VERSION}, the version pinned in lib/stack_versions.sh)"
     echo -e "  • System hardening (persistent journal, SSH, UFW upkeep, Suricata cron jobs, Docker log defaults)"
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         echo -e "  • Raspberry Pi 5 optimizations verified"
@@ -1262,7 +1319,7 @@ main() {
             echo -e "  • Grafana and Prometheus (pinned Docker images)"
             echo -e "  • Internet monitoring exporters (pinned, ports contained, log limits)"
             echo -e "  • Unbound, Suricata, Alertmanager and ntfy (pinned Docker images)"
-            echo -e "  • ntopng (rebuilt locally - it is never pulled)"
+            echo -e "  • ntopng (built locally, rebuilt only when its inputs changed - never pulled)"
         fi
         if [[ "${SHELLY_INSTALLED}" == "true" ]]; then
             echo -e "  • Shelly Plug monitoring"
@@ -1292,7 +1349,7 @@ main() {
     echo -e "  • Check the security services any time with ${BLUE}./status.sh${NC}"
     echo -e "  • Monitor logs for any issues: ${BLUE}docker logs <container_name>${NC}"
     echo -e "  • System packages have been updated to latest versions"
-    echo -e "  • Ansible has been updated to latest version"
+    echo -e "  • Ansible is at its pinned version"
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         echo -e "  • Use ${BLUE}padd${NC} command to view updated Pi-hole dashboard"
         echo -e "  • Monitor Pi 5 performance: ${BLUE}htop${NC} or ${BLUE}iotop${NC}"

@@ -262,6 +262,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - The abandoned Unbound image (the one this repo replaced) is named only where the migration and the rollback need it, and in the README and the Pi documentation
    - Unbound's healthcheck is a `CMD` that runs `drill` (never `CMD-SHELL`: the image has no shell), and its arguments are in the order the image accepts (`-p 5335 @127.0.0.1`); no shipped file writes the reverse order
    - Every template service has log limits (json-file, `max-size: "10m"`, `max-file: "3"`), written out per service because the renderer copies services, not a top-level anchor. A commented-out limit does not count
+   - The Pi scripts install Ansible and PADD only at the versions `lib/stack_versions.sh` pins (no PADD from a branch, no `pip install ansible` without its version, no `ansible-galaxy --upgrade`)
 
 5. **Unit tests** (category *Unit Tests*)
    - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed suite, or one that runs longer than 600 seconds (when `timeout` is installed), fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
@@ -310,8 +311,8 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | Enhanced Syntax | No | `bash -n` on each script |
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
-| Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service |
-| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, the audit, and this script itself |
+| Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, the audit, the unlock guard of an encrypted root, and this script itself |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |

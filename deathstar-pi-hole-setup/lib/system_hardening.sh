@@ -332,15 +332,31 @@ _dsy_sshd_effective() {
     awk -v key="$1" 'tolower($1) == key { print tolower($2); exit }' <<<"${out}"
 }
 
+# True when the drop-in holds a directive of the owner's (anything but X11Forwarding), or cannot be read
+_dsy_ssh_dropin_has_more() {
+    local rc=0
+    _dsy_sudo grep -qviE '^[[:space:]]*(#.*)?$|^[[:space:]]*x11forwarding([[:space:]=]|$)' "$1" || rc=$?
+    [[ "${rc}" -ne 1 ]]
+}
+
+# The X11Forwarding the file's global part sets first ("" when none comes before a Match or an Include)
+_dsy_ssh_first_x11() {
+    _dsy_sudo awk '{ sub(/#.*/, ""); gsub(/[="]/, " "); k = tolower($1) }
+        k == "match" || k == "include" { exit }
+        k == "x11forwarding" { print tolower($2); exit }' "$1"
+}
+
 #-------------------------------------------------------------------------------
 # Function: ds_sys_ssh_hardening_apply
 # Installs the X11Forwarding drop-in, checks the configuration with sshd -t
 # before ssh is reloaded (the change is undone when sshd rejects it) and checks
-# that "no" is the value sshd actually uses. Password authentication is never
-# touched. Returns 0, or 1 when sshd rejected the change.
+# that "no" is the value sshd actually uses. A drop-in of that name that holds
+# other settings keeps all of them: "X11Forwarding no" goes in front of them,
+# where sshd reads it first. Password authentication is never touched. Returns
+# 0, or 1 when the drop-in could not be read or written, or sshd rejected it.
 #-------------------------------------------------------------------------------
 ds_sys_ssh_hardening_apply() {
-    local real tmp backup="" rc=0 x11
+    local real tmp backup="" rc=0 x11 mode=644 kept=""
 
     if [[ ! -f "$(_dsy_path /etc/ssh/sshd_config)" ]]; then
         _dsh_info "No sshd_config here - skipping the SSH X11 forwarding setting"
@@ -350,6 +366,20 @@ ds_sys_ssh_hardening_apply() {
 
     tmp="$(mktemp)"
     _dsy_ssh_dropin_text >"${tmp}"
+    # shellcheck disable=SC2310  # the answer decides the branch
+    if _dsy_sudo test -f "${real}" && _dsy_ssh_dropin_has_more "${real}"; then
+        kept="yes"
+        : >"${tmp}"
+        if [[ "$(_dsy_ssh_first_x11 "${real}")" != "no" ]]; then
+            printf '# deathstar-pi-hole-setup: X11 forwarding off (the rest of this file is yours)\nX11Forwarding no\n' >"${tmp}"
+        fi
+        if ! _dsy_sudo cat "${real}" >>"${tmp}" || ! mode="$(_dsy_sudo stat -c '%a' "${real}")"; then
+            rm -f "${tmp}"
+            _dsh_err "Could not read the existing ${DS_SSH_DROPIN}, so it was left as it is"
+            _dsy_problem "SSH: could not read ${DS_SSH_DROPIN}, so it was not changed"
+            return 1
+        fi
+    fi
     if _dsy_sudo cmp -s "${tmp}" "${real}" 2>/dev/null; then
         rm -f "${tmp}"
     else
@@ -364,7 +394,7 @@ ds_sys_ssh_hardening_apply() {
                 return 1
             fi
         fi
-        _dsy_install 644 "${tmp}" "${real}" || rc=1
+        _dsy_install "${mode}" "${tmp}" "${real}" || rc=1
         rm -f "${tmp}"
         if [[ "${rc}" -ne 0 ]]; then
             _dsh_err "Could not write ${DS_SSH_DROPIN}"
@@ -383,7 +413,11 @@ ds_sys_ssh_hardening_apply() {
             return 1
         fi
         if _dsy_sudo systemctl reload ssh 2>/dev/null || _dsy_sudo systemctl reload sshd 2>/dev/null; then
-            _dsh_ok "Wrote ${DS_SSH_DROPIN} (X11Forwarding no) and reloaded ssh"
+            if [[ -n "${kept}" ]]; then
+                _dsh_ok "Added X11Forwarding no to the top of ${DS_SSH_DROPIN}, keeping your other settings (before: ${backup}), and reloaded ssh"
+            else
+                _dsh_ok "Wrote ${DS_SSH_DROPIN} (X11Forwarding no) and reloaded ssh"
+            fi
         else
             _dsh_warn "Wrote ${DS_SSH_DROPIN}, but could not reload ssh - it applies at the next ssh restart"
             _dsy_problem "SSH: could not reload ssh after writing ${DS_SSH_DROPIN}"
@@ -1313,6 +1347,7 @@ AWK
 ds_sys_suricata_fix_rotation() {
     local script="$1" backup tmp code prog first
     [[ -f "${script}" ]] || return 0
+    _dsy_refresh_shipped_rotation "${script}"
     code="$(_dsy_code_lines "${script}")"
     if grep -q 'stats\.log' <<<"${code}"; then
         return 0
@@ -1388,6 +1423,32 @@ _dsy_suricata_cron_rotation() {
     printf '%s\n' "30 4 * * * '${dir}/suricata/rotate-suricata-logs.sh' >/dev/null"
 }
 
+# SHA-256 of rotation scripts this repo shipped before. A copy that is byte for byte one of them was never edited,
+# so the current script replaces it (after a backup); any other copy is the owner's and is kept.
+DS_ROTATION_SUPERSEDED=(
+    "cb1759724e48dfba8a6bb427b48edc05a018aae3ad6909ea5b3cb961889e8dd1" # exited 0 after a failed rename
+)
+
+_dsy_refresh_shipped_rotation() {
+    local script="$1" src sum backup
+    src="$(_dsy_assets_dir)/suricata/rotate-suricata-logs.sh"
+    [[ -f "${script}" && -f "${src}" ]] || return 0
+    sum="$(sha256sum "${script}" 2>/dev/null)" || return 0
+    [[ " ${DS_ROTATION_SUPERSEDED[*]} " == *" ${sum%% *} "* ]] || return 0
+    bash -n "${src}" || return 0
+    backup="${script}.bak.$(_dsy_stamp)"
+    if ! cp -p "${script}" "${backup}"; then
+        _dsh_warn "Could not back up ${script}, so the older shipped version was left in place"
+        return 0
+    fi
+    if _dsy_overwrite "${src}" "${script}" && cmp -s "${src}" "${script}"; then
+        _dsh_ok "Updated ${script}, an unedited earlier version of the shipped script (before: ${backup})"
+    else
+        cp -p "${backup}" "${script}" || true
+        _dsh_warn "Could not update ${script}; the earlier version is back in place (copy: ${backup})"
+    fi
+}
+
 # Install the shipped rotation script next to the Suricata data when it is
 # missing. A copy that differs is the user's and is kept - but cron runs it
 # directly (not through a shell), so it has to be executable: a job that points at a
@@ -1409,6 +1470,7 @@ _dsy_install_rotation_script() {
             _dsh_fix "Move it away, then re-run ./update.sh"
             return 1
         fi
+        _dsy_refresh_shipped_rotation "${dst}"
         if ! cmp -s "${src}" "${dst}"; then
             _dsh_info "Kept your existing ${dst} (it differs from the copy in ${src})"
         fi
