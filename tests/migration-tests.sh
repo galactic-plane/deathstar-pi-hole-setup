@@ -1271,6 +1271,10 @@ state pihole "pihole/pihole:2025.01.0" custom
 state pihole-exporter "ekofr/pihole-exporter:latest" old
 state ntfy "binwiederhier/ntfy:latest" old
 state ntfy "binwiederhier/ntfy:v2.39.0" current
+state pihole "pihole/pihole:2026.11.0" old
+state grafana "grafana/grafana:13.4.0" old
+state ntfy "binwiederhier/ntfy:v2.38.4" old
+state grafana "grafana/grafana:13.4.0-ubuntu" custom
 state alertmanager "prom/alertmanager" old
 state nodeexp "registry.example.net:5000/prom/node-exporter:latest" custom
 state not-a-listed-service "anything/at-all:latest" custom
@@ -1306,6 +1310,18 @@ run_mon --unbound
 t_eq "a known-old resolver with extra settings is not replaced" "${DSH_CHANGED}" "false"
 t_has "and is reported, with where to go next" "${OUTTEXT}" "definition that is not the old template's - left alone (replace it by hand: unbound/ROLLBACK.txt)"
 t_ok "the file is the same: no log limits either" cmp "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
+
+t_section "an install an earlier update.sh pinned to the previous security releases is brought forward"
+new_home
+place monitoring-current.yml
+sed -i -e "s|$(ds_stack_image grafana)|grafana/grafana:13.4.0|" -e "s|$(ds_stack_image ntfy)|binwiederhier/ntfy:v2.38.4|" "${MON}/docker-compose.yml"
+run_mon
+t_eq "Grafana and ntfy are moved, nothing is left alone" "${DSM_CHANGES} ${DSM_LEFT_ALONE}" "2 0"
+t_ok "and the file is today's again, byte for byte" cmp "${MON}/docker-compose.yml" "${FIX}/monitoring-current.yml"
+sed "s|$(ds_stack_image pihole)|pihole/pihole:2026.11.0|" "${FIX}/pihole-current.yml" >"${PIH}/docker-compose.yml"
+run_pihole
+t_eq "Pi-hole is moved, nothing is left alone" "${DSM_CHANGES} ${DSM_LEFT_ALONE}" "1 0"
+t_ok "and its file is today's again, byte for byte" cmp "${PIH}/docker-compose.yml" "${FIX}/pihole-current.yml"
 
 t_section "the version list is the only source"
 new_home

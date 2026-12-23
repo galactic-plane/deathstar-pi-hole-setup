@@ -75,6 +75,10 @@ DS_STACK_IMAGES=(
 DS_RETIRED_IMAGES=(
     "unbound=mvance/unbound-rpi:*"
     "suricata=jasonish/suricata:8.0"
+    # This list's own pins until 2026-12-23, each replaced by a security release
+    "pihole=pihole/pihole:2026.11.0"
+    "grafana=grafana/grafana:13.4.0"
+    "ntfy=binwiederhier/ntfy:v2.38.4"
 )
 
 # The Fing agent is started by hand, outside Compose, and update.sh pulls its
