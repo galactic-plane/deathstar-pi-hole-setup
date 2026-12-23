@@ -23,6 +23,40 @@
 # Global ShellCheck disables for this diagnostic script
 # shellcheck disable=SC2312  # Command substitution in conditions/assignments is acceptable for status checks
 
+# Function to show usage
+show_usage() {
+    echo "Death Star Pi Status & Diagnostic Script"
+    echo
+    echo "Usage: $0 [OPTIONS]"
+    echo
+    echo "Options:"
+    echo "  -h, --help      Show this help message"
+    echo
+    echo "Examples:"
+    echo "  $0              Run status check with fix recommendations"
+    echo
+}
+
+# Parse command line arguments first: usage needs no configuration
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            show_usage
+            exit 0
+        ;;
+        *)
+            echo "Unknown option: $1"
+            show_usage
+            exit 1
+        ;;
+    esac
+done
+
+# The shared configuration comes next: without it every DS_* path and port is empty, so nothing may run
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+load_deathstar_config || exit 1
+
 # Source the Rich installer utility first to ensure enhanced terminal output
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
@@ -33,10 +67,6 @@ ensure_rich_available
 # Load advanced logging system
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
-
-# Load shared configuration
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
 # Load stack hardening helpers (only the read-only checks are used here)
 # shellcheck disable=SC1091
@@ -1395,35 +1425,6 @@ show_recommendations() {
     
     echo
 }
-
-# Function to show usage
-show_usage() {
-    echo "Death Star Pi Status & Diagnostic Script"
-    echo
-    echo "Usage: $0 [OPTIONS]"
-    echo
-    echo "Options:"
-    echo "  -h, --help      Show this help message"
-    echo
-    echo "Examples:"
-    echo "  $0              Run status check with fix recommendations"
-    echo
-}
-
-# Parse command line arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -h|--help)
-            show_usage
-            exit 0
-        ;;
-        *)
-            echo "Unknown option: $1"
-            show_usage
-            exit 1
-        ;;
-    esac
-done
 
 # Main execution
 main() {

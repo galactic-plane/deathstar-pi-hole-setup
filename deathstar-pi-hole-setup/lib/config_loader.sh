@@ -39,7 +39,7 @@ get_config_value() {
     local default_value="$2"
     
     if ! command -v jq >/dev/null 2>&1; then
-        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded." >&2
+        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded. Install it with: sudo apt install jq" >&2
         return 1
     fi
 
@@ -63,12 +63,11 @@ expand_config_value() {
 load_deathstar_config() {
     # Check if config file exists
     if [[ ! -f "$CONFIG_JSON_FILE" ]]; then
-        echo "Warning: Configuration file not found at $CONFIG_JSON_FILE" >&2
-        echo "Using default values..." >&2
+        echo "Error: $CONFIG_JSON_FILE not found; configuration was not loaded. Re-run push_to_pi.sh" >&2
         return 1
     fi
     if ! command -v jq >/dev/null 2>&1; then
-        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded." >&2
+        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded. Install it with: sudo apt install jq" >&2
         return 1
     fi
     

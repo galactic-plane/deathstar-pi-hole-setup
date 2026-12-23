@@ -22,6 +22,11 @@
 # Remove the exit on error for more resilient operation
 # set -e  # Exit on any error
 
+# The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+load_deathstar_config || exit 1
+
 # The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
@@ -29,10 +34,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
 # Load advanced logging system
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
-
-# Load shared configuration
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
 # Load stack hardening helpers (passwords in .env files, Pi-hole settings,
 # Grafana first-start password cleanup, playbook lock)
@@ -722,6 +723,10 @@ verify_pi5_optimizations() {
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         print_status "🎯 Verifying Raspberry Pi 5 optimizations..."
         
+        # Each file is copied before it is changed, as setup.sh does: remove.sh restores from those copies
+        local backup_timestamp
+        backup_timestamp=$(date +%Y%m%d_%H%M%S)
+        
         # Check memory cgroups
         CMDLINE_PATH="/boot/firmware/cmdline.txt"
         if [[ ! -f "${CMDLINE_PATH}" ]]; then
@@ -737,9 +742,13 @@ verify_pi5_optimizations() {
                     echo
                     if [[ ${REPLY} =~ ^[Yy]$ ]] || [[ -z ${REPLY} ]]; then
                         print_status "🔧 Enabling memory cgroups..."
-                        sudo sed -i 's/$/ cgroup_memory=1 cgroup_enable=memory/' "${CMDLINE_PATH}"
-                        print_success "✅ Memory cgroups enabled (reboot required)"
-                        REBOOT_REQUIRED=true
+                        if sudo cp "${CMDLINE_PATH}" "${CMDLINE_PATH}.backup.${backup_timestamp}"; then
+                            sudo sed -i 's/$/ cgroup_memory=1 cgroup_enable=memory/' "${CMDLINE_PATH}"
+                            print_success "✅ Memory cgroups enabled (reboot required)"
+                            REBOOT_REQUIRED=true
+                        else
+                            print_error "Could not copy ${CMDLINE_PATH}; it is unchanged"
+                        fi
                         break
                         elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
                         print_status "Skipping memory cgroups configuration"
@@ -757,9 +766,13 @@ verify_pi5_optimizations() {
         if [[ -f "/boot/firmware/config.txt" ]]; then
             if ! grep -q "gpu_mem=16" /boot/firmware/config.txt; then
                 print_status "🎮 Optimizing GPU memory split for headless operation..."
-                echo "gpu_mem=16" | sudo tee -a /boot/firmware/config.txt >/dev/null
-                print_success "✅ GPU memory optimized (reboot required)"
-                REBOOT_REQUIRED=true
+                if sudo cp /boot/firmware/config.txt "/boot/firmware/config.txt.backup.${backup_timestamp}"; then
+                    echo "gpu_mem=16" | sudo tee -a /boot/firmware/config.txt >/dev/null
+                    print_success "✅ GPU memory optimized (reboot required)"
+                    REBOOT_REQUIRED=true
+                else
+                    print_error "Could not copy /boot/firmware/config.txt; it is unchanged"
+                fi
             else
                 print_success "✅ GPU memory already optimized"
             fi

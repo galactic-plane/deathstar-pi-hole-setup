@@ -844,6 +844,26 @@ state "docker.port.${UB}" "5335/tcp -> 127.0.0.1:5335"
 run check_unbound
 t_has "published on loopback is a note" "${OUT}" "[INFO] Unbound is published on 127.0.0.1:5335"
 
+# TCP and UDP decide the scope together: a resolver answering UDP on every interface is reachable, however its
+# TCP port is bound
+unbound_live
+state "docker.port.${UB}" $'5335/tcp -> 127.0.0.1:5335\n5335/udp -> 0.0.0.0:5335'
+run check_unbound
+t_has "TCP on loopback with UDP on all interfaces warns" "${OUT}" "[WARN] Unbound is published on"
+t_has "naming the reachable listener" "${OUT}" "UDP 0.0.0.0:5335"
+t_has "other hosts can query it" "${OUT}" "other hosts can query it"
+t_lacks "it is not called harmless" "${OUT}" "harmless"
+t_has "with the fix" "${OUT}" "[FIX] Remove the ports: lines of the unbound service"
+unbound_live
+state "docker.port.${UB}" $'5335/tcp -> 127.0.0.1:5335\n5335/udp -> 192.0.2.5:5335'
+run check_unbound
+t_has "TCP on loopback with UDP on one address warns" "${OUT}" "[WARN] Unbound is published on"
+unbound_live
+state "docker.port.${UB}" $'5335/tcp -> 127.0.0.1:5335\n5335/udp -> 127.0.0.1:5335'
+run check_unbound
+t_has "both on loopback stay a note" "${OUT}" "[INFO] Unbound is published on TCP 127.0.0.1:5335; UDP 127.0.0.1:5335 - harmless"
+t_lacks "without a warning" "${OUT}" "[WARN] Unbound is published"
+
 #===============================================================================
 t_section "Pi-hole blocking and Suricata log sizes"
 #===============================================================================

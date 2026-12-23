@@ -9,7 +9,7 @@
 # Usage: ./tests/status-tests.sh
 #===============================================================================
 
-# shellcheck disable=SC2034,SC2154
+# shellcheck disable=SC2034,SC2154,SC2312,SC2317
 T_NAME="status"
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
@@ -22,6 +22,7 @@ cut_fn() {
 #===============================================================================
 t_section "Ansible configuration uses the inventory path setup writes"
 #===============================================================================
+# shellcheck disable=SC1090
 source <(cut_fn check_system_configuration)
 NEW_HOSTNAME="test"
 INTERNET_PI_DIR="${T_TMP}/internet-pi"
@@ -43,6 +44,7 @@ t_has "the inventory file produced by setup is recognized" "$(<"${T_TMP}/rows")"
 #===============================================================================
 t_section "Grafana and Prometheus logs use their Compose container names"
 #===============================================================================
+# shellcheck disable=SC1090
 source <(cut_fn check_logs)
 GRAFANA_CONTAINER="internet-monitoring-grafana-1"
 PROMETHEUS_CONTAINER="internet-monitoring-prometheus-1"
@@ -55,6 +57,7 @@ docker() {
         logs)
             printf 'docker logs %s\n' "$2" >>"${T_TMP}/docker-calls"
             ;;
+        *) ;;
     esac
 }
 print_separator() { :; }
@@ -69,6 +72,7 @@ t_has "Prometheus log lookup targets its actual container" "$(<"${T_TMP}/docker-
 #===============================================================================
 t_section "missing components prevent a fully operational summary"
 #===============================================================================
+# shellcheck disable=SC1090
 source <(cut_fn main)
 ISSUES_FOUND=0
 CRITICAL_ISSUES=1

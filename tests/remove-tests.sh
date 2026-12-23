@@ -331,6 +331,7 @@ SUMMARY="$(show_removal_summary "${T_TMP}/none.json" 2>&1)"
 t_eq "and once when everything was removed" "$(grep -c 'hardening stays in place' <<<"${SUMMARY}")" 1
 
 # Refusing root must happen before the Rich installer can install packages.
+# shellcheck disable=SC2016  # the pattern matches ${EUID} literally
 ROOT_GUARD_LINE="$(grep -n '^if \[\[ ${EUID} -eq 0 \]\]; then$' "${REMOVE}" | cut -d: -f1)"
 RICH_INSTALL_LINE="$(grep -n '^ensure_rich_available$' "${REMOVE}" | cut -d: -f1)"
 t_ok "the root refusal precedes the Rich installer" test "${ROOT_GUARD_LINE}" -lt "${RICH_INSTALL_LINE}"
@@ -439,7 +440,8 @@ pi_layout() {
 }
 
 # full_removal: a plan with every item enabled, executed. The backups are found wherever the code looks for them.
-# CLOBBER makes the edit of cmdline.txt destroy it
+# CLOBBER makes the edit of cmdline.txt destroy it; FAIL_SUDO is a pattern of sudo commands that fail;
+# REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout
 full_removal() {
     local home="${T_TMP}/rm-home"
     rm -rf "${home}"
@@ -457,9 +459,13 @@ full_removal() {
         source "${RM}/remove.sh"
         sudo() {
             echo "sudo $*" >>"${CALLS}"
+            # shellcheck disable=SC2053  # FAIL_SUDO is a pattern
+            if [[ -n "${FAIL_SUDO:-}" && "$*" == ${FAIL_SUDO} ]]; then
+                return 1
+            fi
             if [[ -n "${CLOBBER:-}" && "$1" == "sed" && "${*: -1}" == "${BOOT}/cmdline.txt" ]]; then
                 : >"${BOOT}/cmdline.txt"
-            elif [[ "$1" == @(cp|rm|sed) && "${*: -1}" == "${PI}/"* ]]; then
+            elif [[ "$1" == @(cp|rm|sed|tee|grep) && "${*: -1}" == "${PI}/"* ]]; then
                 "$@"
             fi
         }
@@ -473,10 +479,14 @@ full_removal() {
         sleep() { :; }
         ansible() { :; }
         compgen() {
-            [[ "$*" != *".txt.backup."* ]] || return 0
+            [[ -n "${REAL_BOOT_SEARCH:-}" || "$*" != *".txt.backup."* ]] || return 0
             builtin compgen "$@"
         }
         find() {
+            if [[ -n "${REAL_BOOT_SEARCH:-}" ]]; then
+                command find "$@"
+                return
+            fi
             case "$*" in
                 *"cmdline.txt.backup."*)
                     echo "1000 ${BOOT}/cmdline.txt.backup.20251201"
@@ -580,4 +590,106 @@ t_ok "unencrypted: setup's backups are restored as before" \
 t_ok "and autoremove runs as before" grep -q '^sudo apt-get autoremove -y' "${CALLS}"
 t_ok "after Ansible too" grep -q '^sudo apt autoremove -y' "${CALLS}"
 t_lacks "with nothing said about encryption" "$(<"${T_TMP}/removal.out")" "disk encryption is left"
+
+#===============================================================================
+t_section "a later removal never restores a copy made after setup"
+#===============================================================================
+# reset_generations: the pre-setup copies, and two from later --reset runs, made after setup had tuned the files
+reset_generations() {
+    local gen
+    pi_layout plain
+    for gen in 20260101 20260201; do
+        cp "${BOOT}/cmdline.txt" "${BOOT}/cmdline.txt.backup.${gen}"
+        cp "${BOOT}/config.txt" "${BOOT}/config.txt.backup.${gen}"
+    done
+    for gen in 20251201 20260101 20260201; do
+        touch -d "${gen}" "${BOOT}/cmdline.txt.backup.${gen}" "${BOOT}/config.txt.backup.${gen}"
+    done
+}
+
+reset_generations
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "the first removal restores the pre-setup cmdline.txt" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "the second removal does not put setup's cgroup flags back" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+t_eq "or its gpu_mem" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+t_ok "the later copies are still kept" test -f "${BOOT}/cmdline.txt.backup.20260101" -a -f "${BOOT}/config.txt.backup.20260201"
+
+# A fresh setup later makes new copies before tuning; those are restored, the old ones stay used up
+echo 'dtoverlay=disable-bt' >>"${BOOT}/config.txt"
+cp "${BOOT}/cmdline.txt" "${BOOT}/cmdline.txt.backup.20260301"
+cp "${BOOT}/config.txt" "${BOOT}/config.txt.backup.20260301"
+sed -i 's/$/ cgroup_memory=1 cgroup_enable=memory/' "${BOOT}/cmdline.txt"
+echo 'gpu_mem=16' >"${BOOT}/config.txt"
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "after a new setup its own config.txt copy is restored" "$(<"${BOOT}/config.txt")" $'gpu_mem=64\ndtoverlay=disable-bt'
+t_eq "and its cmdline.txt copy" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+
+reset_generations
+FAIL_SUDO='cp *.backup.20251201 *' REAL_BOOT_SEARCH=1 full_removal
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "a failed restore uses nothing up: the next removal restores cmdline.txt" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+
+reset_generations
+FAIL_SUDO='tee -a *.restored-backups' REAL_BOOT_SEARCH=1 full_removal
+t_ok "when the used copies cannot be recorded, the pre-setup one is kept" test -f "${BOOT}/cmdline.txt.backup.20251201"
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "so the next removal restores it, not a later one" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+
+# The owner had the same settings before setup: what the first removal puts back is theirs
+reset_generations
+echo 'root=/dev/example-root rootwait cgroup_memory=1 cgroup_enable=memory' >"${BOOT}/cmdline.txt.backup.20251201"
+echo 'gpu_mem=16' >"${BOOT}/config.txt.backup.20251201"
+touch -d 20251201 "${BOOT}/cmdline.txt.backup.20251201" "${BOOT}/config.txt.backup.20251201"
+REAL_BOOT_SEARCH=1 full_removal
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "a second removal keeps the owner's own cgroup flags" "$(<"${BOOT}/cmdline.txt")" \
+    "root=/dev/example-root rootwait cgroup_memory=1 cgroup_enable=memory"
+t_eq "and their own gpu_mem" "$(<"${BOOT}/config.txt")" "gpu_mem=16"
+
+# update_tuning: update.sh's Pi 5 check, answering yes, on the fake boot partition; sudo writes nowhere else
+update_tuning() {
+    (
+        PI5_DETECTED=true
+        print_error() { echo "E: $*" >>"${OUT}"; }
+        sudo() {
+            # shellcheck disable=SC2053  # FAIL_SUDO is a pattern
+            if [[ -n "${FAIL_SUDO:-}" && "$*" == ${FAIL_SUDO} ]]; then
+                return 1
+            fi
+            if [[ "${*: -1}" == "${BOOT}/"* ]]; then
+                "$@"
+            fi
+        }
+        # shellcheck disable=SC1090
+        source <(sed -n '/^verify_pi5_optimizations() {/,/^}/p' "${T_PI}/update.sh" |
+            sed "s#/boot/firmware/#${BOOT}/#g; s#/boot/cmdline\.txt#${BOOT}/cmdline.txt#g")
+        verify_pi5_optimizations <<<y
+    ) >>"${OUT}" 2>&1
+}
+
+# update.sh tunes the same files, so it copies each one first, as setup does
+reset_generations
+REAL_BOOT_SEARCH=1 full_removal
+update_tuning
+t_eq "control: update.sh tunes the restored files again" "$(cat "${BOOT}/cmdline.txt" "${BOOT}/config.txt")" \
+    $'root=/dev/example-root rootwait cgroup_memory=1 cgroup_enable=memory\ngpu_mem=64\ngpu_mem=16'
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "the next removal puts cmdline.txt back" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+
+reset_generations
+REAL_BOOT_SEARCH=1 full_removal
+FAIL_SUDO='cp *' update_tuning
+t_eq "update.sh changes no boot file it could not copy first" "$(cat "${BOOT}/cmdline.txt" "${BOOT}/config.txt")" \
+    $'root=/dev/example-root rootwait\ngpu_mem=64'
+
+# A removal from before the root was encrypted says nothing about what setup tuned since
+pi_layout encrypted
+touch "${BOOT}/cmdline.txt.restored-backups" "${BOOT}/config.txt.restored-backups"
+full_removal
+t_eq "an encrypted root still loses setup's cgroup flags" "$(<"${BOOT}/cmdline.txt")" "console=tty1 root=/dev/mapper/cryptroot rootwait"
+t_eq "and setup's gpu_mem" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
 t_finish

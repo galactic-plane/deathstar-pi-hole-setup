@@ -300,7 +300,9 @@ rich_check() {
 STATE_FILE="${DS_STATE_FILE}"
 CONFIG_FILE="${DS_CONFIG_FILE}"
 
-# State tracking
+# State tracking. A state file means what this order says it means (is_state_complete compares positions), so a
+# step keeps its place here even when main runs it somewhere else. SECURITY_STACK is no longer recorded, but a run
+# that an older setup interrupted at it had not reached PADD, and must still run PADD and every step after it
 STATES=(
     "SYSTEM_UPDATE"
     "CORE_PACKAGES"
@@ -319,11 +321,11 @@ STATES=(
     "ANSIBLE_PLAYBOOK"
     "CONTAINER_DEPLOYMENT"
     "STACK_HARDENING"
+    "SECURITY_STACK"
     "PADD_INSTALL"
     "VERIFICATION"
     "HARDENING"
     "TAILSCALE_SETUP"
-    "SECURITY_STACK"
     "CLEANUP"
     "COMPLETE"
 )
@@ -2107,13 +2109,15 @@ secure_service_stacks() {
 #              Safe to repeat, and run on every ./setup.sh, not only the first
 #              time: it only adds what is missing, so a Pi installed before
 #              these services existed gets them on its next run, and a
-#              service that could not start is retried.
+#              service that could not start is retried. It records no state:
+#              main runs it after the Tailscale step, so that ntfy gets the
+#              tailnet address, and its place in STATES is before PADD.
 # Parameters: None
 # Returns: 0 (problems are reported as warnings; setup carries on)
 #===============================================================================
 install_security_stack() {
     local first_run=true
-    if is_state_complete "SECURITY_STACK"; then
+    if is_state_complete "CLEANUP"; then
         first_run=false
     fi
 
@@ -2130,7 +2134,6 @@ install_security_stack() {
 
     if [[ "${ENABLE_MONITORING^^}" != "Y" ]]; then
         print_status "Internet monitoring is disabled, skipping the security services (they run in that stack)"
-        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
 
@@ -2160,12 +2163,6 @@ install_security_stack() {
     # duplicated (lib/system_hardening.sh).
     # shellcheck disable=SC2310  # a failure is reported, not fatal
     ds_sys_suricata_upkeep || print_warning "Suricata's rule updates or log rotation need attention - see above"
-
-    # Only the first run records the state: a later run must not move the
-    # state back from a phase that is further along
-    if [[ "${first_run}" == "true" ]]; then
-        set_state "SECURITY_STACK"
-    fi
 }
 
 #===============================================================================
@@ -2618,16 +2615,21 @@ verify_installation() {
             container_issues=true
         fi
 
-        # Security services (a missing one is a warning, not a failed install)
-        local running_names security_svc
+        # Security services. Setup adds them after the Tailscale step, so on a first install there is none yet; one
+        # that exists and does not run is a warning, not a failed install
+        local running_names present_names security_svc security_ctr
         running_names=$(${DOCKER_CMD} ps --format "{{.Names}}" 2>/dev/null || true)
+        present_names=$(${DOCKER_CMD} ps -a --format "{{.Names}}" 2>/dev/null || true)
         # shellcheck disable=SC2154  # DS_SECURITY_SERVICES is defined in lib/security_stack.sh
         for security_svc in "${DS_SECURITY_SERVICES[@]}"; do
-            if grep -qx "internet-monitoring-${security_svc}-1" <<< "${running_names}"; then
+            security_ctr="internet-monitoring-${security_svc}-1"
+            if grep -qx "${security_ctr}" <<< "${running_names}"; then
                 rich_check "${security_svc} Container" "PASS" "Container is running"
-            else
+            elif grep -qx "${security_ctr}" <<< "${present_names}"; then
                 rich_check "${security_svc} Container" "WARN" "Container not running - see ./status.sh"
                 container_issues=true
+            else
+                rich_check "${security_svc} Container" "INFO" "Not installed yet: added after the Tailscale step"
             fi
         done
     fi
@@ -2961,7 +2963,7 @@ main() {
     fi
 
     # Tailscale is offered first so ntfy is written with the final address.
-    # This unguarded step only adds what is missing on every run.
+    # This unguarded step only adds what is missing on every run, and records no state (see STATES).
     install_security_stack
     
     if ! is_state_complete "CLEANUP"; then

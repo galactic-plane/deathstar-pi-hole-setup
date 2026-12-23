@@ -286,7 +286,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Core Tools**:
   - `find` and `grep` for file analysis
   - `git` (the secret-file check scans the files git would add; without git it scans every file)
-  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped and the `remove` suite skips its jq-dependent assertions)
+  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped and the `remove` and `setup` suites skip their jq-dependent assertions)
 
 #### Optional Tools (Enhanced Features)
 - **ShellCheck**: for the script analysis. When it is missing, the checks that need it are skipped with a warning and nothing is installed
@@ -403,7 +403,7 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 - **Files**: Read access to `config.json`
 
 #### Dependency Notes
-- **jq**: Needed to read host `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). The host scripts do not stop: without `jq`, the loader prints `Error: jq is required for configuration parsing but not installed.` and returns failure while the calling scripts continue with built-in defaults and `.env` values. The Pi-side loader is separate and also requires `jq`; it prints an explicit error and returns failure instead of silently ignoring its `lib/config.json` (see [docs/pi](../pi/README.md#common-system-requirements)).
+- **jq**: Needed to read host `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). The host scripts do not stop: without `jq`, the loader prints `Error: jq is required for configuration parsing but not installed.` and returns failure while the calling scripts continue with built-in defaults and `.env` values. The Pi-side loader is separate and also requires `jq`; without it, or without its `lib/config.json`, it prints an explicit error and returns failure, and the Pi scripts that load it stop with exit code `1` instead of running on empty settings (see [docs/pi](../pi/README.md#common-system-requirements)).
 - **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host
 
 ### Configuration Structure

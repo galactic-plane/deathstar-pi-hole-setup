@@ -53,6 +53,11 @@ REMOVE_ALL=false
 # Remove the exit on error for more resilient operation
 # set -e  # Exit on any error
 
+# The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+load_deathstar_config || exit 1
+
 # Source the Rich installer utility first to ensure enhanced terminal output
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
@@ -63,10 +68,6 @@ ensure_rich_available
 # Load advanced logging system
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
-
-# Load shared configuration
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
 # The remote unlock of an encrypted root: removal never restores boot files or autoremoves packages there.
 # Required: without it a removal could leave an encrypted Pi unable to unlock
@@ -85,9 +86,6 @@ else
     echo "Error: lib/stack_hardening.sh is missing - re-run push_to_pi.sh" >&2
     exit 1
 fi
-
-# Ensure configuration is loaded
-load_deathstar_config
 
 # Initialize logging for this script
 log_init "remove"
@@ -630,13 +628,6 @@ read_removal_config() {
     
     if [[ ! -f "${config_file}" ]]; then
         return 1
-    fi
-    
-    # Check if jq is available for JSON parsing
-    if ! command -v jq >/dev/null 2>&1; then
-        print_error "❌ jq is required for JSON parsing but not installed"
-        print_status "Installing jq..."
-        sudo apt update && sudo apt install -y jq
     fi
     
     # Validate JSON syntax
@@ -1532,6 +1523,43 @@ restore_hostname() {
     fi
 }
 
+# setup.sh and update.sh copy cmdline.txt and config.txt before they tune them. Only the oldest copy predates
+# setup: later ones (from a --reset run or an update) can hold its tuning. So a removal that restores a file lists
+# every copy present in <file>.restored-backups, and none of those is restored again; later copies are unlisted.
+
+# Prints the pre-setup copy of boot file $1: its oldest backup that no earlier removal has used up
+pre_setup_boot_backup() {
+    local file="$1" found line backup
+    found=$(find "${file%/*}" -maxdepth 1 -name "${file##*/}.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
+    found=$(sort -n <<<"${found}") || true
+    while IFS= read -r line; do
+        backup="${line#* }"
+        # through sudo, as it is written: an unreadable list must not make used copies look fresh
+        if [[ -f "${backup}" ]] && ! sudo grep -qxF "${backup##*/}" "${file}.restored-backups" 2>/dev/null; then
+            printf '%s\n' "${backup}"
+            return 0
+        fi
+    done <<<"${found}"
+    return 1
+}
+
+# After boot file $1 was restored from its pre-setup copy $2: lists the copies as used up, then deletes $2. When
+# they cannot be listed, $2 is kept, so it stays the one a removal restores.
+retire_boot_backups() {
+    local file="$1" original="$2" backup
+    local -a names=()
+    for backup in "${file}".backup.*; do
+        names+=("${backup##*/}")
+    done
+    if ! printf '%s\n' "${names[@]}" | sudo tee -a "${file}.restored-backups" >/dev/null; then
+        print_error "Could not record the used backups of ${file##*/}; ${original} has been kept"
+        return 1
+    fi
+    if sudo rm -f "${original}"; then
+        print_success "✅ Restored ${file##*/} backup removed"
+    fi
+}
+
 # Function to remove Pi 5 optimizations
 remove_pi5_optimizations() {
     if [[ "${PI5_DETECTED}" == "true" ]]; then
@@ -1557,46 +1585,31 @@ remove_pi5_optimizations() {
         # Restore the first (pre-setup) backup, not one made by a later --reset run.
         local original_cmdline_backup=""
         local original_config_backup=""
-        local cmdline_backups_found=false
-        local config_backups_found=false
         
-        if [[ "${encrypted}" != "true" ]] && compgen -G "${boot}/cmdline.txt.backup.*" > /dev/null; then
-            cmdline_backups_found=true
-            local find_output
-            find_output=$(find "${boot}" -name "cmdline.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
-            local sort_output
-            sort_output=$(echo "${find_output}" | sort -n) || true
-            local head_output
-            head_output=$(echo "${sort_output}" | head -n 1) || true
-            original_cmdline_backup=$(echo "${head_output}" | cut -d' ' -f2-)
-            if [[ -f "${original_cmdline_backup}" ]]; then
-                print_status "📝 Restoring cmdline.txt from backup: $(basename "${original_cmdline_backup}")"
-                if sudo cp "${original_cmdline_backup}" "${boot}/cmdline.txt"; then
-                    print_success "✅ cmdline.txt restored from backup"
-                    cmdline_restored=true
-                else
-                    print_error "Could not restore ${original_cmdline_backup}; it has been kept"
-                fi
+        if [[ "${encrypted}" != "true" ]]; then
+            # shellcheck disable=SC2310,SC2311  # no copy to restore is an answer
+            original_cmdline_backup=$(pre_setup_boot_backup "${boot}/cmdline.txt") || original_cmdline_backup=""
+            # shellcheck disable=SC2310,SC2311
+            original_config_backup=$(pre_setup_boot_backup "${boot}/config.txt") || original_config_backup=""
+        fi
+        
+        if [[ -n "${original_cmdline_backup}" ]]; then
+            print_status "📝 Restoring cmdline.txt from backup: $(basename "${original_cmdline_backup}")"
+            if sudo cp "${original_cmdline_backup}" "${boot}/cmdline.txt"; then
+                print_success "✅ cmdline.txt restored from backup"
+                cmdline_restored=true
+            else
+                print_error "Could not restore ${original_cmdline_backup}; it has been kept"
             fi
         fi
         
-        if [[ "${encrypted}" != "true" ]] && compgen -G "${boot}/config.txt.backup.*" > /dev/null; then
-            config_backups_found=true
-            local find_output2
-            find_output2=$(find "${boot}" -name "config.txt.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
-            local sort_output2
-            sort_output2=$(echo "${find_output2}" | sort -n) || true
-            local head_output2
-            head_output2=$(echo "${sort_output2}" | head -n 1) || true
-            original_config_backup=$(echo "${head_output2}" | cut -d' ' -f2-)
-            if [[ -f "${original_config_backup}" ]]; then
-                print_status "🎮 Restoring config.txt from backup: $(basename "${original_config_backup}")"
-                if sudo cp "${original_config_backup}" "${boot}/config.txt"; then
-                    print_success "✅ config.txt restored from backup"
-                    config_restored=true
-                else
-                    print_error "Could not restore ${original_config_backup}; it has been kept"
-                fi
+        if [[ -n "${original_config_backup}" ]]; then
+            print_status "🎮 Restoring config.txt from backup: $(basename "${original_config_backup}")"
+            if sudo cp "${original_config_backup}" "${boot}/config.txt"; then
+                print_success "✅ config.txt restored from backup"
+                config_restored=true
+            else
+                print_error "Could not restore ${original_config_backup}; it has been kept"
             fi
         fi
         
@@ -1633,18 +1646,30 @@ remove_pi5_optimizations() {
         fi
         
         # If no backups found, fall back to manual removal
-        if [[ "${cmdline_backups_found}" == "false" && "${config_backups_found}" == "false" ]]; then
-            print_status "⚠️  No backup files found, performing manual cleanup..."
+        if [[ -z "${original_cmdline_backup}" && -z "${original_config_backup}" ]]; then
+            print_status "⚠️  No pre-setup boot file backup to restore, performing manual cleanup..."
+            
+            # What an earlier removal put back is the owner's: setup and update copy a file before they tune it, and
+            # there is no unused copy. An encrypted root never gets copies back, so setup's settings are removed there
+            local keep_cmdline=false keep_config=false
+            if [[ "${encrypted}" != "true" ]]; then
+                [[ ! -e "${boot}/cmdline.txt.restored-backups" ]] || keep_cmdline=true
+                [[ ! -e "${boot}/config.txt.restored-backups" ]] || keep_config=true
+            fi
             
             # Remove memory cgroups from cmdline.txt
-            if grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt"; then
+            if [[ "${keep_cmdline}" == "true" ]]; then
+                print_status "ℹ️  cmdline.txt was restored by an earlier removal; left as it is"
+            elif grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt"; then
                 print_status "📝 Removing memory cgroups from boot configuration..."
                 sudo sed -i 's/ cgroup_memory=1 cgroup_enable=memory//g' "${boot}/cmdline.txt"
                 print_success "✅ Memory cgroups configuration removed"
             fi
             
             # Remove GPU memory optimization (handle both old and new patterns)
-            if grep -q "^gpu_mem=16$" "${boot}/config.txt"; then
+            if [[ "${keep_config}" == "true" ]]; then
+                print_status "ℹ️  config.txt was restored by an earlier removal; left as it is"
+            elif grep -q "^gpu_mem=16$" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization..."
                 sudo sed -i '/^gpu_mem=16$/d' "${boot}/config.txt"
                 print_success "✅ GPU memory configuration restored to default"
@@ -1662,12 +1687,12 @@ remove_pi5_optimizations() {
             # Clean up backup files after successful restoration
             print_status "🧹 Cleaning up backup files..."
             
-            if [[ "${cmdline_restored}" == "true" ]] && sudo rm -f "${original_cmdline_backup}"; then
-                print_success "✅ Restored cmdline.txt backup removed"
+            if [[ "${cmdline_restored}" == "true" ]]; then
+                retire_boot_backups "${boot}/cmdline.txt" "${original_cmdline_backup}"
             fi
             
-            if [[ "${config_restored}" == "true" ]] && sudo rm -f "${original_config_backup}"; then
-                print_success "✅ Restored config.txt backup removed"
+            if [[ "${config_restored}" == "true" ]]; then
+                retire_boot_backups "${boot}/config.txt" "${original_config_backup}"
             fi
         fi
         
@@ -1944,7 +1969,7 @@ main() {
         echo
     fi
     
-    # Before the first package operation (reading the configuration may install jq)
+    # Before the first package operation
     # shellcheck disable=SC2034  # read by lib/boot_unlock.sh
     DS_UNLOCK_AS_ROOT=(sudo)
     # shellcheck disable=SC2310  # it says why it refuses
