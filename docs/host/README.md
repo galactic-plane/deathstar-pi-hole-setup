@@ -38,9 +38,9 @@ Primary deployment script that synchronizes local development files to your Rasp
 3. **SSH Key Management**
    - Detects existing SSH keys (Ed25519, then RSA, then ECDSA)
    - Generates an Ed25519 key pair **with no passphrase** (`-N ""`) if none exists; make your own key first if you want a passphrase
-   - Copies the public key to the Pi with `ssh-copy-id` (the Pi's password is typed once; up to 3 tries)
+   - Copies a key to the Pi with `ssh-copy-id` (your agent's keys, else your newest `~/.ssh/id*.pub`; the Pi's password may be asked twice; up to 3 tries), then exits `0` without deploying: run it again
    - Tests key login with `BatchMode=yes`, which never falls back to a password
-   - Requires key login: it stops when a key cannot be installed. It does not switch password login off on the Pi; that stays your decision
+   - Requires key login: it stops when a key cannot be installed. The `--quick`, `--ssh`, `--status` and `--check-drift` modes skip this step, so `ssh` may ask for the password. It does not switch password login off on the Pi; that stays your decision
 
 4. **Connection Testing**
    - Validates network connectivity to Pi
@@ -146,7 +146,7 @@ It compares SHA-256 checksums of the deploy set with what is on the Pi, and uses
 - `~/.ssh/` - SSH key management
 
 ### Exit Codes
-- `0` - Success (also: you declined the deployment, or `--help`)
+- `0` - Success (also: you declined the deployment, a run that only set up your SSH key, or `--help`)
 - `1` - Error: configuration, connection, SSH setup, a refused or failed sync, or the Pi's files not matching after the push
 - `2` - `--check-drift` only: the Pi could not be checked
 - `64` - Unknown option
@@ -179,7 +179,7 @@ Opens an SSH session on the Pi, in the folder that `push_to_pi.sh` deployed, or 
 
 5. **SSH Key Management**
    - When key login is not working: uses an existing key (Ed25519, then RSA, then ECDSA) or generates an Ed25519 one **with no passphrase** (`-N ""`)
-   - Copies it to the Pi with `ssh-copy-id` (the Pi's password is typed once; up to 3 tries), then tests key login again
+   - Copies a key to the Pi with `ssh-copy-id` (your agent's keys, else your newest `~/.ssh/id*.pub`; the Pi's password may be asked twice; up to 3 tries), then tests key login again
    - Requires key login: it stops when a key cannot be installed. It never falls back to a password login, and it does not switch password login off on the Pi
 
 6. **Session**
@@ -224,7 +224,7 @@ Opens an SSH session on the Pi, in the folder that `push_to_pi.sh` deployed, or 
 
 ### Exit Codes
 - `0` - Success: connected and disconnected normally, or `--help`, or `--info`
-- `1` - Error: run as root, no Pi address configured, the push question not answered `y`, no reachable Pi, no working key, a missing project folder, or the remote command failed
+- `1` - Error: run as root, no Pi address configured, a blank username, the push question not answered `y`, no reachable Pi, no working key, a missing project folder, or the remote command failed
 
 ---
 
@@ -235,7 +235,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 
 ### What It Does Exactly
 1. **Script structure validation**
-   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
+   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
    - Syntax check (`bash -n`) of each `.sh` script in those lists
 
@@ -250,7 +250,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - It passes `unbound-checkconf`, through the pinned image (the same mounts a recreate loads) when Docker is usable, otherwise through the host's `unbound-checkconf` against a wrapper config; skipped with a warning when neither exists
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it
-   - No private key or key file (`fing_api_key`, `*.key`, `*.pem`, or a `BEGIN ... PRIVATE KEY` block) is among the files git would add. File contents are never printed.
+   - No key, certificate, `.env`, credential or database file, private key block, token or literal password is among the files git would add. File contents are never printed.
    - No personal email address, Tailscale name or real network address is in the repository. Placeholders, the documentation ranges, public resolvers, common router addresses and the two addresses that were already public before this check existed (the lab address in `config.json`, and the ntfy bind default in the files that already named it) are the exceptions; any other address is a failure
    - No script writes a sudoers rule or passes a password to `sudo`, and none creates a firewall rule for port 3000 (`tests/` is excluded: its fixtures contain that text on purpose)
 
@@ -267,7 +267,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 5. **Unit tests** (category *Unit Tests*)
    - Runs every `tests/*-tests.sh` side by side and reads the result line each prints. A failed suite, or one that runs longer than 600 seconds (when `timeout` is installed), fails the category, and a suite that skipped a check because a tool is missing on this machine is a warning
    - That includes `tests/integrity-tests.sh`, which runs this script against drifted copies of the repository and checks that it fails them (as a normal user: those checks are skipped when you run it as root)
-   - `--skip-tests` leaves the category out, and the report then says the tests were left out. The suites take a few minutes (about three on a two-core machine, where the `swap` suite, which runs real Docker Compose when it is installed, is the slowest)
+   - `--skip-tests` leaves the category out, and the report then says the tests were left out. The suites take a few minutes (about five to six on a two-core machine, where the `swap` suite, which runs real Docker Compose when it is installed, is the slowest)
    - What the suites do not cover: the host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh` and `config_loader.sh`) have no suite of their own, and nothing tests `--drift` against a Pi. The drift logic gets the self-test described under *Deploy Set*; the Pi-side `status.sh` has no suite, and `setup.sh`, `update.sh`, `remove.sh` and `pi-audit.sh` are tested only where the table in the main README's [Tests](../../README.md#tests) section says so
 
 6. **Deploy set and drift logic** (category *Deploy Set*)
@@ -286,7 +286,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Core Tools**:
   - `find` and `grep` for file analysis
   - `git` (the secret-file check scans the files git would add; without git it scans every file)
-  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped)
+  - `jq` for the `config.json` comparisons (without it they warn "not compared" and the script runs on its built-in script list; the `integrity` unit suite is skipped and the `remove` suite fails)
 
 #### Optional Tools (Enhanced Features)
 - **ShellCheck**: for the script analysis. When it is missing, the checks that need it are skipped with a warning and nothing is installed
@@ -297,7 +297,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
 - **Python 3** with `rich`: formatted output
 
-A missing optional tool turns its check into a warning ("skipped"); it is never a failure.
+A missing optional tool turns its check into a warning ("skipped"); it is never a failure, except for `python3`, which the unit tests need.
 
 #### Analysis Capabilities
 - **File System**: Read access to all project files
@@ -403,7 +403,7 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 - **Files**: Read access to `config.json`
 
 #### Dependency Notes
-- **jq**: Needed to read `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). Nothing enforces it: `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` (more than once per run) and reads nothing from `config.json`. The scripts then carry on with the built-in defaults and the `.env` values, which is rarely what you want. The Pi-side loader is different: it has a `grep`/`sed` fallback and treats `jq` as optional (see [docs/pi](../pi/README.md#common-system-requirements))
+- **jq**: Needed to read `config.json`, so install it first (`sudo apt install jq`, `sudo dnf install jq` or `sudo pacman -S jq`). Nothing enforces it: `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh` all load this library, and without `jq` it prints `Error: jq is required for configuration parsing but not installed.` (more than once per run) and reads nothing from `config.json`. The scripts then carry on with the built-in defaults and the `.env` values, which is rarely what you want. The Pi-side loader is different: it treats `jq` as optional, but its `grep`/`sed` fallback cannot read nested keys, so without `jq` it uses built-in defaults (see [docs/pi](../pi/README.md#common-system-requirements))
 - **python3**: Not used by this loader. There is no `python3` or `grep`/`sed` fallback on the host
 
 ### Configuration Structure
@@ -448,6 +448,8 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 }
 ```
 
+The colours are used; `rich_formatting` is loaded but changes nothing.
+
 ### Functions Provided
 
 #### Core Functions
@@ -481,18 +483,17 @@ Shared configuration library for the host scripts (`push_to_pi.sh`, `connect_to_
 # Source the configuration loader
 source "${SCRIPT_DIR}/config_loader.sh"
 
-# Initialize with defaults
+# Initialize with defaults; this sets $PI_IP (DEATHSTAR_PI_HOST from .env wins over config.json)
 init_config "" "" ""
 
 # Read values from config.json (jq path, optional default)
-PI_IP=$(load_config '.network.pi.default_ip')
 SSH_TIMEOUT=$(load_config '.network.pi.ssh.connect_timeout' '5')
 ```
 
 ### Error Handling
 - **Missing `config.json` or `jq`**: the section loaders print an error, use built-in defaults and return 1; the scripts carry on
 - **Invalid JSON**: `jq` fails quietly and every key falls back to its default
-- **Missing keys**: the default passed to `load_config` is returned (a value of `null` or an empty string counts as missing)
+- **Missing keys**: the default passed to `load_config` is returned (a value of `null`, `false` or an empty string counts as missing)
 - Every value comes back as a string (`jq -r`); there is no type conversion
 
 ---
@@ -512,7 +513,7 @@ Master configuration file. Only some of it is read (the table in the [main READM
 - **Integrity check, Features**: not read. That includes `integrity_check.shellcheck.auto_install`, which is `false` because `integrity-check.sh` never installs anything
 
 ### Configuration Hierarchy
-1. **`.env`** (git-ignored; copy `.env.example`): `DEATHSTAR_PI_HOST` replaces the address, `DEATHSTAR_PI_USER` sets the username. These are the only two keys read from it. A `DEATHSTAR_PI_HOST` exported in your shell is **not** read; `DEATHSTAR_PI_USER` exported in your shell is used when `.env` does not set it
+1. **`.env`** (git-ignored; copy `.env.example`): `DEATHSTAR_PI_HOST` replaces the address, `DEATHSTAR_PI_USER` sets the username. These are the only two keys read from it. A `DEATHSTAR_PI_HOST` exported in your shell is **not** read; `DEATHSTAR_PI_USER` exported in your shell is used when `.env` has no such line
 2. **`config.json`**
 3. **Built-in defaults** in `config_loader.sh`, for a key that is missing and for everything when `jq` or `config.json` is missing
 
@@ -555,7 +556,7 @@ Master configuration file. Only some of it is read (the table in the [main READM
 1. Run `./push_to_pi.sh --check-drift` to see which files differ and why
 2. Look at a Pi-side file: `ssh <user>@<pi> cat ~/Repo/deathstar-pi-hole-setup/<file>`
 3. If the Pi's edit is worth keeping, copy it into this repository first. Otherwise push with `./push_to_pi.sh --force`; the Pi's copies are kept under `backups/` on the Pi
-4. The first push to a Pi that has no `MANIFEST.sha256` always asks once, because there is nothing to compare with
+4. The first push to a Pi that has no `MANIFEST.sha256` asks once if any of its files differ or exist only there, because there is nothing to compare with
 
 ### The Integrity Check Says the Template and the Version List Disagree
 **Issue**: *Container Versions* fails with "Compose template tags match the version list"
@@ -612,7 +613,7 @@ graph TD
 3. **Monitor logs**: Check script output for warnings
 
 ### Security Considerations
-1. **SSH keys**: the host scripts log in with a key only and stop without one. They do not turn password login off on the Pi; that is yours to decide, and your key has no passphrase if the script generated it (create your own first if you want one). On the Pi, `setup.sh` later points sshd's `AuthorizedKeysFile` at `.ssh/authorized_keys`, which is where `ssh-copy-id` puts the key (see [System Hardening](../pi/README.md#system-hardening)); a key you keep somewhere else stops working for key login after that
+1. **SSH keys**: `push_to_pi.sh` (interactive) and `connect_to_pi.sh` require key login and stop without it; the other push modes may ask for the password. They do not turn password login off on the Pi; that is yours to decide, and your key has no passphrase if the script generated it (create your own first if you want one). On the Pi, `setup.sh` later points sshd's `AuthorizedKeysFile` at `.ssh/authorized_keys`, which is where `ssh-copy-id` puts the key (see [System Hardening](../pi/README.md#system-hardening)); a key you keep somewhere else stops working for key login after that
 2. **Limited permissions**: run the host scripts as your normal user. `connect_to_pi.sh` and `integrity-check.sh` refuse to run as root; `push_to_pi.sh` does not check, so the rule is yours to keep
 3. **Regular updates**: Keep host tools updated
 4. **Network security**: Use secure networks for deployment

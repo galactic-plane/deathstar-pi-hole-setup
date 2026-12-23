@@ -37,11 +37,11 @@ docs/
 |--------|---------|---------------|
 | `setup.sh` | Complete installation: Pi-hole, monitoring stack and security stack | [Pi Scripts](pi/README.md#setupsh) |
 | `status.sh` | System health and diagnostics, including the security stack | [Pi Scripts](pi/README.md#statussh) |
-| `pi-audit.sh` | Read-only audit of the security services, Fing agent, Bridge and system hardening (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
+| `pi-audit.sh` | Read-only audit of the security services, Fing agent, Bridge, system hardening and disk encryption (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
 | `update.sh` | Update all installed services; brings an older install forward to the pinned images | [Pi Scripts](pi/README.md#updatesh) |
 | `remove.sh` | Plan-based removal; removing the monitoring stack removes the security services | [Pi Scripts](pi/README.md#removesh) |
 
-The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How the twelve services in the version list are pinned from that one list (the Fing agent and the optional Shelly, AirGradient and Starlink exporters are not in it), and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening).
+The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How the twelve services in the version list are pinned from that one list (the Fing agent and the optional Shelly, AirGradient and Starlink exporters are not in it), and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening). An encrypted root set up by hand, and what the scripts check and protect there, is in [Encrypted Root and Remote Unlock](../README.md#encrypted-root-and-remote-unlock).
 
 ---
 
