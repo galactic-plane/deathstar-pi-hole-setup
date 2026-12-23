@@ -1,6 +1,7 @@
 # Fixture: the live Pi's ~/internet-monitoring/docker-compose.yml as it runs
-# after the 2026-12-19 upgrades, in the structure that file really has. All ten
-# monitoring services are defined here by hand and there is no
+# after the 2026-12-19 upgrades and the 2026-12-23 Grafana and ntfy updates, in
+# the structure that file really has. All ten monitoring services are defined
+# here by hand and there is no
 # docker-compose.override.yml. What makes it a faithful copy, and what a
 # flattering one would hide:
 #   * the logging anchor is FLOW style (options: {max-size: ..., max-file: ...})
@@ -50,7 +51,7 @@ services:
     logging: *logging
 
   grafana:
-    image: grafana/grafana:13.4.0
+    image: grafana/grafana:13.4.1
     restart: always
     volumes:
       - /etc/localtime:/etc/localtime:ro
@@ -187,7 +188,7 @@ services:
       - back-tier
 
   ntfy:
-    image: binwiederhier/ntfy:v2.38.4
+    image: binwiederhier/ntfy:v2.39.0
     restart: always
     command: ["serve"]
     volumes:

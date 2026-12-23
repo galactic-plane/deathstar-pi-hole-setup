@@ -88,3 +88,6 @@ status_output.log
 docker-compose.yml.bak.*
 etc-pihole/
 etc-dnsmasq.d/
+
+# Vader/Copilot communication folder (local only)
+vader/

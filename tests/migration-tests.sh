@@ -1270,7 +1270,7 @@ state pihole "pihole/pihole:latest" old
 state pihole "pihole/pihole:2025.01.0" custom
 state pihole-exporter "ekofr/pihole-exporter:latest" old
 state ntfy "binwiederhier/ntfy:latest" old
-state ntfy "binwiederhier/ntfy:v2.38.4" current
+state ntfy "binwiederhier/ntfy:v2.39.0" current
 state alertmanager "prom/alertmanager" old
 state nodeexp "registry.example.net:5000/prom/node-exporter:latest" custom
 state not-a-listed-service "anything/at-all:latest" custom

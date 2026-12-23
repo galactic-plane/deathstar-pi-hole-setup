@@ -13,7 +13,7 @@ This is the house DNS server, so the honest status comes first.
 | The stack these scripts describe | Runs in production on a Raspberry Pi 5 (16 GB RAM, 1 TB NVMe, Debian 13 "trixie", aarch64). After the encryption migration of 2026-12-21, the read-only `./pi-audit.sh` passed there: 73 passed, 0 warnings, 0 failed, most recently on 2026-12-22 from its deployed location |
 | That Pi's [encrypted root](#encrypted-root-and-remote-unlock) (LUKS2, manual remote unlock) | Migrated on 2026-12-21 **by hand, in a rehearsed operation that no script here performs**, and proven through several real boots, including an unlock from the owner's phone |
 | What the scripts do about the encryption: the audit's checks, the guard in `update.sh`, `setup.sh` and `remove.sh`, what `remove.sh` leaves alone | Unit-tested with fake commands and a fake boot partition; the image inspection was also run against a real initramfs built by trixie's `initramfs-tools` in a container, with stand-in Tailscale files. The audit, its disk encryption section included, has run on the encrypted Pi, most recently on 2026-12-22 from its deployed location: every disk encryption check passed (73 passed, 0 warnings, 0 failed). **No run of the guard on the Pi is recorded**, and its restore path has only been exercised with fakes, never against a real kernel update |
-| The migration `update.sh` runs on existing compose files | Run against copies of that Pi's real compose files: they are recognised as current and left byte-identical |
+| The migration `update.sh` runs on existing compose files | Run against copies of that Pi's real compose files, taken before the 2026-12-23 Pi-hole, Grafana and ntfy updates: they were recognised as current and left byte-identical. The newer tags have been run through the test fixtures only |
 | The logic of the Pi-side changes, and `integrity-check.sh` itself | Twelve unit suites in `tests/` with fake system commands, run by `./integrity-check.sh` (see [Tests](#tests)). They cover the migration, the checked Unbound move, the firewall, the hardening, setup's state and reboot flow, the audit's newer checks, status reporting, the unlock guard and removal safety. **No suite covers** the host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh`, `config_loader.sh`), and most of `setup.sh`, `update.sh`, `remove.sh` and `pi-audit.sh` is untested too |
 | `./setup.sh` from scratch on blank media | **Not rehearsed end to end.** Its pieces are unit-tested; nobody has watched one clean install run from a fresh image to the finished summary |
 | `./update.sh` on a real, older install | Exercised through the unit suites and old-layout fixtures; no run on a real older install is recorded |
@@ -391,14 +391,14 @@ The twelve services in the table below are pinned, and the versions are written 
 
 | Compose service | Pinned image |
 |---|---|
-| `pihole` | `pihole/pihole:2026.11.0` |
+| `pihole` | `pihole/pihole:2026.12.0` |
 | `pihole-exporter` | `ekofr/pihole-exporter:v1.4.0` |
 | `prometheus` | `prom/prometheus:v3.17.0` |
-| `grafana` | `grafana/grafana:13.4.0` |
+| `grafana` | `grafana/grafana:13.4.1` |
 | `ping` | `prom/blackbox-exporter:v0.30.0` |
 | `nodeexp` | `prom/node-exporter:v1.13.1` |
 | `alertmanager` | `prom/alertmanager:v0.35.1` |
-| `ntfy` | `binwiederhier/ntfy:v2.38.4` |
+| `ntfy` | `binwiederhier/ntfy:v2.39.0` |
 | `unbound` | `klutchell/unbound:1.26.3` |
 | `suricata` | `jasonish/suricata:8.0.9` |
 | `speedtest` | `miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed` |
@@ -408,7 +408,7 @@ The twelve services in the table below are pinned, and the versions are written 
 
 `ntopng` is an image built on the Pi, not pulled. The speedtest exporter is abandoned upstream; its tag stays `latest` but is pinned by digest so it cannot change under the house, and swapping it for its maintained successor (which renames the metrics the Grafana panels use) is a separate decision.
 
-The twelve services in the table carry a log cap of 3 files of 10 MB. The exporters are contained: `ping` and `speedtest` publish nothing, `nodeexp` and `pihole-exporter` bind `127.0.0.1`. Prometheus (9090), Grafana (3030) and Pi-hole (53, 80, 443) are left published on every interface. `./update.sh` brings an older install forward to these versions and layouts; see [Updating and the Migration](#updating-and-the-migration).
+The twelve services in the table carry a log cap of 3 files of 10 MB. The exporters are contained: `ping` and `speedtest` publish nothing, `nodeexp` and `pihole-exporter` bind `127.0.0.1`. Prometheus (9090), Grafana (3030) and Pi-hole (53, 80, 443) are left published on every interface. `./update.sh` brings an older install forward to these versions and layouts, with one limit: its migration keeps an exact tag it finds in a compose file unless `DS_RETIRED_IMAGES` lists it, even when it is one this table named before a bump. The run reports it as not a tag this repo knows, and you change that `image:` line yourself. A security service declared only in the generated override does follow the list (Unbound only by its checked move). See [Updating and the Migration](#updating-and-the-migration).
 
 How it works:
 - **Added next to the playbook's file, never inside it.** internet-pi rewrites `~/internet-monitoring/docker-compose.yml` on every playbook run, so a security service that file lacks is described in `~/internet-monitoring/docker-compose.override.yml` (it starts with a `Generated by deathstar-pi-hole-setup` marker; a file without that marker is never touched). A service the main file already defines is never added to the override or replaced there. The one exception is the migration, which moves a *known-old* definition forward ([what it changes](#what-the-migration-changes)) and nothing else: anything that matches no known pattern is reported and left alone, volumes are never renamed, and Unbound's own definition is only edited inside its checked move. The live Pi's main file defines all ten monitoring services by hand and has no override at all; that layout is recognised as it is. Because the playbook would replace such a file with its own template (which has none of these services) and the override would then be rebuilt from this repo's template, with ntfy on a new volume name, **the playbook is refused** when the main file defines Unbound, Suricata, ntopng, Alertmanager or ntfy by hand, cannot be read, or cannot be read well enough to tell (Docker Compose cannot render it and it uses quoted names, one-line `services:` or `include:`): the `./update.sh` method menu asks again, and `./setup.sh` skips that step and carries on. Use the Docker Compose method, which updates the same stack in place. See [Updating and the Migration](#updating-and-the-migration).

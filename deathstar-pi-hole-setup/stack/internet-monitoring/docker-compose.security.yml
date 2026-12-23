@@ -187,7 +187,7 @@ services:
   # this template defines ntfy: a Pi whose own docker-compose.yml defines ntfy
   # never gets a file that service may not mount (it would sit there unused).
   ntfy:
-    image: binwiederhier/ntfy:v2.38.4
+    image: binwiederhier/ntfy:v2.39.0
     restart: always
     command: ["serve"]
     volumes:
