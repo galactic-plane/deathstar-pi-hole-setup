@@ -1,7 +1,8 @@
 # Fixture: the live Pi's ~/pi-hole/docker-compose.yml as it runs after the
-# 2026-12-19 upgrades and the post-playbook hardening: pinned images, the
-# password read from .env, listening mode "all", no DHCP port, the exporter on
-# loopback, and the same FLOW-style logging anchor as the monitoring file.
+# 2026-12-19 upgrades, the post-playbook hardening and the 2026-12-23 Pi-hole
+# update: pinned images, the password read from .env, listening mode "all", no
+# DHCP port, the exporter on loopback, and the same FLOW-style logging anchor as
+# the monitoring file.
 # The migration must recognise it as current: no change, nothing left alone.
 x-logging: &logging
   driver: json-file
@@ -17,7 +18,7 @@ networks:
 services:
   pihole:
     container_name: pihole
-    image: pihole/pihole:2026.11.0
+    image: pihole/pihole:2026.12.0
     restart: unless-stopped
     hostname: 'pihole'
     ports:
