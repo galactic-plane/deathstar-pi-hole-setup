@@ -135,11 +135,13 @@ DS_SECURITY_START_FAILED=()
 DS_UNBOUND_RECREATED=false
 
 # Set by ds_unbound_migrate: what it did.
-#   none         nothing to do: Unbound already runs what is declared, or is not defined
-#   done         the new resolver runs, Pi-hole was restarted, DNS and DNSSEC verified
-#   blocked      the swap could not go ahead (pull, config check or definition); nothing changed
-#   rolled-back  the new resolver failed verification; the old one runs again
-#   custom       a definition this repo does not recognise; left alone
+#   none             nothing to do: Unbound already runs what is declared, or is not defined
+#   done             the new resolver runs, Pi-hole was restarted, DNS and DNSSEC verified
+#   blocked          the swap could not go ahead (pull, config check or definition); nothing changed
+#   rolled-back      the new resolver failed verification; the old one runs again
+#   rollback-failed  the old one could not be brought back: Unbound is partly restored, and nothing
+#                    pulls, starts or recreates it again in this run
+#   custom           a definition this repo does not recognise; left alone
 DS_UNBOUND_SWAP="none"
 
 # Where the Unbound definition lives (base | override), set by ds_unbound_migrate
@@ -511,7 +513,7 @@ ds_security_ensure_override() {
 
     if [[ "${moving}" == false ]]; then
         case "${DS_UNBOUND_SWAP}" in
-            blocked | rolled-back | custom) held="${DS_UNBOUND_SWAP}" ;;
+            blocked | rolled-back | rollback-failed | custom) held="${DS_UNBOUND_SWAP}" ;;
             *) ;;
         esac
         if [[ -f "${override}" ]] && grep -qE '^  unbound:' "${override}"; then
@@ -533,6 +535,7 @@ ds_security_ensure_override() {
         case "${held}" in
             blocked) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} is blocked (see above)" ;;
             rolled-back) _dsh_warn "Leaving ${override} as it is: the move of Unbound to ${DS_UNBOUND_IMAGE} was rolled back (the next update.sh tries it again)" ;;
+            rollback-failed) _dsh_err "Leaving ${override} as it is: Unbound's rollback failed; inspect its actual state before changing its definition" ;;
             waiting) _dsh_info "Leaving ${override} as it is: its Unbound is a retired image that the checked move to ${DS_UNBOUND_IMAGE} replaces first" ;;
             *) _dsh_info "Leaving ${override} as it is: its definition of Unbound is not one this repo knows, so it is yours" ;;
         esac
@@ -1659,11 +1662,12 @@ _dss_unbound_swap_rollback() {
     local old_image="$1" restored=true
     _dsh_err "Rolling Unbound back to ${old_image} from the copies taken before the move..."
     _dss_unbound_restore_copies || restored=false
-    DS_UNBOUND_SWAP="rolled-back"
     if [[ "${restored}" == "true" ]] && _dss_unbound_swap_start "${old_image}" answers; then
+        DS_UNBOUND_SWAP="rolled-back"
         _dsh_ok "The previous Unbound (${old_image}) runs again and DNS answers - the update did not change the resolver"
         return 0
     fi
+    DS_UNBOUND_SWAP="rollback-failed"
     _dsh_err "THE ROLLBACK DID NOT COMPLETE - DNS may not be answering"
     _dsh_fix "Follow $(ds_monitoring_dir)/unbound/ROLLBACK.txt (it also has a way to answer DNS from a public resolver meanwhile)"
     return 1
@@ -1705,7 +1709,9 @@ _dss_unbound_record_replaced() {
 # one) to the pinned image in the order described above. Idempotent: an Unbound
 # that already runs what is declared is not touched. Sets DS_UNBOUND_SWAP and,
 # for a move that cannot go ahead, adds to DS_SECURITY_PROBLEMS. Returns 1 when
-# the move was blocked or rolled back.
+# the move was blocked or rolled back, or its rollback failed. A failed rollback
+# stays recorded: a later call in the same run (the playbook method asks twice)
+# leaves Unbound exactly as it is.
 #
 # It does nothing - and says so - when there is no saved definition to roll back
 # to: Unbound still runs an old image although no compose file declares it any
@@ -1715,6 +1721,11 @@ _dss_unbound_record_replaced() {
 ds_unbound_migrate() {
     local declared old_image dir
     dir="$(ds_monitoring_dir)"
+    if [[ "${DS_UNBOUND_SWAP}" == "rollback-failed" ]]; then
+        DS_SECURITY_PROBLEMS+=("unbound rollback incomplete")
+        _dsh_warn "Unbound is left as it is: its rollback failed earlier in this run (recovery steps: ${dir}/unbound/ROLLBACK.txt)"
+        return 1
+    fi
     DS_UNBOUND_SWAP="none"
     DS_UNBOUND_WHERE=""
     DS_UNBOUND_UNDO=()
@@ -1795,10 +1806,11 @@ ds_unbound_migrate() {
 }
 
 # True when the move left Unbound out of this run's pull and start: it was
-# blocked, or already handled (moved or rolled back) by ds_unbound_migrate
+# blocked, already handled (moved or rolled back) by ds_unbound_migrate, or its
+# rollback failed and only the owner may touch the resolver now
 _dss_unbound_swap_handled() {
     case "${DS_UNBOUND_SWAP}" in
-        blocked | done | rolled-back) return 0 ;;
+        blocked | done | rolled-back | rollback-failed) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -2016,7 +2028,8 @@ _dss_up_group() {
 # keep the default, so a fresh install still gets its images with the start.
 # With nothing to keep apart it is one plain call. Split in two, both calls take
 # --no-deps: a service that depends on a held one would otherwise start it again
-# in a call that may pull.
+# in a call that may pull. After a failed Unbound rollback every call takes it,
+# so no dependency starts the resolver.
 _dss_up_services() {
     local svc
     local -a flags=(-d --no-build) never_pulled=() sealed=() free=() unpullable=() pullable=() apart=(--no-deps)
@@ -2026,6 +2039,10 @@ _dss_up_services() {
         [[ "$1" != "--no-deps" ]] || apart=()
         shift
     done
+    if [[ "${DS_UNBOUND_SWAP}" == "rollback-failed" && " ${flags[*]} " != *" --no-deps "* ]]; then
+        flags+=(--no-deps)
+        apart=()
+    fi
     # "up" without a service name would start every service, including one the
     # caller left out on purpose
     [[ $# -gt 0 ]] || return 0

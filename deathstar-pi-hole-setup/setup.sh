@@ -164,7 +164,8 @@ finish_unlock_guard() {
 safe_reboot() {
     # shellcheck disable=SC2310  # it says why
     ds_unlock_update_verify || exit 1
-    sudo reboot
+    sudo reboot || return $?
+    exit 0
 }
 
 # Set default values if config_loader.sh didn't set them
@@ -181,6 +182,35 @@ safe_reboot() {
 : "${LOG_ERROR_FILE:=${HOME}/.deathstar_setup_error.log}"
 : "${LOG_DEBUG_FILE:=${HOME}/.deathstar_setup_debug.log}"
 : "${DRY_RUN:=0}"
+
+normalize_prompt_answer() {
+    local answer="${1,,}"
+    answer="${answer#"${answer%%[![:space:]]*}"}"
+    answer="${answer%"${answer##*[![:space:]]}"}"
+    printf '%s' "${answer}"
+}
+
+answer_is_yes() {
+    case "$(normalize_prompt_answer "$1")" in
+        y|yes|1|true) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+answer_is_no() {
+    case "$(normalize_prompt_answer "$1")" in
+        n|no|0|false) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_yes_no_choice() {
+    if answer_is_yes "$1"; then
+        printf 'Y'
+    else
+        printf 'N'
+    fi
+}
 
 # Where the Pi-hole admin password is kept (see lib/stack_hardening.sh)
 PIHOLE_ENV_FILE="${DS_CONFIG_DIR:-${HOME}}/pi-hole/.env"
@@ -270,7 +300,9 @@ rich_check() {
 STATE_FILE="${DS_STATE_FILE}"
 CONFIG_FILE="${DS_CONFIG_FILE}"
 
-# State tracking
+# State tracking. A state file means what this order says it means (is_state_complete compares positions), so a
+# step keeps its place here even when main runs it somewhere else. SECURITY_STACK is no longer recorded, but a run
+# that an older setup interrupted at it had not reached PADD, and must still run PADD and every step after it
 STATES=(
     "SYSTEM_UPDATE"
     "CORE_PACKAGES"
@@ -505,7 +537,7 @@ confirm_user_choices() {
     echo
     
     # Pi-hole configuration
-    if [[ "${ENABLE_PIHOLE^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_PIHOLE}"; then
         echo -e "${GREEN}✓${NC} Pi-hole ad blocking: ${GREEN}ENABLED${NC}"
         if [[ -n "${PIHOLE_PASSWORD}" ]]; then
             echo -e "  └─ Admin password: ${GREEN}SET${NC}"
@@ -515,7 +547,7 @@ confirm_user_choices() {
     fi
     
     # Internet speed monitoring
-    if [[ "${ENABLE_MONITORING^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_MONITORING}"; then
         echo -e "${GREEN}✓${NC} Internet speed monitoring: ${GREEN}ENABLED${NC}"
         echo -e "  └─ Security services: Unbound, Suricata, ntopng, Alertmanager, ntfy"
     else
@@ -523,21 +555,21 @@ confirm_user_choices() {
     fi
     
     # Shelly plug monitoring
-    if [[ "${ENABLE_SHELLY^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_SHELLY}"; then
         echo -e "${GREEN}✓${NC} Shelly plug monitoring: ${GREEN}ENABLED${NC}"
     else
         echo -e "${RED}✗${NC} Shelly plug monitoring: ${RED}DISABLED${NC}"
     fi
     
     # AirGradient monitoring
-    if [[ "${ENABLE_AIRGRADIENT^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_AIRGRADIENT}"; then
         echo -e "${GREEN}✓${NC} AirGradient monitoring: ${GREEN}ENABLED${NC}"
     else
         echo -e "${RED}✗${NC} AirGradient monitoring: ${RED}DISABLED${NC}"
     fi
     
     # Starlink monitoring
-    if [[ "${ENABLE_STARLINK^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_STARLINK}"; then
         echo -e "${GREEN}✓${NC} Starlink monitoring: ${GREEN}ENABLED${NC}"
     else
         echo -e "${RED}✗${NC} Starlink monitoring: ${RED}DISABLED${NC}"
@@ -552,7 +584,7 @@ confirm_user_choices() {
     read -r -p "Is this configuration correct? (Y/n): " CONFIRM_CONFIG
     CONFIRM_CONFIG=${CONFIRM_CONFIG:-Y}
     
-    if [[ "${CONFIRM_CONFIG^^}" != "Y" ]]; then
+    if ! answer_is_yes "${CONFIRM_CONFIG}"; then
         echo -e "${RED}Configuration not confirmed.${NC}"
         echo -e "${YELLOW}Please run the setup script again to reconfigure.${NC}"
         echo
@@ -1182,7 +1214,7 @@ rpi_connect_opted_in() {
         echo -e "${CYAN}Raspberry Pi Connect gives you remote access to this Pi through Raspberry Pi's cloud.${NC}"
         echo -e "${CYAN}It is off unless you say yes; nothing here needs it.${NC}"
         read -r -p "Install and enable Raspberry Pi Connect? (y/N): " answer || answer=""
-        [[ "${answer^^}" == "Y" || "${answer^^}" == "YES" ]]
+        answer_is_yes "${answer}"
         return
     fi
     return 1
@@ -1379,43 +1411,36 @@ check_reboot_required() {
         reboot_reasons+=("Docker group membership activation")
     fi
     
-    # Check if Pi 5 optimizations require reboot
-    if [[ "${current_state}" == "PI5_OPTIMIZATIONS" ]]; then
-        local pi_model
-        pi_model=$(detect_pi_model)
-        if [[ "${pi_model}" == "pi5" ]]; then
-            if grep -q "cgroup_memory=1" /boot/firmware/cmdline.txt 2>/dev/null || grep -q "cgroup_memory=1" /boot/cmdline.txt 2>/dev/null; then
-                if ! grep -q "cgroup" /proc/cmdline; then
-                    reboot_needed=true
-                    reboot_reasons+=("Pi 5 memory cgroups activation")
-                fi
-            fi
-        fi
+    # Check Pi 5 boot settings against the command line of the running kernel,
+    # regardless of which later setup step last updated the state.
+    local pi_model boot_dir proc_cmdline
+    pi_model=$(detect_pi_model)
+    boot_dir="${DS_BOOT_DIR:-/boot/firmware}"
+    [[ -f "${boot_dir}/cmdline.txt" ]] || boot_dir="/boot"
+    proc_cmdline="${DS_PROC_CMDLINE_FILE:-/proc/cmdline}"
+    if [[ "${pi_model}" == "pi5" ]] &&
+        grep -q "cgroup_memory=1" "${boot_dir}/cmdline.txt" 2>/dev/null &&
+        ! grep -q "cgroup" "${proc_cmdline}" 2>/dev/null; then
+        reboot_needed=true
+        reboot_reasons+=("Pi 5 memory cgroups activation")
     fi
     
     # Check if hostname change requires reboot
-    if [[ "${current_state}" == "HOSTNAME_CHANGE" ]]; then
-        if command -v hostnamectl >/dev/null 2>&1; then
-            local current_hostname
-            local static_hostname
-            current_hostname=$(hostname)
-            static_hostname=$(hostnamectl --static 2>/dev/null || echo "")
-            if [[ "${current_hostname}" != "${static_hostname}" ]]; then
-                reboot_needed=true
-                reboot_reasons+=("Hostname change activation")
-            fi
+    if command -v hostnamectl >/dev/null 2>&1; then
+        local current_hostname
+        local static_hostname
+        current_hostname=$(hostname)
+        static_hostname=$(hostnamectl --static 2>/dev/null || echo "")
+        if [[ -n "${static_hostname}" && "${current_hostname}" != "${static_hostname}" ]]; then
+            reboot_needed=true
+            reboot_reasons+=("Hostname change activation")
         fi
     fi
     
     if [[ "${reboot_needed}" == true ]]; then
         print_warning "Reboot required for: ${reboot_reasons[*]}"
-        set_state "REBOOT_REQUIRED"
         return 0
     else
-        # Skip reboot state if not needed
-        if [[ "${current_state}" == "REBOOT_REQUIRED" ]]; then
-            print_status "Reboot was not actually required, continuing..."
-        fi
         return 1
     fi
 }
@@ -1634,7 +1659,8 @@ collect_user_preferences() {
     read -r -p "Enable Pi-hole ad blocking? (Y/n): " ENABLE_PIHOLE
     ENABLE_PIHOLE=${ENABLE_PIHOLE:-Y}
     
-    if [[ "${ENABLE_PIHOLE^^}" == "Y" ]]; then
+    ENABLE_PIHOLE="$(normalize_yes_no_choice "${ENABLE_PIHOLE}")"
+    if answer_is_yes "${ENABLE_PIHOLE}"; then
         echo "Enter Pi-hole admin password (leave blank for random)"
         secure_password_input "Password"
         
@@ -1661,16 +1687,18 @@ collect_user_preferences() {
     read -r -p "Enable internet speed monitoring? (Y/n): " ENABLE_MONITORING
     ENABLE_MONITORING=${ENABLE_MONITORING:-Y}
     
-    if [[ "${ENABLE_MONITORING^^}" == "Y" ]]; then
+    ENABLE_MONITORING="$(normalize_yes_no_choice "${ENABLE_MONITORING}")"
+    if answer_is_yes "${ENABLE_MONITORING}"; then
         collect_grafana_password
     fi
     
     read -r -p "Enable Shelly plug monitoring? (y/N): " ENABLE_SHELLY
     ENABLE_SHELLY=${ENABLE_SHELLY:-N}
+    ENABLE_SHELLY="$(normalize_yes_no_choice "${ENABLE_SHELLY}")"
     
     SHELLY_HOSTNAME=""
     SHELLY_USERNAME=""
-    if [[ "${ENABLE_SHELLY^^}" == "Y" ]]; then
+    if answer_is_yes "${ENABLE_SHELLY}"; then
         read -r -p "Shelly plug hostname or IP address: " SHELLY_HOSTNAME
         read -r -p "Shelly plug HTTP username (blank if login is off): " SHELLY_USERNAME
         echo "Shelly plug HTTP password (blank if login is off)"
@@ -1680,9 +1708,11 @@ collect_user_preferences() {
     
     read -r -p "Enable AirGradient monitoring? (y/N): " ENABLE_AIRGRADIENT
     ENABLE_AIRGRADIENT=${ENABLE_AIRGRADIENT:-N}
+    ENABLE_AIRGRADIENT="$(normalize_yes_no_choice "${ENABLE_AIRGRADIENT}")"
     
     read -r -p "Enable Starlink monitoring? (y/N): " ENABLE_STARLINK
     ENABLE_STARLINK=${ENABLE_STARLINK:-N}
+    ENABLE_STARLINK="$(normalize_yes_no_choice "${ENABLE_STARLINK}")"
     
     # Confirm user choices
     confirm_user_choices
@@ -1733,9 +1763,9 @@ generate_ansible_config() {
     # Pi-hole's password lives only in ~/pi-hole/.env. config.yml passes the
     # literal text ${PIHOLE_PASSWORD} to the Pi-hole template, and Docker
     # Compose fills in the real value from .env when it starts the stack.
+    local pihole_dir
+    pihole_dir=$(ds_pihole_dir)
     if [[ "${ENABLE_PIHOLE}" == "Y" ]]; then
-        local pihole_dir
-        pihole_dir=$(ds_pihole_dir)
         if ! ds_env_ensure "${pihole_dir}" "PIHOLE_PASSWORD" "Pi-hole admin password" "FTLCONF_webserver_api_password"; then
             print_error "A Pi-hole admin password is required in ${PIHOLE_ENV_FILE}"
             exit 1
@@ -1749,7 +1779,11 @@ generate_ansible_config() {
     fi
     
     local _pihole_enable="false"
-    [[ "${ENABLE_PIHOLE}" == "Y" ]] && _pihole_enable="true"
+    if [[ "${ENABLE_PIHOLE}" == "Y" && ! -f "${pihole_dir}/docker-compose.yml" ]]; then
+        _pihole_enable="true"
+    elif [[ -f "${pihole_dir}/docker-compose.yml" ]]; then
+        print_status "Keeping the existing Pi-hole compose file; the playbook will not rewrite it"
+    fi
     local _monitoring_enable="false"
     [[ "${ENABLE_MONITORING}" == "Y" ]] && _monitoring_enable="true"
     local _shelly_enable="false"
@@ -2075,13 +2109,15 @@ secure_service_stacks() {
 #              Safe to repeat, and run on every ./setup.sh, not only the first
 #              time: it only adds what is missing, so a Pi installed before
 #              these services existed gets them on its next run, and a
-#              service that could not start is retried.
+#              service that could not start is retried. It records no state:
+#              main runs it after the Tailscale step, so that ntfy gets the
+#              tailnet address, and its place in STATES is before PADD.
 # Parameters: None
 # Returns: 0 (problems are reported as warnings; setup carries on)
 #===============================================================================
 install_security_stack() {
     local first_run=true
-    if is_state_complete "SECURITY_STACK"; then
+    if is_state_complete "CLEANUP"; then
         first_run=false
     fi
 
@@ -2098,7 +2134,6 @@ install_security_stack() {
 
     if [[ "${ENABLE_MONITORING^^}" != "Y" ]]; then
         print_status "Internet monitoring is disabled, skipping the security services (they run in that stack)"
-        [[ "${first_run}" == "true" ]] && set_state "SECURITY_STACK"
         return 0
     fi
 
@@ -2128,12 +2163,6 @@ install_security_stack() {
     # duplicated (lib/system_hardening.sh).
     # shellcheck disable=SC2310  # a failure is reported, not fatal
     ds_sys_suricata_upkeep || print_warning "Suricata's rule updates or log rotation need attention - see above"
-
-    # Only the first run records the state: a later run must not move the
-    # state back from a phase that is further along
-    if [[ "${first_run}" == "true" ]]; then
-        set_state "SECURITY_STACK"
-    fi
 }
 
 #===============================================================================
@@ -2155,7 +2184,7 @@ setup_tailscale() {
     echo
     local enable_ts
     read -r -p "Set up Tailscale on this Pi? (y/N): " enable_ts
-    if [[ "${enable_ts^^}" != "Y" ]]; then
+    if ! answer_is_yes "${enable_ts}"; then
         print_status "Skipping Tailscale"
         set_state "TAILSCALE_SETUP"
         return 0
@@ -2184,18 +2213,18 @@ setup_tailscale() {
     local answer
     
     read -r -p "Enable Tailscale SSH (SSH to this Pi using tailnet identity)? (Y/n): " answer
-    [[ "${answer^^}" != "N" ]] && ts_args+=("--ssh")
+    ! answer_is_no "${answer}" && ts_args+=("--ssh")
     
     local advertise_routes=""
     if [[ -n "${lan_subnet}" ]]; then
         read -r -p "Let tailnet devices reach your home network (${lan_subnet}) through this Pi? (Y/n): " answer
-        [[ "${answer^^}" != "N" ]] && advertise_routes="${lan_subnet}"
+        ! answer_is_no "${answer}" && advertise_routes="${lan_subnet}"
     fi
     [[ -n "${advertise_routes}" ]] && ts_args+=("--advertise-routes=${advertise_routes}")
     
     local exit_node="false"
     read -r -p "Offer this Pi as an exit node (route all internet traffic through home on request)? (y/N): " answer
-    if [[ "${answer^^}" == "Y" ]]; then
+    if answer_is_yes "${answer}"; then
         exit_node="true"
         ts_args+=("--advertise-exit-node")
     fi
@@ -2586,16 +2615,21 @@ verify_installation() {
             container_issues=true
         fi
 
-        # Security services (a missing one is a warning, not a failed install)
-        local running_names security_svc
+        # Security services. Setup adds them after the Tailscale step, so on a first install there is none yet; one
+        # that exists and does not run is a warning, not a failed install
+        local running_names present_names security_svc security_ctr
         running_names=$(${DOCKER_CMD} ps --format "{{.Names}}" 2>/dev/null || true)
+        present_names=$(${DOCKER_CMD} ps -a --format "{{.Names}}" 2>/dev/null || true)
         # shellcheck disable=SC2154  # DS_SECURITY_SERVICES is defined in lib/security_stack.sh
         for security_svc in "${DS_SECURITY_SERVICES[@]}"; do
-            if grep -qx "internet-monitoring-${security_svc}-1" <<< "${running_names}"; then
+            security_ctr="internet-monitoring-${security_svc}-1"
+            if grep -qx "${security_ctr}" <<< "${running_names}"; then
                 rich_check "${security_svc} Container" "PASS" "Container is running"
-            else
+            elif grep -qx "${security_ctr}" <<< "${present_names}"; then
                 rich_check "${security_svc} Container" "WARN" "Container not running - see ./status.sh"
                 container_issues=true
+            else
+                rich_check "${security_svc} Container" "INFO" "Not installed yet: added after the Tailscale step"
             fi
         done
     fi
@@ -2778,7 +2812,7 @@ console.print(panel)
         read -r -p "Reboot now to complete setup? (Y/n): " FINAL_REBOOT
         FINAL_REBOOT=${FINAL_REBOOT:-Y}
         
-        if [[ "${FINAL_REBOOT^^}" == "Y" ]]; then
+        if answer_is_yes "${FINAL_REBOOT}"; then
             print_success "🚀 Rebooting system to activate all security settings..."
             sleep 5
             safe_reboot
@@ -2835,6 +2869,9 @@ main() {
             print_warning "Docker verification failed - continuing to see if reboot resolves it"
         fi
     fi
+    if check_reboot_required; then
+        perform_reboot
+    fi
 
     # Not guarded by the state: it only adds what is missing
     configure_docker_log_defaults
@@ -2853,6 +2890,9 @@ main() {
     if ! is_state_complete "PI5_OPTIMIZATIONS"; then
         apply_pi5_optimizations
     fi
+    if check_reboot_required; then
+        perform_reboot
+    fi
     
     if ! is_state_complete "RPI_CONNECT_CONSOLE"; then
         configure_rpi_connect_for_console
@@ -2862,12 +2902,8 @@ main() {
         change_hostname
     fi
     
-    # Check if reboot is required
-    if ! is_state_complete "REBOOT_REQUIRED"; then
-        if check_reboot_required; then
-            perform_reboot
-            # Script will exit here and resume after reboot
-        fi
+    if check_reboot_required; then
+        perform_reboot
     fi
     
     # Phase 2: Repository and configuration
@@ -2896,11 +2932,6 @@ main() {
     if ! is_state_complete "STACK_HARDENING"; then
         secure_service_stacks
     fi
-    
-    # Not guarded by the state like the other phases: it only adds what is
-    # missing, so every run also converges a Pi installed before these
-    # services existed (see install_security_stack)
-    install_security_stack
 
     if ! is_state_complete "PADD_INSTALL"; then
         install_padd
@@ -2926,10 +2957,14 @@ main() {
     # Not guarded by the state, so it is offered again on every run until the
     # autologin is gone (see offer_autologin_removal)
     offer_autologin_removal
-    
+
     if ! is_state_complete "TAILSCALE_SETUP"; then
         setup_tailscale
     fi
+
+    # Tailscale is offered first so ntfy is written with the final address.
+    # This unguarded step only adds what is missing on every run, and records no state (see STATES).
+    install_security_stack
     
     if ! is_state_complete "CLEANUP"; then
         cleanup_installation

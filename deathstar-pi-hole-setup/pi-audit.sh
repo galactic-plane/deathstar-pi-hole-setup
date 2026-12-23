@@ -772,6 +772,18 @@ published_bindings() {
     done <<<"${out}"
 }
 
+# The host bindings a container publishes for UDP, one "address:port" per line.
+published_udp_bindings() {
+    local out line
+    have docker || return 0
+    out=$(timeout 10 docker port "$1" 2>/dev/null) || out=""
+    while IFS= read -r line; do
+        if [[ "${line}" == *"/udp -> "* ]]; then
+            printf '%s\n' "${line#*"/udp -> "}"
+        fi
+    done <<<"${out}"
+}
+
 # How far the "address:port" lines in $1 reach: all (every interface), address
 # (one address other than loopback), loopback, or none
 bindings_scope() {
@@ -1419,7 +1431,7 @@ check_monitoring() {
 # Security services
 #===============================================================================
 check_unbound() {
-    local out rc last value tcp_conns answer ad_re logs log_lines bindings image mounts conf conf_file
+    local out rc last value tcp_conns answer ad_re logs log_lines bindings udp_bindings published scope image mounts conf conf_file
     section "Unbound"
     check_container unbound "Unbound" || return 0
 
@@ -1494,15 +1506,29 @@ check_unbound() {
         fix "docker exec ${C_NAME} drill -p ${UNBOUND_PORT} @127.0.0.1 cloudflare.com (the container's own healthcheck), then docker logs --tail 50 ${C_NAME}"
     fi
 
+    # TCP and UDP decide together how far Unbound is published: DNS answers on UDP, so a loopback TCP
+    # binding says nothing about a UDP one on every interface
     bindings=$(published_bindings "${C_NAME}")
-    case "$(bindings_scope "${bindings}")" in
-        none) pass "Unbound publishes no port - only Pi-hole, on the same Docker network, can reach it" ;;
-        loopback) note "Unbound is published on ${bindings//$'\n'/, } - harmless, but the live Pi publishes nothing" ;;
-        *)
-            warn "Unbound is published on ${bindings//$'\n'/, } - other hosts can query it; the live Pi publishes nothing"
-            fix "Remove the ports: lines of the unbound service in ~/internet-monitoring/docker-compose.yml, then docker compose up -d unbound"
-            ;;
-    esac
+    udp_bindings=$(published_udp_bindings "${C_NAME}")
+    published="${bindings//$'\n'/, }"
+    if [[ -n "${udp_bindings}" ]]; then
+        published="${published:+TCP ${published}; }UDP ${udp_bindings//$'\n'/, }"
+    fi
+    scope=$(bindings_scope "${bindings}"$'\n'"${udp_bindings}")
+    if [[ "${scope}" == "none" ]]; then
+        pass "Unbound publishes no port - only Pi-hole, on the same Docker network, can reach it"
+    elif [[ -z "${bindings}" && "${scope}" == "loopback" ]]; then
+        note "Unbound is published only on UDP (${udp_bindings//$'\n'/, }) and has no TCP publication; the live Pi publishes nothing"
+    elif [[ "${scope}" == "loopback" ]]; then
+        note "Unbound is published on ${published} - harmless, but the live Pi publishes nothing"
+    else
+        if [[ -z "${bindings}" ]]; then
+            warn "Unbound is published on UDP (${udp_bindings//$'\n'/, }) but has no TCP publication; the live Pi publishes nothing"
+        else
+            warn "Unbound is published on ${published} - other hosts can query it; the live Pi publishes nothing"
+        fi
+        fix "Remove the ports: lines of the unbound service in ~/internet-monitoring/docker-compose.yml, then docker compose up -d unbound"
+    fi
 
     # An older Pi carries a one-line file mounted at the mvance config path so that this
     # audit kept passing. It no longer needs it; removing the mount is left to the owner.

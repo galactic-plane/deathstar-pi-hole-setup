@@ -544,6 +544,7 @@ export ASK_NEW=no-dnssec UP_FAIL_AT=2
 run_swap "${WORK}/s2c.out"
 t_eq "returns 1" "${RC}" 1
 t_ok "it says the rollback did not complete" grep -q 'ROLLBACK DID NOT COMPLETE' "${WORK}/s2c.out"
+t_eq "an unverified rollback is recorded as failed" "${DS_UNBOUND_SWAP}" "rollback-failed"
 t_ok "and points at ROLLBACK.txt" grep -q 'ROLLBACK.txt' "${WORK}/s2c.out"
 t_has "the problem is recorded" "${DS_SECURITY_PROBLEMS[*]}" "incomplete"
 
@@ -1495,5 +1496,82 @@ printf '%s\n' "c1 sha-b" >"${ST}/cimg"
 t_eq "the retired mvance image is listed without any record" "$(ds_rollback_images)" "${OLD_IMG}"
 printf '%s\n' "${OLD_IMG}" >"${DIR}/unbound/replaced-image"
 t_eq "and listed once when the record names it too" "$(ds_rollback_images)" "${OLD_IMG}"
+
+#===============================================================================
+t_section "a rollback that failed leaves Unbound out of the rest of the run"
+#===============================================================================
+# The resolver is partly restored: nothing that runs afterwards may pull, start or recreate it. The swap itself
+# recreates it twice (the new resolver, then the failed attempt to bring the old one back)
+failed_rollback() {
+    export ASK_NEW=no-dnssec UP_FAIL_AT=2
+}
+stack_ups_naming_unbound() { grep -E '^docker compose up ' "${LOG}" | grep -v -- '--force-recreate' | grep -cE ' unbound( |$)' || true; }
+
+setup_home monitoring-old.yml "${OLD_IMG}" f1u
+failed_rollback
+ds_update_monitoring_stack >"${WORK}/f1u.out" 2>&1
+t_eq "update: the move ends as rollback-failed" "${DS_UNBOUND_SWAP}" rollback-failed
+t_not "update: Unbound is not pulled" logged 'compose pull --quiet unbound'
+t_eq "update: the stack's start does not name Unbound" "$(stack_ups_naming_unbound)" 0
+t_eq "update: no recreate beyond the move's own two" "$(count '^docker compose up .*unbound')" 2
+t_ok "update: the other services are still updated and started" logged '^docker compose up -d --no-build .*grafana'
+t_has "update: the problem is still reported" "${DS_SECURITY_PROBLEMS[*]}" "unbound rollback incomplete"
+
+setup_home monitoring-old.yml "${OLD_IMG}" f1s
+failed_rollback
+ds_security_deploy >"${WORK}/f1s.out" 2>&1
+t_eq "setup: returns 1" "$?" 1
+t_eq "setup: the move ends as rollback-failed" "${DS_UNBOUND_SWAP}" rollback-failed
+t_eq "setup: the services' start does not name Unbound" "$(stack_ups_naming_unbound)" 0
+t_eq "setup: no recreate beyond the move's own two" "$(count '^docker compose up .*unbound')" 2
+t_ok "setup: the other services are still started" logged '^docker compose up -d --no-build .*suricata'
+
+# A service of the owner's that depends on Unbound must not start it either. Setup leaves ntopng out when its image
+# cannot be built, and then nothing is kept apart: the start is one plain "up", which follows dependencies
+setup_home monitoring-old.yml "${OLD_IMG}" f1d
+awk '{ print } /^  suricata:/ { print "    depends_on:"; print "      - unbound" }' "${DIR}/docker-compose.yml" >"${DIR}/x.yml" && mv "${DIR}/x.yml" "${DIR}/docker-compose.yml"
+failed_rollback
+(
+    ds_ntopng_ensure_image() { return 1; }
+    ds_security_deploy
+    echo "swap=${DS_UNBOUND_SWAP}"
+) >"${WORK}/f1d.out" 2>&1
+t_ok "a dependency on Unbound: the move ends as rollback-failed" grep -qx 'swap=rollback-failed' "${WORK}/f1d.out"
+t_ok "(the service that depends on it is started)" logged '^docker compose up .*suricata'
+t_ok "with --no-deps, so its dependency cannot start Unbound" logged '^docker compose up .*--no-deps .*suricata'
+
+# The playbook method asks for the move before the playbook and again in the update that follows it, in one run.
+# Without a record of the failure the second call would pull, rewrite and recreate the half-restored resolver
+setup_home monitoring-old.yml "${OLD_IMG}" f1p
+failed_rollback
+run_swap "${WORK}/f1p.out"
+t_eq "second move: the first one ends as rollback-failed" "${DS_UNBOUND_SWAP}" rollback-failed
+cp "${DIR}/docker-compose.yml" "${WORK}/f1p.restored"
+: >"${LOG}"
+ds_update_monitoring_stack >"${WORK}/f1p.update.out" 2>&1
+t_eq "second move: the outcome stays for the rest of the run" "${DS_UNBOUND_SWAP}" rollback-failed
+t_not "second move: nothing is pulled for Unbound" logged '^docker pull .*unbound|compose pull --quiet unbound'
+t_eq "second move: nothing recreates or starts Unbound" "$(count '^docker compose up .*unbound')" 0
+t_not "second move: Pi-hole is not restarted" logged '^docker restart pihole'
+t_ok "second move: the definition is left as the rollback restored it" cmp -s "${WORK}/f1p.restored" "${DIR}/docker-compose.yml"
+t_has "second move: the problem is reported again" "${DS_SECURITY_PROBLEMS[*]}" "unbound rollback incomplete"
+unset ASK_NEW UP_FAIL_AT
+
+# update.sh must not claim the old image runs when the rollback did not complete.
+UPDATE="${T_PI}/update.sh"
+for fn in add_attention note_unbound_swap_outcome; do
+    # shellcheck disable=SC1090
+    source <(sed -n "/^${fn}() {/,/^}/p" "${UPDATE}")
+done
+UPDATE_ATTENTION=()
+CONFIG_DIR="${HOME_DIR}"
+DS_UNBOUND_SWAP="rollback-failed"
+_dss_unbound_cid() { printf 'unbound-id'; }
+_dss_unbound_running_image() { printf 'resolver-test-image'; }
+_dsh_docker() { printf 'exited'; }
+note_unbound_swap_outcome
+t_has "rollback failure is explicit" "${UPDATE_ATTENTION[*]}" "rollback FAILED"
+t_has "the actual container state is reported" "${UPDATE_ATTENTION[*]}" "exited with image resolver-test-image"
+t_lacks "failed rollback is not reported as running the old image" "${UPDATE_ATTENTION[*]}" "still runs its old image"
 
 t_finish

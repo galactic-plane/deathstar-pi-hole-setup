@@ -10,7 +10,7 @@
 #   OS: Raspberry Pi OS aarch64
 #   Host: Raspberry Pi 5 Model B Rev 1.1
 #   Shell: bash
-#   Dependencies: jq (optional)
+#   Dependencies: jq
 # 
 # Author: galactic-plane
 # Repository: https://github.com/galactic-plane/deathstar-pi-hole-setup
@@ -28,7 +28,7 @@ fi
 
 #===============================================================================
 # Function: get_config_value
-# Description: Extract JSON values using jq or fallback method
+# Description: Extract JSON values using jq
 # Parameters:
 #   $1 - JSON path to extract
 #   $2 - Default value if extraction fails
@@ -38,26 +38,17 @@ get_config_value() {
     local json_path="$1"
     local default_value="$2"
     
-    if command -v jq >/dev/null 2>&1; then
-        # Use jq if available
-        local value
-        value=$(jq -r "$json_path" "$CONFIG_JSON_FILE" 2>/dev/null)
-        if [[ "$value" != "null" && -n "$value" ]]; then
-            echo "$value"
-        else
-            echo "$default_value"
-        fi
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded. Install it with: sudo apt install jq" >&2
+        return 1
+    fi
+
+    local value
+    value=$(jq -r "$json_path" "$CONFIG_JSON_FILE" 2>/dev/null)
+    if [[ "$value" != "null" && -n "$value" ]]; then
+        echo "$value"
     else
-        # Fallback method without jq (basic grep/sed parsing)
-        local key
-        key=$(echo "$json_path" | sed 's/^\.//; s/\./\\\./g')
-        local value
-        value=$(grep -E "\"$key\":" "$CONFIG_JSON_FILE" 2>/dev/null | sed 's/.*: *"\([^"]*\)".*/\1/' | head -1)
-        if [[ -n "$value" ]]; then
-            echo "$value"
-        else
-            echo "$default_value"
-        fi
+        echo "$default_value"
     fi
 }
 
@@ -72,8 +63,11 @@ expand_config_value() {
 load_deathstar_config() {
     # Check if config file exists
     if [[ ! -f "$CONFIG_JSON_FILE" ]]; then
-        echo "Warning: Configuration file not found at $CONFIG_JSON_FILE" >&2
-        echo "Using default values..." >&2
+        echo "Error: $CONFIG_JSON_FILE not found; configuration was not loaded. Re-run push_to_pi.sh" >&2
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "Error: jq is required to read ${CONFIG_JSON_FILE}; configuration was not loaded. Install it with: sudo apt install jq" >&2
         return 1
     fi
     

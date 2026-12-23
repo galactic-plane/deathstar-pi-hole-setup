@@ -22,6 +22,11 @@
 # Remove the exit on error for more resilient operation
 # set -e  # Exit on any error
 
+# The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+load_deathstar_config || exit 1
+
 # The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
@@ -29,10 +34,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
 # Load advanced logging system
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
-
-# Load shared configuration
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
 # Load stack hardening helpers (passwords in .env files, Pi-hole settings,
 # Grafana first-start password cleanup, playbook lock)
@@ -550,11 +551,24 @@ add_attention() {
 # Function to turn the outcome of the checked Unbound move (ds_unbound_migrate)
 # into a follow-up item when the move did not happen
 note_unbound_swap_outcome() {
-    local dir="${CONFIG_DIR}/internet-monitoring"
+    local dir="${CONFIG_DIR}/internet-monitoring" image state cid
     # shellcheck disable=SC2154  # DS_UNBOUND_SWAP and DS_UNBOUND_IMAGE are defined in lib/security_stack.sh
     case "${DS_UNBOUND_SWAP}" in
-        blocked | rolled-back)
+        blocked)
             add_attention "Unbound was NOT moved to ${DS_UNBOUND_IMAGE} and still runs its old image (details above; steps and rollback: ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        rolled-back)
+            add_attention "Unbound's checked move failed, but rollback succeeded; it is running its previous image (details above; steps and rollback: ${dir}/unbound/ROLLBACK.txt)"
+            ;;
+        rollback-failed)
+            cid="$(_dss_unbound_cid)"
+            if [[ -n "${cid}" ]]; then
+                image="$(_dss_unbound_running_image)"
+                state="$(_dsh_docker inspect --format '{{.State.Status}}' "${cid}" 2>/dev/null || true)"
+                add_attention "Unbound rollback FAILED; its container is ${state:-in an unknown state} with image ${image:-unknown} (verify immediately; recovery steps: ${dir}/unbound/ROLLBACK.txt)"
+            else
+                add_attention "Unbound rollback FAILED; no Unbound container is present (verify DNS immediately; recovery steps: ${dir}/unbound/ROLLBACK.txt)"
+            fi
             ;;
         custom)
             add_attention "Unbound's definition is not a known pattern, so it was left as it is (to use ${DS_UNBOUND_IMAGE}, see ${dir}/unbound/ROLLBACK.txt)"
@@ -709,6 +723,10 @@ verify_pi5_optimizations() {
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         print_status "🎯 Verifying Raspberry Pi 5 optimizations..."
         
+        # Each file is copied before it is changed, as setup.sh does: remove.sh restores from those copies
+        local backup_timestamp
+        backup_timestamp=$(date +%Y%m%d_%H%M%S)
+        
         # Check memory cgroups
         CMDLINE_PATH="/boot/firmware/cmdline.txt"
         if [[ ! -f "${CMDLINE_PATH}" ]]; then
@@ -724,9 +742,13 @@ verify_pi5_optimizations() {
                     echo
                     if [[ ${REPLY} =~ ^[Yy]$ ]] || [[ -z ${REPLY} ]]; then
                         print_status "🔧 Enabling memory cgroups..."
-                        sudo sed -i 's/$/ cgroup_memory=1 cgroup_enable=memory/' "${CMDLINE_PATH}"
-                        print_success "✅ Memory cgroups enabled (reboot required)"
-                        REBOOT_REQUIRED=true
+                        if sudo cp "${CMDLINE_PATH}" "${CMDLINE_PATH}.backup.${backup_timestamp}"; then
+                            sudo sed -i 's/$/ cgroup_memory=1 cgroup_enable=memory/' "${CMDLINE_PATH}"
+                            print_success "✅ Memory cgroups enabled (reboot required)"
+                            REBOOT_REQUIRED=true
+                        else
+                            print_error "Could not copy ${CMDLINE_PATH}; it is unchanged"
+                        fi
                         break
                         elif [[ ${REPLY} =~ ^[Nn]$ ]]; then
                         print_status "Skipping memory cgroups configuration"
@@ -744,9 +766,13 @@ verify_pi5_optimizations() {
         if [[ -f "/boot/firmware/config.txt" ]]; then
             if ! grep -q "gpu_mem=16" /boot/firmware/config.txt; then
                 print_status "🎮 Optimizing GPU memory split for headless operation..."
-                echo "gpu_mem=16" | sudo tee -a /boot/firmware/config.txt >/dev/null
-                print_success "✅ GPU memory optimized (reboot required)"
-                REBOOT_REQUIRED=true
+                if sudo cp /boot/firmware/config.txt "/boot/firmware/config.txt.backup.${backup_timestamp}"; then
+                    echo "gpu_mem=16" | sudo tee -a /boot/firmware/config.txt >/dev/null
+                    print_success "✅ GPU memory optimized (reboot required)"
+                    REBOOT_REQUIRED=true
+                else
+                    print_error "Could not copy /boot/firmware/config.txt; it is unchanged"
+                fi
             else
                 print_success "✅ GPU memory already optimized"
             fi

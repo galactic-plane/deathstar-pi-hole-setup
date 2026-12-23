@@ -23,6 +23,40 @@
 # Global ShellCheck disables for this diagnostic script
 # shellcheck disable=SC2312  # Command substitution in conditions/assignments is acceptable for status checks
 
+# Function to show usage
+show_usage() {
+    echo "Death Star Pi Status & Diagnostic Script"
+    echo
+    echo "Usage: $0 [OPTIONS]"
+    echo
+    echo "Options:"
+    echo "  -h, --help      Show this help message"
+    echo
+    echo "Examples:"
+    echo "  $0              Run status check with fix recommendations"
+    echo
+}
+
+# Parse command line arguments first: usage needs no configuration
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            show_usage
+            exit 0
+        ;;
+        *)
+            echo "Unknown option: $1"
+            show_usage
+            exit 1
+        ;;
+    esac
+done
+
+# The shared configuration comes next: without it every DS_* path and port is empty, so nothing may run
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+load_deathstar_config || exit 1
+
 # Source the Rich installer utility first to ensure enhanced terminal output
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rich_installer.sh"
@@ -33,10 +67,6 @@ ensure_rich_available
 # Load advanced logging system
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/log_handler.sh"
-
-# Load shared configuration
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh"
 
 # Load stack hardening helpers (only the read-only checks are used here)
 # shellcheck disable=SC1091
@@ -151,6 +181,8 @@ PIHOLE_PORT="${DS_PIHOLE_PORT}"
 GRAFANA_PORT="${DS_GRAFANA_PORT}"
 # shellcheck disable=SC2154  # DS_ variables are defined in config_loader.sh
 PROMETHEUS_PORT="${DS_PROMETHEUS_PORT}"
+GRAFANA_CONTAINER="internet-monitoring-grafana-1"
+PROMETHEUS_CONTAINER="internet-monitoring-prometheus-1"
 
 # Status tracking
 ISSUES_FOUND=0
@@ -470,11 +502,11 @@ check_system_configuration() {
     local config_status="❌ MISSING"
     local config_health="⚫ N/A"
     local config_notes="Ansible configs"
-    if [[ -f "${INTERNET_PI_DIR}/config.yml" && -f "${INTERNET_PI_DIR}/inventory.ini" ]]; then
+    if [[ -f "${INTERNET_PI_DIR}/config.yml" && -f "${INTERNET_PI_DIR}/inventory" ]]; then
         config_status="✅ INSTALLED"
         config_health="🟢 HEALTHY"
         config_notes="Both files present"
-        elif [[ -f "${INTERNET_PI_DIR}/config.yml" || -f "${INTERNET_PI_DIR}/inventory.ini" ]]; then
+        elif [[ -f "${INTERNET_PI_DIR}/config.yml" || -f "${INTERNET_PI_DIR}/inventory" ]]; then
         config_status="⚠️ PARTIAL"
         config_health="🟡 WARNING"
         config_notes="Missing files"
@@ -930,11 +962,11 @@ check_internet_pi_repo() {
             print_fix "Run the Death Star setup script to generate config.yml"
         fi
         
-        if [[ -f "${INTERNET_PI_DIR}/inventory.ini" ]]; then
-            print_success "inventory.ini found"
+        if [[ -f "${INTERNET_PI_DIR}/inventory" ]]; then
+            print_success "inventory found"
         else
-            print_warning "inventory.ini missing"
-            print_fix "Run the Death Star setup script to generate inventory.ini"
+            print_warning "inventory missing"
+            print_fix "Run the Death Star setup script to generate inventory"
         fi
         
     else
@@ -1032,7 +1064,7 @@ check_network_services() {
             print_success "Grafana web interface is accessible"
         else
             print_warning "Grafana port open but web interface not responding"
-            print_fix "Check Grafana logs: docker logs grafana"
+            print_fix "Check Grafana logs: docker logs ${GRAFANA_CONTAINER}"
         fi
     else
         print_warning "Grafana port ${GRAFANA_PORT} is not listening"
@@ -1047,7 +1079,7 @@ check_network_services() {
             print_success "Prometheus web interface is accessible"
         else
             print_warning "Prometheus port open but web interface not responding"
-            print_fix "Check Prometheus logs: docker logs prometheus"
+            print_fix "Check Prometheus logs: docker logs ${PROMETHEUS_CONTAINER}"
         fi
     else
         print_warning "Prometheus port ${PROMETHEUS_PORT} is not listening"
@@ -1273,7 +1305,7 @@ check_logs() {
     
     # Check Docker logs for errors (if Docker is available)
     if command_exists docker && docker ps >/dev/null 2>&1; then
-        containers=("pihole" "grafana" "prometheus")
+        containers=("pihole" "${GRAFANA_CONTAINER}" "${PROMETHEUS_CONTAINER}")
         for container in "${containers[@]}"; do
             if docker ps | grep -q "${container}"; then
                 ERROR_COUNT=$(docker logs "${container}" --since=1h 2>&1 | grep -c "error\|failed\|exception")
@@ -1394,35 +1426,6 @@ show_recommendations() {
     echo
 }
 
-# Function to show usage
-show_usage() {
-    echo "Death Star Pi Status & Diagnostic Script"
-    echo
-    echo "Usage: $0 [OPTIONS]"
-    echo
-    echo "Options:"
-    echo "  -h, --help      Show this help message"
-    echo
-    echo "Examples:"
-    echo "  $0              Run status check with fix recommendations"
-    echo
-}
-
-# Parse command line arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -h|--help)
-            show_usage
-            exit 0
-        ;;
-        *)
-            echo "Unknown option: $1"
-            show_usage
-            exit 1
-        ;;
-    esac
-done
-
 # Main execution
 main() {
     # Start performance monitoring for entire script
@@ -1450,7 +1453,7 @@ main() {
         echo
     fi
     
-    if [[ ${ISSUES_FOUND} -eq 0 ]]; then
+    if [[ ${ISSUES_FOUND} -eq 0 && ${CRITICAL_ISSUES} -eq 0 ]]; then
         echo -e "${GREEN}🌟 Death Star Pi Status: FULLY OPERATIONAL${NC}"
         elif [[ ${CRITICAL_ISSUES} -eq 0 ]]; then
         echo -e "${YELLOW}⚠️ Death Star Pi Status: OPERATIONAL WITH WARNINGS (${ISSUES_FOUND} issues)${NC}"

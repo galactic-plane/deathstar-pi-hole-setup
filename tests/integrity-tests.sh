@@ -92,6 +92,19 @@ t_has "a warning does not fail the run" "${IN_OUT}" "RC=0"
 t_has "the warning is counted" "${IN_OUT}" "Warnings: 1"
 t_has "the warning is listed" "${IN_OUT}" "meh"
 
+in_script 'SCRIPTS=("deathstar-pi-hole-setup/setup.sh"); print_check "deathstar-pi-hole-setup/setup.sh check" "FAIL" "broken"; print_script_status_table'
+SCRIPT_STATUS_ROW="$(grep 'setup.sh' <<<"${IN_OUT}")"
+t_has "the per-script table shows a failure keyed by its filename" "${SCRIPT_STATUS_ROW}" "FAIL"
+t_lacks "and does not show that failed script as passing" "${SCRIPT_STATUS_ROW}" "PASS"
+
+# Only the table is printed, so a row cannot be mistaken for the line of the check itself
+in_script 'SCRIPTS=("push_to_pi.sh" "connect_to_pi.sh" "config_loader.sh"); for s in "${SCRIPTS[@]}"; do print_check "${s} check" "FAIL" "broken" >/dev/null; done; print_script_status_table'
+for script in push_to_pi.sh connect_to_pi.sh config_loader.sh; do
+    SCRIPT_STATUS_ROW="$(grep -F "${script}" <<<"${IN_OUT}")"
+    t_has "${script}: a name with underscores shows its failure in the table" "${SCRIPT_STATUS_ROW}" "FAIL"
+    t_lacks "${script}: and is not shown as passing" "${SCRIPT_STATUS_ROW}" "PASS"
+done
+
 in_script 'generate_report; echo "RC=$?"'
 t_has "a report with no category at all still returns 0" "${IN_OUT}" "RC=0"
 t_lacks "and divides by nothing" "${IN_OUT}" "division by 0"

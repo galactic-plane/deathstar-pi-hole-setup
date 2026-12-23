@@ -774,7 +774,14 @@ run_setup() {
         done
         harden_pi_security() { phase harden_pi_security; : >"${T_TMP}/hardened"; }
         is_state_complete() { [[ "$1" == "HARDENING" && -e "${T_TMP}/hardened" ]]; }
-        check_reboot_required() { [[ "${REBOOTS:-}" == "true" ]]; }
+        local reboot_checks=0
+        check_reboot_required() {
+            ((reboot_checks += 1))
+            if [[ "${BREAKS:-}" == "apply_pi5_optimizations" && "${reboot_checks}" -eq 1 ]]; then
+                return 1
+            fi
+            [[ "${REBOOTS:-}" == "true" ]]
+        }
         init_logging() { trap 'log_cleanup' EXIT; }
         log_cleanup() { echo "log closed" >>"${LOG}"; }
         set_state() { :; }
