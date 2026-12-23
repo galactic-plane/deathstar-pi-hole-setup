@@ -330,7 +330,7 @@ print_check() {
     TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
     
     # Extract script name if check name contains .sh
-    if [[ "${check_name}" =~ ([a-z-]+\.sh) ]]; then
+    if [[ "${check_name}" =~ ([a-z_-]+\.sh) ]]; then
         local script_name="${BASH_REMATCH[1]}"
         track_script_status "$(basename "${script_name}")" "${status}"
     fi

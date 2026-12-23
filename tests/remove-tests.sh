@@ -441,6 +441,7 @@ pi_layout() {
 
 # full_removal: a plan with every item enabled, executed. The backups are found wherever the code looks for them.
 # CLOBBER makes the edit of cmdline.txt destroy it; FAIL_SUDO is a pattern of sudo commands that fail;
+# PARTIAL_TEE is one for the tee calls that write all but their last line and then fail;
 # REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout
 full_removal() {
     local home="${T_TMP}/rm-home"
@@ -463,9 +464,19 @@ full_removal() {
             if [[ -n "${FAIL_SUDO:-}" && "$*" == ${FAIL_SUDO} ]]; then
                 return 1
             fi
+            # shellcheck disable=SC2053  # PARTIAL_TEE is a pattern
+            if [[ -n "${PARTIAL_TEE:-}" && "$1" == "tee" && "$*" == ${PARTIAL_TEE} ]]; then
+                if [[ "$2" == "-a" ]]; then
+                    sed '$d' >>"${*: -1}"
+                else
+                    sed '$d' >"${*: -1}"
+                fi
+                return 1
+            fi
             if [[ -n "${CLOBBER:-}" && "$1" == "sed" && "${*: -1}" == "${BOOT}/cmdline.txt" ]]; then
                 : >"${BOOT}/cmdline.txt"
-            elif [[ "$1" == @(cp|rm|sed|tee|grep) && "${*: -1}" == "${PI}/"* ]]; then
+            elif [[ "$1" == @(cp|rm|sed|tee|grep|cat|mktemp|mv) && "${*: -1}" == "${PI}/"* ]] ||
+                [[ "$1" == "find" && "$2" == "${PI}/"* ]]; then
                 "$@"
             fi
         }
@@ -633,7 +644,7 @@ t_eq "a failed restore uses nothing up: the next removal restores cmdline.txt" "
 t_eq "and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
 
 reset_generations
-FAIL_SUDO='tee -a *.restored-backups' REAL_BOOT_SEARCH=1 full_removal
+FAIL_SUDO='tee *.restored-backups*' REAL_BOOT_SEARCH=1 full_removal
 t_ok "when the used copies cannot be recorded, the pre-setup one is kept" test -f "${BOOT}/cmdline.txt.backup.20251201"
 REAL_BOOT_SEARCH=1 full_removal
 t_eq "so the next removal restores it, not a later one" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
@@ -692,4 +703,97 @@ touch "${BOOT}/cmdline.txt.restored-backups" "${BOOT}/config.txt.restored-backup
 full_removal
 t_eq "an encrypted root still loses setup's cgroup flags" "$(<"${BOOT}/cmdline.txt")" "console=tty1 root=/dev/mapper/cryptroot rootwait"
 t_eq "and setup's gpu_mem" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
+
+#===============================================================================
+t_section "a list of used copies that cannot be read restores nothing"
+#===============================================================================
+# retired: a removal has run, so the two copies that hold setup's tuning are listed; owner: what is in the files now
+retired() {
+    reset_generations
+    REAL_BOOT_SEARCH=1 full_removal
+    echo 'root=/dev/example-root rootwait owner=1' >"${BOOT}/cmdline.txt"
+    echo 'gpu_mem=128' >"${BOOT}/config.txt"
+    cp "${BOOT}/cmdline.txt.restored-backups" "${T_TMP}/list.before"
+}
+
+# nothing_restored <what was wrong>
+nothing_restored() {
+    t_not "$1: no copy is restored" grep -qE '^sudo cp [^ ]*\.backup\.' "${CALLS}"
+    t_eq "$1: cmdline.txt is left as it is" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait owner=1"
+    t_eq "$1: and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=128"
+    t_has "$1: the user is told why" "$(<"${T_TMP}/removal.out")" "Could not read cmdline.txt.restored-backups"
+    t_lacks "$1: nothing claims the optimizations are gone" "$(<"${T_TMP}/removal.out")" "Pi 5 optimizations removed"
+    t_ok "$1: the list is as it was" cmp -s "${T_TMP}/list.before" "${BOOT}/cmdline.txt.restored-backups"
+}
+
+for failing in '@(grep|cat) *.restored-backups' 'find *.restored-backups'; do
+    retired
+    FAIL_SUDO="${failing}" REAL_BOOT_SEARCH=1 full_removal
+    nothing_restored "sudo ${failing%% *} fails"
+done
+
+retired
+chmod 000 "${BOOT}/cmdline.txt.restored-backups" "${BOOT}/config.txt.restored-backups"
+if [[ -r "${BOOT}/cmdline.txt.restored-backups" ]]; then
+    t_skip "the unreadable-list checks" "this user can read a mode 000 file"
+else
+    REAL_BOOT_SEARCH=1 full_removal
+    chmod 644 "${BOOT}/cmdline.txt.restored-backups" "${BOOT}/config.txt.restored-backups"
+    nothing_restored "an unreadable list"
+fi
+
+reset_generations
+: >"${BOOT}/cmdline.txt.restored-backups"
+cp "${BOOT}/cmdline.txt" "${T_TMP}/cmdline.before"
+FAIL_SUDO='cat *cmdline.txt.restored-backups' REAL_BOOT_SEARCH=1 full_removal
+t_ok "only that file is held back: cmdline.txt is untouched" cmp -s "${T_TMP}/cmdline.before" "${BOOT}/cmdline.txt"
+t_eq "and config.txt is still restored" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+
+#===============================================================================
+t_section "the list of used copies is replaced whole or not at all"
+#===============================================================================
+# unchanged_after_failure <what failed> <pre-setup generation>: the original is still the one a removal restores
+unchanged_after_failure() {
+    t_ok "$1: the pre-setup copy is kept" test -f "${BOOT}/cmdline.txt.backup.$2" -a -f "${BOOT}/config.txt.backup.$2"
+    t_eq "$1: no staged file is left behind" "$(command find "${BOOT}" -name '*.restored-backups.*')" ""
+    echo 'tuned' >"${BOOT}/cmdline.txt"
+    echo 'tuned' >"${BOOT}/config.txt"
+    REAL_BOOT_SEARCH=1 full_removal
+    t_eq "$1: the next removal restores the pre-setup cmdline.txt" "$(<"${BOOT}/cmdline.txt")" "root=/dev/example-root rootwait"
+    t_eq "$1: and config.txt" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+}
+
+reset_generations
+PARTIAL_TEE='*.restored-backups*' REAL_BOOT_SEARCH=1 full_removal
+t_not "a write that stops part way creates no list" test -e "${BOOT}/cmdline.txt.restored-backups"
+unchanged_after_failure "partial write" 20251201
+
+# A list from an earlier removal, then a new setup's copy and a later tuned one
+for failing in partial 'mktemp *.restored-backups.*' 'sync *.restored-backups.*' 'mv *.restored-backups'; do
+    reset_generations
+    REAL_BOOT_SEARCH=1 full_removal
+    for gen in 20260301 20260401; do
+        cp "${BOOT}/cmdline.txt" "${BOOT}/cmdline.txt.backup.${gen}"
+        cp "${BOOT}/config.txt" "${BOOT}/config.txt.backup.${gen}"
+        touch -d "${gen}" "${BOOT}/cmdline.txt.backup.${gen}" "${BOOT}/config.txt.backup.${gen}"
+    done
+    echo 'gpu_mem=16' >"${BOOT}/config.txt.backup.20260401"
+    touch -d 20260401 "${BOOT}/config.txt.backup.20260401"
+    cp "${BOOT}/cmdline.txt.restored-backups" "${T_TMP}/list.before"
+    if [[ "${failing}" == "partial" ]]; then
+        PARTIAL_TEE='*.restored-backups*' REAL_BOOT_SEARCH=1 full_removal
+    else
+        FAIL_SUDO="${failing}" REAL_BOOT_SEARCH=1 full_removal
+    fi
+    t_ok "${failing%% *}: the existing list is as it was" cmp -s "${T_TMP}/list.before" "${BOOT}/cmdline.txt.restored-backups"
+    unchanged_after_failure "${failing%% *}" 20260301
+done
+
+reset_generations
+REAL_BOOT_SEARCH=1 full_removal
+cp "${BOOT}/cmdline.txt" "${BOOT}/cmdline.txt.backup.20260301"
+REAL_BOOT_SEARCH=1 full_removal
+t_eq "a replaced list keeps the earlier names and adds the new one" \
+    "$(sort -u "${BOOT}/cmdline.txt.restored-backups")" \
+    "$(printf 'cmdline.txt.backup.%s\n' 20251201 20260101 20260201 20260301)"
 t_finish

@@ -1527,15 +1527,28 @@ restore_hostname() {
 # setup: later ones (from a --reset run or an update) can hold its tuning. So a removal that restores a file lists
 # every copy present in <file>.restored-backups, and none of those is restored again; later copies are unlisted.
 
-# Prints the pre-setup copy of boot file $1: its oldest backup that no earlier removal has used up
+# Prints the names listed for boot file $1. An absent list prints nothing; a failed lookup returns non-zero.
+# Read through sudo, as it is written. find tells an absent list from a sudo that failed; grep's status does not.
+read_restored_backups() {
+    local list="$1.restored-backups" found
+    found=$(sudo find "${list%/*}" -maxdepth 1 -name "${list##*/}") || return 1
+    [[ -z "${found}" ]] || sudo cat "${list}"
+}
+
+# Prints the pre-setup copy of boot file $1: its oldest backup that no earlier removal has used up.
+# Returns 1 when there is none, and 2 when the list of used copies cannot be read.
 pre_setup_boot_backup() {
-    local file="$1" found line backup
+    local file="$1" found line backup used
+    # shellcheck disable=SC2310  # the failure is handled here
+    if ! used=$(read_restored_backups "${file}"); then
+        print_error "Could not read ${file##*/}.restored-backups; no copy of ${file##*/} is restored and the file is left as it is" >&2
+        return 2
+    fi
     found=$(find "${file%/*}" -maxdepth 1 -name "${file##*/}.backup.*" -type f -printf "%T@ %p\n" 2>/dev/null) || true
     found=$(sort -n <<<"${found}") || true
     while IFS= read -r line; do
         backup="${line#* }"
-        # through sudo, as it is written: an unreadable list must not make used copies look fresh
-        if [[ -f "${backup}" ]] && ! sudo grep -qxF "${backup##*/}" "${file}.restored-backups" 2>/dev/null; then
+        if [[ -f "${backup}" && $'\n'"${used}"$'\n' != *$'\n'"${backup##*/}"$'\n'* ]]; then
             printf '%s\n' "${backup}"
             return 0
         fi
@@ -1543,15 +1556,22 @@ pre_setup_boot_backup() {
     return 1
 }
 
-# After boot file $1 was restored from its pre-setup copy $2: lists the copies as used up, then deletes $2. When
-# they cannot be listed, $2 is kept, so it stays the one a removal restores.
+# After boot file $1 was restored from its pre-setup copy $2: lists the copies as used up, then deletes $2. The
+# whole new list is staged next to the old one and renamed over it, so when they cannot be listed, the old list
+# stays as it was and $2 is kept: it stays the one a removal restores.
 retire_boot_backups() {
-    local file="$1" original="$2" backup
+    local file="$1" original="$2" list="$1.restored-backups" backup used staged=""
     local -a names=()
     for backup in "${file}".backup.*; do
         names+=("${backup##*/}")
     done
-    if ! printf '%s\n' "${names[@]}" | sudo tee -a "${file}.restored-backups" >/dev/null; then
+    # shellcheck disable=SC2310  # the failure is handled here
+    if ! used=$(read_restored_backups "${file}") ||
+        ! staged=$(sudo mktemp "${list}.XXXXXX") ||
+        ! printf '%s\n' ${used:+"${used}"} "${names[@]}" | sudo tee "${staged}" >/dev/null ||
+        ! sudo sync "${staged}" ||
+        ! sudo mv -f "${staged}" "${list}"; then
+        [[ -z "${staged}" ]] || sudo rm -f "${staged}" || true
         print_error "Could not record the used backups of ${file##*/}; ${original} has been kept"
         return 1
     fi
@@ -1585,12 +1605,17 @@ remove_pi5_optimizations() {
         # Restore the first (pre-setup) backup, not one made by a later --reset run.
         local original_cmdline_backup=""
         local original_config_backup=""
+        local cmdline_unknown=false config_unknown=false lookup
         
         if [[ "${encrypted}" != "true" ]]; then
+            lookup=0
             # shellcheck disable=SC2310,SC2311  # no copy to restore is an answer
-            original_cmdline_backup=$(pre_setup_boot_backup "${boot}/cmdline.txt") || original_cmdline_backup=""
+            original_cmdline_backup=$(pre_setup_boot_backup "${boot}/cmdline.txt") || lookup=$?
+            [[ ${lookup} -ne 2 ]] || cmdline_unknown=true
+            lookup=0
             # shellcheck disable=SC2310,SC2311
-            original_config_backup=$(pre_setup_boot_backup "${boot}/config.txt") || original_config_backup=""
+            original_config_backup=$(pre_setup_boot_backup "${boot}/config.txt") || lookup=$?
+            [[ ${lookup} -ne 2 ]] || config_unknown=true
         fi
         
         if [[ -n "${original_cmdline_backup}" ]]; then
@@ -1658,7 +1683,9 @@ remove_pi5_optimizations() {
             fi
             
             # Remove memory cgroups from cmdline.txt
-            if [[ "${keep_cmdline}" == "true" ]]; then
+            if [[ "${cmdline_unknown}" == "true" ]]; then
+                print_warning "⚠️ cmdline.txt is left as it is"
+            elif [[ "${keep_cmdline}" == "true" ]]; then
                 print_status "ℹ️  cmdline.txt was restored by an earlier removal; left as it is"
             elif grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt"; then
                 print_status "📝 Removing memory cgroups from boot configuration..."
@@ -1667,7 +1694,9 @@ remove_pi5_optimizations() {
             fi
             
             # Remove GPU memory optimization (handle both old and new patterns)
-            if [[ "${keep_config}" == "true" ]]; then
+            if [[ "${config_unknown}" == "true" ]]; then
+                print_warning "⚠️ config.txt is left as it is"
+            elif [[ "${keep_config}" == "true" ]]; then
                 print_status "ℹ️  config.txt was restored by an earlier removal; left as it is"
             elif grep -q "^gpu_mem=16$" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization..."
@@ -1705,7 +1734,11 @@ remove_pi5_optimizations() {
             print_success "✅ PADD alias removed"
         fi
         
-        print_success "✅ Pi 5 optimizations removed"
+        if [[ "${cmdline_unknown}" == "true" || "${config_unknown}" == "true" ]]; then
+            print_warning "⚠️ Pi 5 removal is incomplete: fix the list of used copies named above, then run the removal again"
+        else
+            print_success "✅ Pi 5 optimizations removed"
+        fi
     else
         print_status "ℹ️  No Pi 5 optimizations to remove"
     fi

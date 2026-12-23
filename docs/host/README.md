@@ -351,7 +351,7 @@ It refuses to run as root and must be started from the repository root.
   - `GOOD` when none failed (exit status 0) but there are warnings (a check that could not run here, such as ShellCheck or Docker Compose being missing, is a warning, never a pass) or `--skip-tests` left the unit tests out. The status then lists what was not verified
   - `EXCELLENT` only when nothing failed and nothing was left out
 - **Failed Checks and Warnings**: The list of what needs attention
-- **Script Status Table**: One row per script
+- **Script Status Table**: One row per script in `config.json`'s `host_scripts` and `pi_scripts` lists, by file name. A failed or warned check marks a `.sh` row when the check's name holds that file name
 - **Last line**: `Integrity check FAILED: N check(s) failed (exit status 1)`, or, for a pass with warnings or skipped tests, "finished with no failed check (exit status 0), but it was not a clean pass", or `Enhanced integrity check completed!` only for a clean pass
 - **Visual Progress**: Rich terminal output when the `rich` library is installed, plain text otherwise
 
