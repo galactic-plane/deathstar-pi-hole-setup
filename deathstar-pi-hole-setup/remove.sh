@@ -9,8 +9,11 @@
 #              The internet-monitoring stack also holds the five security
 #              services (Unbound, Suricata, ntopng, Alertmanager and ntfy), so
 #              removing the stack removes them too - the plan and the summary
-#              say so. The Death Star Bridge, the Fing agent and pi-audit.sh
-#              are not part of the stack and are always left in place.
+#              say so. The Death Star Bridge, the Fing agent, pi-audit.sh and
+#              the image CVE scan's state (~/image-scan) are not part of the
+#              stack and are always left in place; only the cron jobs setup
+#              added for the scan go with the monitoring stack. Docker cleanup
+#              keeps images tagged as rollback copies.
 #
 #              REMOVE_ALL Flag: Set REMOVE_ALL=true at the top of this script
 #              to automatically enable ALL removal options and skip ALL
@@ -84,6 +87,14 @@ if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh" ]]; then
     source "$(dirname "${BASH_SOURCE[0]}")/lib/stack_hardening.sh"
 else
     echo "Error: lib/stack_hardening.sh is missing - re-run push_to_pi.sh" >&2
+    exit 1
+fi
+# ds_rollback_images and ds_prune_unused_images: the Docker cleanup keeps the rollback images
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh"
+else
+    echo "Error: lib/security_stack.sh is missing - re-run push_to_pi.sh" >&2
     exit 1
 fi
 
@@ -246,7 +257,7 @@ ORIGINAL_HOSTNAME="${DS_ORIGINAL_HOSTNAME:-raspberrypi}"  # Default Pi hostname
 
 # What removing the monitoring stack takes along, and what it never touches
 SECURITY_SERVICES_TEXT="Unbound, Suricata, ntopng, Alertmanager and ntfy"
-LEFT_IN_PLACE_TEXT="the Death Star Bridge, the Fing agent (FingAgent container) and pi-audit.sh"
+LEFT_IN_PLACE_TEXT="the Death Star Bridge, the Fing agent (FingAgent container), pi-audit.sh and the image scan's state (~/image-scan)"
 # What setup.sh's hardening leaves behind: none of it is part of the removal, on purpose (a Pi that is taken
 # apart should not lose its firewall or its SSH settings on the way)
 HARDENING_STAYS_TEXT="the firewall (UFW) rules, fail2ban, the SSH and sysctl hardening, automatic security updates,"
@@ -385,7 +396,7 @@ generate_removal_config() {
     "The infrastructure category includes Docker cleanup, but not Docker's complete removal",
     "Some child choices need their parent or another actionable item enabled to run",
     "Removing internet_monitoring also removes Unbound, Suricata, ntopng, Alertmanager and ntfy - they run in that stack",
-    "The Death Star Bridge, the Fing agent and pi-audit.sh are never removed by this script",
+    "The Death Star Bridge, the Fing agent, pi-audit.sh and the image scan's state (~/image-scan) are never removed by this script",
     "Disk encryption is never touched: LUKS, crypttab, the initramfs hooks, Dropbear, the pi-backup user and the EEPROM boot order"
   ],
   "removal_tree": {
@@ -490,7 +501,7 @@ generate_removal_config() {
           "children": {
             "cleanup_resources": {
               "enabled": false,
-              "description": "Clean up unused Docker images, containers, networks (the Fing agent is left in place)"
+              "description": "Clean up unused Docker images, containers, networks (the Fing agent and rollback images are left in place)"
             },
             "remove_completely": {
               "enabled": false,
@@ -899,9 +910,11 @@ show_enabled_removals() {
         echo -e "  ${RED}🐳 INFRASTRUCTURE:${NC}"
         if is_removal_enabled "${config_file}" ".infrastructure" ||
             is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.cleanup_resources"; then
-            echo "    • Docker cleanup (unused resources; the Fing agent is left in place)"
+            echo "    • Docker cleanup (unused resources; the Fing agent and rollback images are left in place)"
         fi
-        is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely" && echo "    • Docker complete removal (⚠️  DANGER - this also removes the Fing agent)"
+        if is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely"; then
+            echo "    • Docker complete removal (⚠️  DANGER - this also removes the Fing agent and every image, rollback copies included)"
+        fi
         { is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.ansible"; } && echo "    • Ansible"
         { is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo"; } && echo "    • Internet-pi repository"
         if is_removal_enabled "${config_file}" ".infrastructure.children.docker" &&
@@ -978,6 +991,7 @@ execute_removal_plan() {
             else
                 # Cron jobs an earlier, unfinished removal left behind
                 remove_suricata_cron_jobs "${CONFIG_DIR}/${MONITORING_PROJECT}"
+                remove_image_scan_cron_jobs
             fi
         fi
         
@@ -1026,6 +1040,8 @@ execute_removal_plan() {
         # Docker complete removal
         if is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely"; then
             remove_docker_non_interactive
+            # The image scan reads Docker: its jobs have nothing left to scan
+            remove_image_scan_cron_jobs
         fi
         
         # Ansible removal
@@ -1625,6 +1641,65 @@ remove_suricata_cron_jobs() {
     print_success "✅ Removed the ${removed} Suricata cron job(s) that setup added (the crontab before: ${backup})"
 }
 
+# setup.sh and update.sh add the image CVE scan's daily and weekly cron jobs under
+# "# deathstar-pi-hole-setup: image CVE scan" markers. Only a marker followed by a job that runs
+# ~/image-scan/image_monitor.py is removed (after the crontab is saved). The scan's state in
+# ~/image-scan and the Bridge's reports stay.
+remove_image_scan_cron_jobs() {
+    local marker="# deathstar-pi-hole-setup: image CVE scan"
+    local script="${HOME}/image-scan/image_monitor.py"
+    local text errfile err backup i n next removed=0 rc=0
+    local -a lines=() keep=()
+
+    command -v crontab >/dev/null 2>&1 || return 0
+    errfile="$(mktemp)" || {
+        mark_incomplete services "Image scan cron jobs: not checked (no temporary file)"
+        return 0
+    }
+    text="$(crontab -l 2>"${errfile}")" || rc=$?
+    err="$(<"${errfile}")"
+    rm -f "${errfile}"
+    if [[ "${rc}" -ne 0 ]]; then
+        if [[ "${err,,}" != *"no crontab for"* ]]; then
+            print_warning "⚠️ Could not read your crontab, so the image scan cron jobs were left in place"
+            print_status "💡 Remove the lines under '${marker} ...' yourself with: crontab -e"
+            mark_incomplete services "Image scan cron jobs: the crontab could not be read (crontab -e)"
+        fi
+        return 0
+    fi
+    [[ -n "${text}" ]] || return 0
+
+    mapfile -t lines <<<"${text}"
+    n="${#lines[@]}"
+    for ((i = 0; i < n; i++)); do
+        next="${lines[i + 1]:-}"
+        if [[ "${lines[i]}" == "${marker}"* && "${next}" != "#"* && "${next}" == *"'${script}'"* ]]; then
+            removed=$((removed + 1))
+            i=$((i + 1))
+            continue
+        fi
+        keep+=("${lines[i]}")
+    done
+    [[ "${removed}" -gt 0 ]] || return 0
+
+    backup="${DS_BACKUP_DIR:-${HOME}/.deathstar-backups}/crontab.$(date +%Y%m%d-%H%M%S)-image-scan"
+    if ! mkdir -p "$(dirname "${backup}")" || ! (umask 077; printf '%s\n' "${text}" >"${backup}"); then
+        print_warning "⚠️ Could not save your crontab first, so the image scan cron jobs were left in place: crontab -e"
+        mark_incomplete services "Image scan cron jobs: the crontab could not be saved first (crontab -e)"
+        return 0
+    fi
+    if [[ "${#keep[@]}" -eq 0 ]]; then
+        crontab -r
+    else
+        printf '%s\n' "${keep[@]}" | crontab -
+    fi || {
+        print_warning "⚠️ Could not remove the image scan cron jobs: crontab -e"
+        mark_incomplete services "Image scan cron jobs: still in the crontab (crontab -e)"
+        return 0
+    }
+    print_success "✅ Removed the ${removed} image scan cron job(s) that setup added; ~/image-scan stays (the crontab before: ${backup})"
+}
+
 # Function to remove the internet-monitoring stack. Its compose project holds
 # the five security services next to Grafana and Prometheus, so
 # "docker compose down -v" removes all of them together with their volumes.
@@ -1646,9 +1721,11 @@ remove_monitoring_stack() {
 
     remove_service "${dir}" "Internet Monitoring (with ${SECURITY_SERVICES_TEXT})"
 
-    # The Suricata cron jobs run from that directory: only when it is really gone do they have no use
+    # The Suricata cron jobs run from that directory: only when it is really gone do they have no use.
+    # The image scan's jobs are only added with the monitoring stack, so they go with it too
     if [[ ! -e "${dir}" ]]; then
         remove_suricata_cron_jobs "${dir}"
+        remove_image_scan_cron_jobs
     fi
 
     # "down" errors are not shown above, so check that nothing of the project is left
@@ -1687,11 +1764,23 @@ cleanup_docker() {
     # nothing below touches it. A stopped one would be pruned with the other
     # stopped containers, so then only images, volumes and build cache are
     # cleaned: the agent's container, image, volumes and networks all remain.
+    # Images tagged as rollback copies (and Unbound's) are kept: with one of them
+    # present the steps of "docker system prune -a" run one by one around it.
     local fing_running
+    local -a rollback=()
+    mapfile -t rollback < <(ds_rollback_images || true)
     if fing_running=$(docker inspect --format '{{.State.Running}}' "${FING_CONTAINER}" 2>/dev/null) && [[ "${fing_running}" != "true" ]]; then
         print_warning "⚠️ ${FING_CONTAINER} is stopped - leaving stopped containers and networks alone so it stays in place"
-        if docker image prune -af 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
+        if ds_prune_unused_images 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
             print_success "✅ Cleaned up unused images, volumes and build cache"
+        else
+            print_warning "⚠️ Some Docker cleanup operations may have failed"
+            mark_incomplete infrastructure "Docker cleanup: a prune failed"
+        fi
+    elif [[ ${#rollback[@]} -gt 0 ]]; then
+        if docker container prune -f 2>/dev/null && docker network prune -f 2>/dev/null &&
+            ds_prune_unused_images 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
+            print_success "✅ Cleaned up unused Docker resources; rollback images kept"
         else
             print_warning "⚠️ Some Docker cleanup operations may have failed"
             mark_incomplete infrastructure "Docker cleanup: a prune failed"

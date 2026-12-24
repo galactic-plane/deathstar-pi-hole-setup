@@ -18,6 +18,9 @@
 #              Suricata upkeep         two cron jobs (rules 04:00, log rotation
 #                                      every 6 hours) and the rotation script; an
 #                                      existing setup of the user's wins
+#              Image CVE scan          the daily and weekly cron jobs of
+#                                      ~/image-scan/image_monitor.py, only where
+#                                      it is deployed; a job of the user's wins
 #              ModemManager            disabled (no modem), diagnostic tools
 #                                      installed (EEPROM stays check-only)
 #              Docker log defaults     merged into /etc/docker/daemon.json
@@ -1622,6 +1625,69 @@ ds_sys_suricata_upkeep() {
 }
 
 #===============================================================================
+# Image CVE scan: the cron jobs of bridge/image_monitor.py
+#===============================================================================
+# The monitor is deployed by hand (a reviewed copy to ~/image-scan, with Syft and Grype in its bin/).
+# Only then, and only with the monitoring stack and the Bridge's folder (its reports go there), are
+# its two jobs added. A job of the user's that already runs it wins.
+ds_sys_image_monitor_upkeep() {
+    local dir="${HOME}/image-scan" script entry new existing backup
+    script="${dir}/image_monitor.py"
+    if [[ ! -f "${script}" || ! -f "$(ds_monitoring_dir)/docker-compose.yml" || ! -d "${HOME}/network-dashboard" ]]; then
+        _dsh_info "Image CVE scan is not deployed here (${script}, the monitoring stack and the Bridge's folder) - no cron jobs for it"
+        return 0
+    fi
+    if [[ ! -x "${dir}/bin/syft" || ! -x "${dir}/bin/grype" ]]; then
+        _dsh_info "Image CVE scan needs syft and grype in ${dir}/bin - no cron jobs for it yet (docs/pi/README.md, Image CVE scan)"
+        return 0
+    fi
+    if ! command -v crontab >/dev/null 2>&1; then
+        _dsh_warn "cron is not installed, so the image CVE scan cannot be scheduled"
+        _dsh_fix "sudo apt install cron   (then re-run ./update.sh)"
+        _dsy_problem "Image CVE scan: the crontab command is missing (sudo apt install cron)"
+        return 1
+    fi
+    if [[ "${HOME}" == *[%\']* ]]; then
+        _dsh_warn "${HOME} contains a '%' or a quote, which cron cannot take in a command - add the image scan jobs by hand"
+        _dsy_problem "Image CVE scan: the home path cannot be written into a cron job"
+        return 1
+    fi
+    if ! DSY_CRONTAB_TEXT="$(_dsy_crontab_read)"; then
+        DSY_CRONTAB_TEXT=""
+        _dsh_warn "Could not read your crontab (crontab -l failed), so it was left alone and the image scan was not scheduled"
+        _dsh_fix "Look at what 'crontab -l' says, then re-run ./update.sh"
+        _dsy_problem "Image CVE scan: could not read the crontab, so nothing was changed"
+        return 1
+    fi
+    if _dsy_scheduled 'image_monitor\.py'; then
+        _dsh_ok "The image CVE scan is run by a cron job that already exists"
+        return 0
+    fi
+    if ! mkdir -p "${dir}/logs"; then
+        _dsh_warn "Could not create ${dir}/logs, so the image scan was not scheduled"
+        _dsy_problem "Image CVE scan: could not create its log folder"
+        return 1
+    fi
+
+    entry="nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${script}'"
+    new="# deathstar-pi-hole-setup: image CVE scan, daily (lib/system_hardening.sh)"$'\n'
+    new+="23 5 * * 1-6 ${entry} daily >>'${dir}/logs/cron.log' 2>&1"$'\n'
+    new+="# deathstar-pi-hole-setup: image CVE scan, weekly fresh SBOMs (lib/system_hardening.sh)"$'\n'
+    new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/cron.log' 2>&1"$'\n'
+    existing="${DSY_CRONTAB_TEXT}"
+    backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)"
+    if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${existing}" >"${backup}") && \
+       { [[ -z "${existing}" ]] && printf '%s' "${new}" || printf '%s\n%s' "${existing}" "${new}"; } | crontab - ; then
+        _dsh_ok "Scheduled the image CVE scan: daily Monday to Saturday 05:23, fresh SBOMs Sunday 05:43 (crontab saved as ${backup})"
+        return 0
+    fi
+    _dsh_warn "Could not write the image scan's cron jobs"
+    _dsh_fix "Add these lines with 'crontab -e': ${new//$'\n'/ | }"
+    _dsy_problem "Image CVE scan: could not write the crontab"
+    return 1
+}
+
+#===============================================================================
 # ModemManager and the diagnostic tools
 #===============================================================================
 # There is no modem. Disabled, not removed: undo is "systemctl enable --now".
@@ -2075,6 +2141,7 @@ ds_sys_apply_update() {
     ds_sys_modemmanager_disable || failed=$((failed + 1))
     ds_sys_diag_tools_install || failed=$((failed + 1))
     ds_sys_suricata_upkeep || failed=$((failed + 1))
+    ds_sys_image_monitor_upkeep || failed=$((failed + 1))
     if [[ "${failed}" -eq 0 && ${#DS_SYS_PROBLEMS[@]} -gt 0 ]]; then
         failed=1
     fi

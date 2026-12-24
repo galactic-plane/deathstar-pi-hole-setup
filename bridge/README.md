@@ -12,13 +12,22 @@ The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. T
 | `cleanup.py` | Cleanup on the Overview tab: a fixed list of things it can clear |
 | `model_idle.py` | Model idle tracking and unload |
 | `eye_cleanup.py` | The idle watchdog run by cron |
+| `image_monitor.py` | Image CVE scan and upstream checks; runs from `~/image-scan/`, not from here |
 | `restart.sh` | Restarts the Bridge |
 | `cast-volume.sh` | Sets the Office speaker's volume, run from cron |
 | `local_config.example.json` | Placeholders for `local_config.json` |
 
+## Look and layout
+
+A Fluent UI dark theme in vanilla JavaScript: pitch-black pages, cards and sign-in page over the starfield, red-bordered buttons that fill red on hover, a set of Death Star icons, a black-metal Death Star with a red beam in the header (its pulse stops with reduced motion), a Death Star favicon (`/favicon.svg`), and Reactor Core and The Eye in Sith red. The Overview has a DNS Health panel under *Where Queries Go*; the Security tab shows image CVEs as cards; the Versions tab has a *Local, cron & scanned images* card.
+
+## Image monitoring
+
+`image_monitor.py` reads Docker, scans each image with Syft and Grype and writes two reports into the Bridge folder, which the Versions and Security tabs read. Copy it to `~/image-scan/` with the two tools, checksum-verified, in `~/image-scan/bin/`; `./setup.sh` or `./update.sh` then schedule it (Monday to Saturday 05:23, Sunday 05:43). Its reports, SBOMs, database and binaries stay on the Pi. [Deploying it](../docs/pi/README.md#image-cve-monitoring).
+
 ## Cleanup
 
-`cleanup.py` answers `GET /api/cleanup` (sizes) and `POST /api/cleanup` (clear one category, or `all`; `"dry_run": true` changes nothing). It only runs its own fixed commands: request text never reaches a shell. Both calls use the same sign-in rules as every other API. Clean keeps Pi-hole's query history, recent Suricata archives (numbered or date-named) and live ssh and tmux socket folders; some categories need `sudo -n`: read [Cleanup](../docs/pi/README.md#cleanup) before using them. `tests/cleanup-tests.sh` covers it, and `tests/bridge-tests.sh` the Versions tab and announcement behaviour.
+`cleanup.py` answers `GET /api/cleanup` (sizes) and `POST /api/cleanup` (clear one category, or `all`; `"dry_run": true` changes nothing). It only runs its own fixed commands: request text never reaches a shell. Both calls use the same sign-in rules as every other API. Clean keeps Pi-hole's query history, recent Suricata archives (numbered or date-named), the version and image-scan reports and live ssh and tmux socket folders; some categories need `sudo -n`: read [Cleanup](../docs/pi/README.md#cleanup) before using them. `tests/cleanup-tests.sh` covers it, and `tests/bridge-tests.sh` the Versions tab, the image-monitoring rules and announcement behaviour.
 
 ## Deploying a change
 
@@ -28,6 +37,6 @@ There is no installer. Deploying is a reviewed copy of the changed files by hand
 
 The owner's LAN addresses and Cast device UUID are not in the source: `app.py` and `cast-volume.sh` read them from `local_config.json` beside themselves. Copy `local_config.example.json` to `local_config.json`, `chmod 600` it and replace every placeholder. **The real file stays on the Pi and is never committed** (`.gitignore` excludes it). What each key does: [Local configuration](../docs/pi/README.md#local-configuration-local_configjson).
 
-Passkey and session files, the backdoor token, CA and server keys, certificates, API keys and passwords, caches, activity state, logs, MP3s, model assets, `.bak` files and `local_config.json` stay on the Pi; `.gitignore` excludes everything in this folder but the files above and this README.
+Passkey and session files, the backdoor token, CA and server keys, certificates, API keys and passwords, caches, activity state, logs, MP3s, model assets, the image-scan reports, `.bak` files and `local_config.json` stay on the Pi; `.gitignore` excludes everything in this folder but the files above and this README.
 
 What the Bridge and its local AI do, how a change is deployed and rolled back by hand, and what `pi-audit.sh` checks: [docs/pi/README.md](../docs/pi/README.md#outside-this-repo-the-bridge-local-ai-tor-and-netscan).

@@ -385,12 +385,32 @@ t_has "a sudoers NOPASSWD tag is not read as a password" "${IN_OUT}" "FAILS=0"
 printf 'NOPASSWD: PASS%s=%s\n' 'WORD' 'abcdefgh1234' >"${T_TMP}/local-config/bridge/app.py"
 in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
 t_has "a literal password on a line with the tag still fails" "${IN_OUT}" "FAILS=1"
+# The Bridge's announcement tokens are checked against a regular expression whose name says "token"
+printf '_ANNOUNCE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")\n' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "an anchored regular expression under a token name is not read as a secret" "${IN_OUT}" "FAILS=0"
+printf 'ANNOUNCE_TOK%s_RE = re.compile("abcdefgh%s")\n' 'EN' '1234' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a literal value compiled under such a name still fails" "${IN_OUT}" "FAILS=1"
 IN_DIR="${T_TMP}"
+
+#-------------------------------------------------------------------------------
+t_section "The image monitor's generated state is never committed"
+#-------------------------------------------------------------------------------
+
+if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    for path in local_images_manifest.json image_scan_summary.json bridge/local_images_manifest.json \
+        image-scan/sbom/pihole-0123456789ab.json image-scan/db/6/vulnerability.db image-scan/bin/grype; do
+        t_ok "${path} is ignored" git -C "${T_ROOT}" check-ignore -q --no-index "${path}"
+    done
+    t_not "the monitor itself is tracked" git -C "${T_ROOT}" check-ignore -q --no-index bridge/image_monitor.py
+else
+    t_skip "the ignore rules" "not a git checkout"
+fi
 
 #-------------------------------------------------------------------------------
 t_section "Every Bridge script is checked, with jq or without it"
 #-------------------------------------------------------------------------------
-
 bridge_files=$(cd "${T_ROOT}" && find bridge -maxdepth 1 \( -name '*.py' -o -name '*.sh' \) | LC_ALL=C sort)
 listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^bridge/' | LC_ALL=C sort)
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)

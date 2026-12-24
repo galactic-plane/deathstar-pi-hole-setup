@@ -14,7 +14,9 @@
 #              Core and Eye tabs, The Eye's model files, the idle watchdog),
 #              the optional Tor SOCKS proxy (bound to localhost and the
 #              tailnet, client-only) and nightly network scan (scheduled and
-#              recent), the system hardening (persistent
+#              recent), the image CVE scan the Bridge shows (scheduled, recent,
+#              fixable critical/high and known-exploited CVEs, upstream drift;
+#              a missing or old scan is unknown), the system hardening (persistent
 #              journal, console autologin and NOPASSWD sudo, Raspberry Pi
 #              Connect, a stale firewall rule for port 3000, SSH X11
 #              forwarding, ModemManager), the disk encryption (on an
@@ -164,6 +166,11 @@ eye-assets/florence2-base/added_tokens.json"
 TOR_SOCKS_PORT=9050
 NETSCAN_DIR="${DS_AUDIT_NETSCAN_DIR:-${HOME}/netscan}"
 NETSCAN_MAX_AGE_DAYS=2
+# The image CVE monitor (bridge/image_monitor.py, deployed by hand to ~/image-scan). Its daily scan
+# writes its two reports into the Bridge's folder; older than the limit, or missing, means unknown.
+# The limit is the monitor's own (STALE_SECONDS)
+IMAGE_SCAN_DIR="${DS_AUDIT_IMAGE_SCAN_DIR:-${HOME}/image-scan}"
+IMAGE_SCAN_MAX_AGE_HOURS=48
 # A tailnet address: Tailscale's IPv4 range (CGNAT) or its IPv6 prefix
 TAILNET_ADDR_RE='^(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|\[?fd7a:115c:a1e[0]:)'
 # Tailnet devices that are switched off on purpose, comma separated, named as in the
@@ -620,9 +627,9 @@ Usage: pi-audit.sh [OPTIONS]
 Options:
   --security   Only the security services (Unbound, Suricata, ntopng,
                Alertmanager, ntfy), the Fing agent, the Bridge, the optional
-               local AI, Tor and network scan, the system hardening checks
-               (journal, autologin, Raspberry Pi Connect, firewall, SSH,
-               ModemManager) and the disk encryption
+               local AI, Tor and network scan, the image CVE scan, the system
+               hardening checks (journal, autologin, Raspberry Pi Connect,
+               firewall, SSH, ModemManager) and the disk encryption
   --no-color   Plain output (always plain when not run in a terminal)
   -h, --help   Show this help
 
@@ -1330,7 +1337,7 @@ check_pihole() {
 # not want it tracked. It is shown for information, on or off, and is never a
 # warning, a failure or a fix: nothing here re-enables it.
 check_pihole_details() {
-    local name="$1" state rc mtime now days today closed
+    local name="$1" state rc mtime now age today closed
     state=$(timeout 20 docker exec "${name}" pihole-FTL --config dns.blocking.active 2>/dev/null) || state=""
     state="${state//[[:space:]]/}"
     case "${state}" in
@@ -1346,12 +1353,13 @@ check_pihole_details() {
             mtime=$(timeout 20 docker exec "${name}" stat -c %Y "${PIHOLE_GRAVITY_DB}" 2>/dev/null) || mtime=""
             if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
                 now=$(date +%s)
-                days=$(((now - mtime) / 86400))
-                if ((days > GRAVITY_MAX_DAYS)); then
-                    warn "Pi-hole's gravity database is ${days} days old - Pi-hole rebuilds it weekly"
-                    fix "docker exec ${name} pihole -g"
+                age=$((now - mtime))
+                # Compared in seconds, so 10 days 23 hours is over a 10-day limit; exactly the limit passes
+                if ((age <= GRAVITY_MAX_DAYS * 86400)); then
+                    pass "Pi-hole's gravity database is $((age / 86400)) days old"
                 else
-                    pass "Pi-hole's gravity database is ${days} days old"
+                    warn "Pi-hole's gravity database is over the ${GRAVITY_MAX_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - Pi-hole rebuilds it weekly"
+                    fix "docker exec ${name} pihole -g"
                 fi
             else
                 note "Could not read the age of Pi-hole's gravity database"
@@ -1631,7 +1639,7 @@ check_suricata_log_sizes() {
 }
 
 check_suricata() {
-    local rules summary total high medium low mtime now days
+    local rules summary total high medium low mtime now age
     section "Suricata"
     check_container suricata "Suricata" || return 0
 
@@ -1642,12 +1650,13 @@ check_suricata() {
         mtime=$(timeout 20 docker exec "${C_NAME}" stat -c %Y "${SURICATA_RULES}" 2>/dev/null) || mtime=""
         if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
             now=$(date +%s)
-            days=$(((now - mtime) / 86400))
-            if ((days > SURICATA_RULES_MAX_DAYS)); then
-                warn "Suricata's rules are ${days} days old - nothing updates them unless suricata-update runs from cron"
-                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
+            age=$((now - mtime))
+            if ((age <= SURICATA_RULES_MAX_DAYS * 86400)); then
+                pass "Suricata's rules were updated $((age / 86400)) days ago"
             else
-                pass "Suricata's rules were updated ${days} days ago"
+                warn "Suricata's rules are over the ${SURICATA_RULES_MAX_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old"
+                note "Nothing updates them unless suricata-update runs from cron"
+                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
             fi
         fi
     else
@@ -2452,6 +2461,246 @@ check_netscan() {
 }
 
 #===============================================================================
+# Image CVE scan
+#===============================================================================
+# Reads the summary ($1) and the manifest ($2) the image monitor writes, judged at time $3, and
+# prints one record per line, fields separated by the unit separator. Read-only: nothing is run.
+image_scan_facts() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+SEP = "\x1f"
+
+
+def clean(value):
+    return " ".join(str(value).replace(SEP, " ").split())[:200]
+
+
+def out(*fields):
+    print(SEP.join(clean(f) for f in fields))
+
+
+def load(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return "missing", None
+    except Exception:
+        return "unreadable", None
+    return ("ok", data) if isinstance(data, dict) else ("unreadable", None)
+
+
+def age_of(data):
+    generated = data.get("generated_at")
+    return int(now - generated) if isinstance(generated, (int, float)) else ""
+
+
+def live(items):
+    return [i for i in items or [] if isinstance(i, dict) and i.get("role") in ("running", "cron")]
+
+
+now = float(sys.argv[3])
+
+state, scan = load(sys.argv[1])
+try:
+    records = []
+    if scan is not None:
+        records.append(("scan_age", age_of(scan)))
+        if scan.get("grype_db_updated") is not True:
+            records.append(("db_failed",))
+        images = live(scan.get("images"))
+        records.append(("scanned", len(images)))
+        for im in images:
+            name = im.get("name") or im.get("ref") or "?"
+            if im.get("error"):
+                records.append(("scan_error", name, im["error"]))
+            crit, high, kev = (int(im.get(k) or 0) for k in ("fixable_critical", "fixable_high", "kev"))
+            if crit or high or kev:
+                records.append(("cve", name, crit, high, kev))
+except Exception:
+    state, records = "unreadable", []
+out("summary", state)
+for record in records:
+    out(*record)
+
+state, manifest = load(sys.argv[2])
+try:
+    records = []
+    if manifest is not None:
+        records.append(("manifest_age", age_of(manifest)))
+        records.append(("listed", len(live(manifest.get("entries")))))
+        for entry in live(manifest.get("entries")):
+            name = entry.get("name") or entry.get("ref") or "?"
+            upstream = entry.get("upstream") or {}
+            # "local-rollback" on a running or cron image: it was never compared with upstream
+            if upstream.get("state") in ("drift", "repushed-unknown", "unknown", "local-rollback"):
+                records.append(("upstream", name, upstream["state"], upstream.get("detail") or ""))
+            for warning in entry.get("warnings") or []:
+                if "days old" in str(warning):
+                    records.append(("old_image", name, warning))
+        for browser in manifest.get("host_browsers") or []:
+            if browser.get("state") != "current":
+                records.append(("browser", browser.get("package"), browser.get("state"),
+                                browser.get("installed"), browser.get("upstream_latest") or "unknown"))
+except Exception:
+    state, records = "unreadable", []
+out("manifest", state)
+for record in records:
+    out(*record)
+PY
+}
+
+# The daily and weekly scans are the two cron jobs of the image monitor
+check_image_scan_schedule() {
+    local jobs daily weekly
+    load_crontab
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the image scan's schedule was not checked"
+        return 0
+    fi
+    jobs=$(grep 'image_monitor\.py' <<<"${CRONTAB_TEXT}" || true)
+    daily=$(grep -vE "image_monitor\.py['\"]?[[:space:]]+(weekly|manifest)" <<<"${jobs}" || true)
+    weekly=$(grep -E "image_monitor\.py['\"]?[[:space:]]+weekly" <<<"${jobs}" || true)
+    if [[ -n "${daily}" && -n "${weekly}" ]]; then
+        pass "The image scan runs daily and weekly from cron"
+        return 0
+    fi
+    if [[ -z "${daily}" ]]; then
+        warn "No daily image scan cron job (image_monitor.py daily)"
+        fix "Add it with crontab -e: 23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily (or run ./update.sh)"
+    fi
+    if [[ -z "${weekly}" ]]; then
+        warn "No weekly image scan cron job (image_monitor.py weekly, fresh SBOMs)"
+        fix "Add it with crontab -e: 43 5 * * 0 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py weekly (or run ./update.sh)"
+    fi
+}
+
+# The Bridge's image scan and local-images manifest, as its Security tab reads them: fixable
+# critical and high CVEs and known-exploited ones warn, and whatever could not be proven either way
+# (no scan, an old one, a failed one, upstream drift) warns as unknown, never as an all-clear
+check_image_scan() {
+    local summary="${BRIDGE_DIR}/image_scan_summary.json" manifest="${BRIDGE_DIR}/local_images_manifest.json"
+    local facts kind a b c d now limit age=""
+    local summary_state="" manifest_state="" scanned=0 findings=0 problems=0 drift=0
+    section "Image CVE scan (optional)"
+    load_crontab
+    if [[ ! -f "${IMAGE_SCAN_DIR}/image_monitor.py" && ! -e "${summary}" && ! -e "${manifest}" ]] &&
+        ! grep -q 'image_monitor\.py' <<<"${CRONTAB_TEXT}"; then
+        absent "Image CVE monitoring"
+        return 0
+    fi
+    check_image_scan_schedule
+    now=$(date +%s)
+    limit=$((IMAGE_SCAN_MAX_AGE_HOURS * 3600))
+    if ! have python3 || ! facts=$(image_scan_facts "${summary}" "${manifest}" "${now}" 2>/dev/null); then
+        warn "The image scan's reports could not be read (python3 is needed) - CVE state is unknown"
+        fix "sudo apt install python3"
+        return 0
+    fi
+
+    local rerun="/usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
+    while IFS=$'\x1f' read -r kind a b c d; do
+        case "${kind}" in
+            summary)
+                summary_state="${a}"
+                if [[ "${a}" == "missing" ]]; then
+                    warn "No image CVE scan on record (${summary}) - CVE state is unknown, not all-clear"
+                    fix "Run it now: ${rerun}"
+                elif [[ "${a}" != "ok" ]]; then
+                    warn "The image CVE scan summary cannot be read - CVE state is unknown"
+                    fix "Run it again: ${rerun}"
+                fi
+                ;;
+            scan_age) age="${a}" ;;
+            db_failed)
+                problems=$((problems + 1))
+                warn "Grype's vulnerability database was not updated by the last scan - newer CVEs are unknown"
+                fix "Check that the Pi reaches the internet, then: ${rerun}"
+                ;;
+            scanned) scanned="${a}" ;;
+            scan_error)
+                problems=$((problems + 1))
+                warn "${a}: the CVE scan failed - its state is unknown (${b})"
+                fix "See ${IMAGE_SCAN_DIR}/logs/cron.log, then run it again: ${rerun}"
+                ;;
+            cve)
+                findings=$((findings + 1))
+                warn "${a}: ${b} fixable critical, ${c} fixable high CVEs, ${d} known-exploited (KEV)"
+                fix "See the Bridge's Security tab; pull or rebuild ${a} once upstream has a fixed image"
+                ;;
+            manifest)
+                manifest_state="${a}"
+                if [[ "${a}" == "missing" ]]; then
+                    warn "The local-images manifest is missing - upstream state is unknown"
+                    fix "Run it now: ${rerun}"
+                elif [[ "${a}" != "ok" ]]; then
+                    warn "The local-images manifest cannot be read - upstream state is unknown"
+                    fix "Run it again: ${rerun}"
+                fi
+                ;;
+            manifest_age)
+                if [[ ! "${a}" =~ ^-?[0-9]+$ ]] || ((a > limit)); then
+                    drift=$((drift + 1))
+                    warn "The local-images manifest is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit - upstream state is unknown"
+                    fix "Run it now: ${rerun}"
+                fi
+                ;;
+            listed)
+                if [[ "${a}" -eq 0 ]]; then
+                    drift=$((drift + 1))
+                    warn "The local-images manifest lists no running or cron image - upstream state is unknown"
+                    fix "Check docker ps, then run it again: ${rerun}"
+                fi
+                ;;
+            upstream)
+                drift=$((drift + 1))
+                case "${b}" in
+                    repushed-unknown) warn "${a}: the same tag was re-pushed upstream - inspect before pulling (${c})" ;;
+                    drift) warn "${a}: a newer or re-pushed build is available upstream (${c})" ;;
+                    *) warn "${a}: upstream could not be checked - unknown (${c})" ;;
+                esac
+                fix "See the Bridge's Versions tab; update ${a} deliberately, not by pulling blind"
+                ;;
+            old_image)
+                drift=$((drift + 1))
+                warn "${a}: ${b}"
+                fix "Check whether upstream of ${a} has a newer image or is abandoned (Bridge Versions tab)"
+                ;;
+            browser)
+                drift=$((drift + 1))
+                if [[ "${b}" == "security-check-required" ]]; then
+                    warn "${a} ${c} (Mozilla latest ${d}): security check required"
+                else
+                    warn "${a} ${c}: whether it needs a security update is unknown"
+                fi
+                fix "sudo apt update && sudo apt upgrade, and check the browser's security advisories"
+                ;;
+            *) ;;
+        esac
+    done <<<"${facts}"
+
+    if [[ "${summary_state}" == "ok" ]]; then
+        if [[ ! "${age}" =~ ^-?[0-9]+$ ]]; then
+            warn "The image CVE scan does not say when it ran - CVE state is unknown"
+            fix "Run it again: ${rerun}"
+        elif ((age > limit)); then
+            warn "The last image CVE scan is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - CVE state is unknown, not all-clear"
+            fix "Run it now: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/cron.log)"
+        elif [[ "${scanned}" -eq 0 ]]; then
+            warn "The last image CVE scan covered no running or cron image (was Docker down?) - CVE state is unknown"
+            fix "Check docker ps, then run it again: ${rerun}"
+        elif ((findings == 0 && problems == 0)); then
+            pass "No fixable critical or high CVE and no known-exploited one in the ${scanned} running and cron images (scanned $(duration_text "$((age < 0 ? 0 : age))" || true) ago)"
+        fi
+    fi
+    if [[ "${manifest_state}" == "ok" && "${drift}" -eq 0 ]]; then
+        pass "The local-images manifest reports no upstream drift, repush, old image or browser to check"
+    fi
+}
+
+#===============================================================================
 # System hardening
 #===============================================================================
 # What setup.sh and update.sh set on the system itself, and the one thing they only
@@ -3250,7 +3499,7 @@ main() {
         USE_COLOR=true
     fi
     if [[ "${SECURITY_ONLY}" == "true" ]]; then
-        scope="security services, Fing agent, Bridge, local AI, Tor, network scan, system hardening and disk encryption"
+        scope="security services, Fing agent, Bridge, local AI, Tor, network scan, image CVE scan, system hardening and disk encryption"
     fi
     now=$(date '+%Y-%m-%d %H:%M:%S')
     printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
@@ -3269,6 +3518,7 @@ main() {
     check_local_ai
     check_tor
     check_netscan
+    check_image_scan
     check_system_hardening
     check_encryption
     if [[ "${SECURITY_ONLY}" != "true" ]]; then

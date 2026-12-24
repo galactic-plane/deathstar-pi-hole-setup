@@ -1057,6 +1057,7 @@ main_seq() {
         ds_monitoring_dir() { echo "${HOME}/internet-monitoring"; }
         ds_security_deploy() { echo "security services" >>"${T_TMP}/seq.steps"; }
         ds_sys_suricata_upkeep() { echo "suricata upkeep" >>"${T_TMP}/seq.steps"; }
+        ds_sys_image_monitor_upkeep() { echo "image scan upkeep" >>"${T_TMP}/seq.steps"; }
         ip() { :; }
         main
     ) >>"${OUT}" 2>&1 <<<"${answers}"
@@ -1083,6 +1084,7 @@ t_eq "control: the setup is complete" "$(get_current_state)" "COMPLETE"
 t_ok "control: the fact survived" state_has "PI5_PREV_TARGET=graphical.target"
 t_has "control: stack hardening ran" "$(<"${T_TMP}/seq.steps")" "stack hardening"
 t_has "control: the security services ran" "$(<"${T_TMP}/seq.steps")" "security services"
+t_has "control: the image scan jobs are offered to setup too" "$(<"${T_TMP}/seq.steps")" "image scan upkeep"
 t_ok "Tailscale is configured before ntfy is written" awk '/^tailscale$/ {ts=NR} /^security services$/ {security=NR} END {exit !(ts && security && ts < security)}' "${T_TMP}/seq.steps"
 t_ok "control: the firewall was enabled" ufw_ran enable
 t_has "control: Tailscale was set up" "$(seq_commands)" "sudo tailscale set"

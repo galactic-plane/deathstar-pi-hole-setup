@@ -2163,6 +2163,9 @@ install_security_stack() {
     # duplicated (lib/system_hardening.sh).
     # shellcheck disable=SC2310  # a failure is reported, not fatal
     ds_sys_suricata_upkeep || print_warning "Suricata's rule updates or log rotation need attention - see above"
+    # The image CVE scan's jobs, only where it was deployed by hand
+    # shellcheck disable=SC2310  # a failure is reported, not fatal
+    ds_sys_image_monitor_upkeep || print_warning "The image CVE scan could not be scheduled - see above"
 }
 
 #===============================================================================

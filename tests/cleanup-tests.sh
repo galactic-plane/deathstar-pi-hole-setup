@@ -6,9 +6,11 @@
 #              is not on the allowlist is refused, a dry run deletes nothing, and
 #              each category runs only its own commands and removes only its own
 #              files. Suricata keeps recent archives, numbered or date-named, and
-#              rotates without the netscan script, /tmp keeps live socket
-#              folders, Pi-hole keeps its query history, and the sizes shown count
-#              only what Clean removes.
+#              rotates without the netscan script (compressing only after a
+#              proven reopen, keeping any log it cannot compress), /tmp keeps
+#              live socket folders, Pi-hole keeps its query history, the Bridge's
+#              version and scan reports stay, and the sizes shown count only
+#              what Clean removes.
 #
 #              A copy of cleanup.py runs with HOME in a scratch directory and its
 #              command runner replaced by stand-ins, so no system command is run
@@ -41,8 +43,10 @@ cp "${T_ROOT}/bridge/cleanup.py" "${T_TMP}/bridge/cleanup.py"
 # The Python part prints "name<TAB>got<TAB>want" lines, checked below
 HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 python3 - "${T_TMP}/bridge" >"${T_TMP}/results" <<'PY'
 import datetime
+import gzip
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -66,7 +70,8 @@ assert cleanup.HOME.resolve() == home and cleanup.HERE == here
 
 FILES = [home / ".cache/pip/wheel", home / "netscan/nightly.log",
          here / "app.py.bak-1", here / "app.py.bak-2",
-         here / "app.log", here / "versions_cache.json"]
+         here / "app.log", here / "versions_cache.json",
+         here / "local_images_manifest.json", here / "image_scan_summary.json"]
 ALL_NAMES = [f.name for f in FILES]
 CHANGES = ("prune", " rm ", "apt-get clean", "truncate", "--vacuum", "-delete",
            "pihole -f", "suricata-log-rotate", 'echo " " >', 'mv "$f"', "reopen-log-files")
@@ -129,7 +134,7 @@ removed = {
     "user_cache": ("wheel",),
     "netscan": ("nightly.log",),
     "bridge_backups": ("app.py.bak-1",),
-    "bridge_cache": ("app.log", "versions_cache.json"),
+    "bridge_cache": ("app.log",),
 }
 for category in ids:
     seed()
@@ -146,7 +151,8 @@ for category in ids:
 seed()
 out = cleanup.clean("all")
 check("all runs every category in order", "|".join(r["id"] for r in out["results"]), "|".join(ids))
-check("all removes what the categories do", left(), "app.py.bak-2")
+check("all removes what the categories do", left(),
+      "app.py.bak-2|versions_cache.json|local_images_manifest.json|image_scan_summary.json")
 
 seed()
 cleanup._LOCK.acquire()
@@ -158,7 +164,8 @@ cleanup._LOCK.release()
 # Stand-ins for the two categories that keep something: their files are in the scratch directory, and the
 # shell scripts cleanup.py builds for the containers (or for sudo) run there
 def sh(script, args, cwd):
-    r = real_run(["sh", "-c", script] + args, cwd=str(cwd), capture_output=True, text=True)
+    env = dict(os.environ, PATH=os.pathsep.join(extra_path + [os.environ["PATH"]]))
+    r = real_run(["sh", "-c", script] + args, cwd=str(cwd), capture_output=True, text=True, env=env)
     return r.returncode == 0, r.stdout + r.stderr
 
 
@@ -169,18 +176,62 @@ def result(category, dry_run=False):
 logs = cleanup.SURICATA_DIR
 SURICATA = "internet-monitoring-suricata-1"
 reopened = []  # at each reopen: was the renamed eve.json still uncompressed?
+extra_path = []  # directories of stand-in tools for the shell scripts, searched first
+cleanup.time.sleep = lambda seconds: None
 
 
-def suricata_pi(running=True, script=True):
+def fake_tool(name, body):
+    d = here.parent / ("fake-" + name)
+    d.mkdir(exist_ok=True)
+    (d / name).write_text("#!/bin/sh\n%s\n" % body)
+    (d / name).chmod(0o755)
+    extra_path.append(str(d))
+
+
+def rotated_eve():
+    return [p for p in logs.glob("eve.json.*") if re.match(r"eve\.json\.\d{8}-\d{6}-\d+(\.gz)?$", p.name)]
+
+
+def uncompressed():
+    return sorted(p.read_text() for p in rotated_eve() if p.suffix != ".gz")
+
+
+def archived():
+    return sorted(gzip.decompress(p.read_bytes()).decode() for p in rotated_eve() if p.suffix == ".gz")
+
+
+def rotated_names():
+    return "|".join(sorted(re.sub(r"\d{8}-\d{6}", "STAMP", f.name) for f in logs.iterdir()))
+
+
+def fresh_logs():
+    for base in cleanup.SURICATA_BASES:
+        if any(logs.glob(base + ".????????-??????-*")) and not (logs / base).exists():
+            (logs / base).write_text("")
+
+
+def suricata_pi(running=True, script=True, reopen="ok"):
+    # reopen: "ok" makes fresh logs; "silent" answers without them, and the restart makes them;
+    # "fails" refuses both; "nofresh" restarts but still makes none
     def run(cmd, timeout=180):
         calls.append(" ".join(cmd))
         if cmd[:2] == ["docker", "inspect"]:
             return True, "true" if running else "false"
+        if cmd[:2] == ["docker", "restart"]:
+            if reopen == "fails":
+                return False, "cannot restart"
+            if reopen != "nofresh":
+                fresh_logs()
+            return True, ""
         if cmd[:3] == ["docker", "exec", SURICATA]:
             if not running:
                 return False, "container is not running"
             if cmd[3] == "suricatasc":
-                reopened.append((logs / "eve.json.1").is_file())
+                reopened.append(bool(uncompressed()))
+                if reopen == "fails":
+                    return False, "no socket"
+                if reopen == "ok":
+                    fresh_logs()
                 return True, ""
             return sh(cmd[5].replace("/var/log/suricata", str(logs)), cmd[6:], logs)
         if cmd[0] == "bash":
@@ -232,16 +283,50 @@ for running, where in ((True, "in the container"), (False, "on the host, contain
     out = result("suricata")
     if running:
         check("Suricata reopens its logs before the renamed one is compressed", reopened, [True])
-        check("which is compressed afterwards",
-              "%s %s" % ((logs / "eve.json.1").exists(), (logs / "eve.json.1.gz").exists()), "False True")
     check("without the netscan script suricata succeeds %s" % where, out["ok"], True)
-    check("the built-in rotation shifts and keeps the archives %s" % where, names(),
-          "eve.json.1.gz|eve.json.2.gz|eve.json.3.gz|fast.log.1.gz")
-    check("the archives moved up one %s" % where,
-          "|".join((logs / n).read_text() for n in ("eve.json.2.gz", "eve.json.3.gz")
-                   if (logs / n).exists()), "one|two")
+    check("the built-in rotation keeps the archives and adds a date-named one %s" % where, rotated_names(),
+          ("eve.json|" if running else "") + "eve.json.1.gz|eve.json.2.gz|eve.json.STAMP-0.gz|fast.log.1.gz")
+    check("the numbered archives are left as they were %s" % where,
+          "|".join((logs / n).read_text() for n in ("eve.json.1.gz", "eve.json.2.gz")), "one|two")
+    check("the new archive holds the rotated log %s" % where, archived(), ["current"])
     check("Suricata is told to reopen only when it runs (%s)" % where,
           any("reopen-log-files" in c for c in calls), running)
+
+# Suricata keeps writing into the renamed file until its logs are reopened: compressing before that
+# is proven would lose events, so it happens only once a fresh log exists again
+suricata_pi(script=False, reopen="silent")
+out = result("suricata")
+check("a reopen that makes no fresh log falls back to a restart", out["ok"], True)
+check("which restarts the container", any(c.startswith("docker restart") for c in calls), True)
+check("and then compresses", archived(), ["current"])
+
+for mode, what in (("fails", "a restart that fails"), ("nofresh", "a restart that makes no fresh log")):
+    suricata_pi(script=False, reopen=mode)
+    out = result("suricata")
+    check("%s is a failure" % what, out["ok"], False)
+    check("%s leaves the rotated log uncompressed and whole" % what, uncompressed(), ["current"])
+    check("%s compresses nothing" % what, archived(), [])
+
+# A compression that fails keeps the log it could not compress
+suricata_pi(script=False)
+fake_tool("gzip", "exit 1")
+out = result("suricata")
+extra_path.clear()
+check("a failed compression is a failure", out["ok"], False)
+check("the rotated log is left as it was", uncompressed(), ["current"])
+check("with no partial archive behind it", [p.name for p in logs.iterdir() if ".tmp" in p.name], [])
+
+# Two rotations in the same second: neither overwrites the other, nor a leftover uncompressed log
+suricata_pi(running=False, script=False)
+(logs / "eve.json.20261224-120000-0").write_text("left by a failed run")
+fake_tool("date", "echo 20261224-120000")
+first = result("suricata")
+(logs / "eve.json").write_text("second")
+second = result("suricata")
+extra_path.clear()
+check("both rotations succeed", [first["ok"], second["ok"]], [True, True])
+check("the leftover log is kept as it was", (logs / "eve.json.20261224-120000-0").read_text(), "left by a failed run")
+check("each rotation has its own archive", archived(), ["current", "second"])
 
 suricata_pi(script=False)
 for f in logs.iterdir():

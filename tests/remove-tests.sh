@@ -66,6 +66,8 @@ source <(cut_fn restore_rpi_connect)
 source <(cut_fn remove_suricata_cron_jobs)
 # shellcheck disable=SC1090
 source <(cut_fn remove_monitoring_stack)
+# shellcheck disable=SC1090
+source <(cut_fn remove_image_scan_cron_jobs)
 # What a removal records as unfinished
 REMOVAL_INCOMPLETE=()
 for fn in mark_incomplete category_incomplete print_incomplete project_leftovers remove_cleanup_file; do
@@ -426,7 +428,8 @@ sed '/^main "\$@"$/d' "${REMOVE}" >"${RM}/remove.sh"
 echo 'ensure_rich_available() { :; }' >"${RM}/lib/rich_installer.sh"
 printf '%s() { :; }\n' log_init log_cleanup log_performance_start log_performance_end >"${RM}/lib/log_handler.sh"
 echo 'load_deathstar_config() { :; }' >"${RM}/lib/config_loader.sh"
-cp "${T_PI}/lib/boot_unlock.sh" "${T_PI}/lib/stack_hardening.sh" "${RM}/lib/"
+cp "${T_PI}/lib/boot_unlock.sh" "${T_PI}/lib/stack_hardening.sh" "${T_PI}/lib/security_stack.sh" \
+    "${T_PI}/lib/stack_versions.sh" "${RM}/lib/"
 
 # pi_layout <encrypted|plain>: a Pi with setup's settings in cmdline.txt and config.txt, and setup's backups of
 # both from before it
@@ -504,6 +507,12 @@ full_removal() {
             case "$*" in
                 "ps -a --filter label=com.docker.compose.project=${LEFT_CONTAINERS_OF:-none} "*) echo "leftover-1" ;;
                 "volume ls -q --filter label=com.docker.compose.project=${LEFT_VOLUMES_OF:-none}") echo "leftover_data" ;;
+                "inspect --format {{.State.Running}} FingAgent") echo "${FING_RUNNING:-}" ;;
+                "images --format {{.Repository}}:{{.Tag}}")
+                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' jasonish/suricata:8.0.9-rollback pihole/pihole:2024.01.0 ;;
+                "images --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}")
+                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' "sha-r jasonish/suricata:8.0.9-rollback" "sha-p pihole/pihole:2024.01.0" ;;
+                "image inspect --format {{.Id}} jasonish/suricata:8.0.9-rollback") echo sha-r ;;
                 *) ;;
             esac
         }
@@ -1170,4 +1179,80 @@ t_has "a removal that works says so" "${out}" "ok: ✅ PADD removed from Pi-hole
 t_lacks "and leaves nothing" "${out}" "left=system"
 out="$(padd absent no)"
 t_lacks "no Pi-hole container, nothing left" "${out}" "left=system"
+
+#===============================================================================
+t_section "the image scan's cron jobs: only the two that setup added go"
+#===============================================================================
+IMG_HOME="${T_TMP}/img-home"
+mkdir -p "${IMG_HOME}/image-scan/bin" "${IMG_HOME}/network-dashboard" "${IMG_HOME}/internet-monitoring"
+: >"${IMG_HOME}/image-scan/image_monitor.py"
+: >"${IMG_HOME}/internet-monitoring/docker-compose.yml"
+install -m 755 /dev/null "${IMG_HOME}/image-scan/bin/syft"
+install -m 755 /dev/null "${IMG_HOME}/image-scan/bin/grype"
+# scan_removal: remove_image_scan_cron_jobs on the crontab as it is, with that home
+scan_removal() {
+    (
+        HOME="${IMG_HOME}"
+        remove_image_scan_cron_jobs
+    )
+}
+cron_reset
+echo '17 3 * * * /usr/bin/something' >"${CRON}"
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+t_eq "setup's two jobs are there" "$(grep -c 'image_monitor' "${CRON}")" 2
+echo "0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest" >>"${CRON}"
+cp "${CRON}" "${T_TMP}/cron.before"
+scan_removal
+t_eq "only the user's own lines are left" "$(<"${CRON}")" \
+    "17 3 * * * /usr/bin/something"$'\n'"0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest"
+t_ok "the crontab is saved first" cmp -s "${T_TMP}/cron.before" "${DS_BACKUP_DIR}"/crontab.*-image-scan
+t_has "and said" "$(<"${OUT}")" "Removed the 2 image scan cron job(s)"
+t_ok "the scan state stays" test -f "${IMG_HOME}/image-scan/image_monitor.py"
+cron_reset
+echo '17 3 * * * /usr/bin/something' >"${CRON}"
+scan_removal
+t_not "nothing of setup's: the crontab is not written" cron_written
+cron_reset
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+cp "${CRON}" "${T_TMP}/cron.before"
+: >"${T_TMP}/crontab.readfail"
+REMOVAL_INCOMPLETE=()
+scan_removal >/dev/null
+t_ok "an unreadable crontab is left as it was" cmp -s "${T_TMP}/cron.before" "${CRON}"
+t_has "and the user is told" "$(<"${OUT}")" "Could not read your crontab"
+
+cron_reset
+mkdir -p "${MON}"
+RS_REMOVES=yes
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+(
+    HOME="${IMG_HOME}"
+    remove_monitoring_stack >/dev/null 2>&1
+)
+t_not "they go with the monitoring stack" grep -q image_monitor "${CRON}"
+
+#===============================================================================
+t_section "Docker cleanup keeps the rollback images"
+#===============================================================================
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=true full_removal
+calls="$(grep '^docker ' "${CALLS}")"
+t_lacks "no prune of everything" "${calls}" "docker system prune"
+t_lacks "no blanket image prune" "${calls}" "docker image prune --all"
+t_lacks "the rollback image is not removed" "${calls}" "docker rmi jasonish/suricata:8.0.9-rollback"
+t_has "another unused image is" "${calls}" "docker rmi pihole/pihole:2024.01.0"
+for step in "container prune -f" "network prune -f" "volume prune -f" "builder prune -af"; do
+    t_has "the rest is cleaned: ${step}" "${calls}" "docker ${step}"
+done
+t_has "and it is said" "$(<"${T_TMP}/removal.out")" "Keeping the rollback image(s): jasonish/suricata:8.0.9-rollback"
+
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=false full_removal
+calls="$(grep '^docker ' "${CALLS}")"
+t_lacks "with Fing stopped, containers stay" "${calls}" "docker container prune"
+t_lacks "and the rollback image too" "${calls}" "docker rmi jasonish/suricata:8.0.9-rollback"
+
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=true DOCKER_FAIL='rmi *' full_removal
+incomplete "an unused image that stays" "Docker cleanup: a prune failed"
 t_finish

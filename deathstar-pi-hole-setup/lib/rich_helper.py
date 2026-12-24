@@ -222,7 +222,7 @@ This will completely remove all Death Star Pi components:
 • Pi 5 boot optimizations (if applicable)
 • PADD alias and customizations (if applicable)
 
-Left in place: the Death Star Bridge, the Fing agent and pi-audit.sh
+Left in place: the Death Star Bridge, the Fing agent, pi-audit.sh and ~/image-scan
 
 [bold red]⚠️  THIS ACTION CANNOT BE UNDONE! ⚠️[/bold red]"""
         

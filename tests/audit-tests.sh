@@ -1520,6 +1520,179 @@ t_has "an unreadable passkey store fails" "$(<"${T_TMP}/store")" "[FAIL] The Bri
 t_lacks "and is not passed" "$(<"${T_TMP}/store")" "[PASS] The Bridge has a passkey enrolled"
 
 #===============================================================================
+t_section "gravity and rule ages are compared to the second: exactly the limit passes, over it warns"
+#===============================================================================
+NOW_HELD=1800000000
+hold_clock() { date() { if [[ "$*" == "+%s" ]]; then echo "${NOW_HELD}"; else command date "$@"; fi; }; }
+# gravity_age <seconds>: check_pihole_details on a gravity database exactly that old
+gravity_age() {
+    reset
+    state docker.exec.test ""
+    state docker.exec.stat "$((NOW_HELD - $1))"
+    state docker.exec.date "2026-12-19"
+    state docker.exec.grep "0"
+    state docker.exec.pihole-FTL.dns.blocking.active "true"
+    hold_clock
+    run check_pihole_details pihole
+    unset -f date
+}
+gravity_age $((10 * 86400))
+t_has "gravity exactly at 10 days passes" "${OUT}" "[PASS] Pi-hole's gravity database is 10 days old"
+gravity_age $((10 * 86400 + 1))
+t_has "a second over warns" "${OUT}" "[WARN] Pi-hole's gravity database is over the 10-day limit: 10 days and 0 hours old"
+gravity_age $((11 * 86400 - 3600))
+t_has "10 days 23 hours is over a 10-day limit" "${OUT}" "[WARN] Pi-hole's gravity database is over the 10-day limit: 10 days and 23 hours old"
+
+# rules_age <seconds>: check_suricata on rules exactly that old
+rules_age() {
+    reset
+    CONTAINER_TABLE="internet-monitoring-suricata-1|internet-monitoring|suricata|running|Up 2 hours"
+    state docker.exec.sh "50000"
+    state docker.exec.stat "$((NOW_HELD - $1))"
+    hold_clock
+    run check_suricata
+    unset -f date
+}
+rules_age $((7 * 86400))
+t_has "rules exactly at 7 days pass" "${OUT}" "[PASS] Suricata's rules were updated 7 days ago"
+rules_age $((7 * 86400 + 1))
+t_has "a second over warns" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 0 hours old"
+rules_age $((8 * 86400 - 3600))
+t_has "7 days 23 hours is over a 7-day limit" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 23 hours old"
+
+#===============================================================================
+t_section "the image CVE scan (read from the monitor's files, as the Bridge does)"
+#===============================================================================
+# scan_pi: the monitor deployed, scheduled daily and weekly, with a fresh clean scan and manifest
+scan_pi() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    IMAGE_SCAN_DIR="${HOME}/image-scan"
+    put "${IMAGE_SCAN_DIR}/image_monitor.py" "# monitor"
+    state crontab "23 5 * * 1-6 nice -n 19 /usr/bin/python3 '${IMAGE_SCAN_DIR}/image_monitor.py' daily >>x 2>&1
+43 5 * * 0 nice -n 19 /usr/bin/python3 '${IMAGE_SCAN_DIR}/image_monitor.py' weekly >>x 2>&1"
+    write_summary 0 '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0},
+        {"name":"instrumentisto/nmap:latest","role":"cron","fixable_critical":0,"fixable_high":0,"kev":0},
+        {"name":"old:rollback","role":"rollback","fixable_critical":3,"fixable_high":4,"kev":1}'
+    write_manifest '{"name":"pihole","role":"running","upstream":{"state":"current"},"warnings":[]},
+        {"name":"old:rollback","role":"rollback","upstream":{"state":"local-rollback"},"warnings":[]}' '[]'
+}
+# write_summary <age in seconds> <image objects> [grype_db_updated]
+write_summary() {
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - $1)), \"grype_db_updated\": ${3:-true}, \"images\": [$2]}"
+}
+# write_manifest <entry objects> <host browser list>
+write_manifest() {
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, \"entries\": [$1], \"host_browsers\": $2}"
+}
+image_scan() {
+    hold_clock
+    run check_image_scan
+    unset -f date
+}
+
+reset
+BRIDGE_DIR="${HOME}/network-dashboard"
+IMAGE_SCAN_DIR="${HOME}/image-scan"
+image_scan
+t_has "absent monitoring is only noted" "${OUT}" "[INFO] Image CVE monitoring not found"
+counts "no image monitoring" 0 0 0
+
+if ! command -v python3 >/dev/null 2>&1; then
+    t_skip "the image scan's findings" "python3 is missing"
+else
+    scan_pi
+    image_scan
+    t_has "a fresh clean scan passes" "${OUT}" "[PASS] No fixable critical or high CVE and no known-exploited one in the 2 running and cron images"
+    t_has "and the manifest too" "${OUT}" "[PASS] The local-images manifest reports no upstream drift"
+    t_lacks "rollback images are not judged" "${OUT}" "old:rollback"
+    counts "a healthy image scan" 3 0 0
+
+    scan_pi
+    write_summary 3600 '{"name":"FingAgent","role":"running","fixable_critical":19,"fixable_high":348,"kev":1}'
+    image_scan
+    t_has "fixable findings warn per image" "${OUT}" "[WARN] FingAgent: 19 fixable critical, 348 fixable high CVEs, 1 known-exploited (KEV)"
+    t_lacks "and are not passed" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_summary 3600 '{"name":"redis","role":"running","fixable_critical":0,"fixable_high":0,"kev":2}'
+    image_scan
+    t_has "a known-exploited CVE with no fix still warns" "${OUT}" "[WARN] redis: 0 fixable critical, 0 fixable high CVEs, 2 known-exploited (KEV)"
+
+    scan_pi
+    write_summary $((48 * 3600)) '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a scan exactly 48 hours old passes" "${OUT}" "[PASS] No fixable critical"
+    write_summary $((48 * 3600 + 1)) '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a second over is unknown" "${OUT}" "[WARN] The last image CVE scan is over the 48-hour limit: 2 days and 0 hours old - CVE state is unknown, not all-clear"
+    t_lacks "a stale scan is never an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    rm -f "${BRIDGE_DIR}/image_scan_summary.json"
+    image_scan
+    t_has "a missing scan is unknown" "${OUT}" "[WARN] No image CVE scan on record"
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" '{"generated_at": '
+    image_scan
+    t_has "an unreadable scan is unknown" "${OUT}" "[WARN] The image CVE scan summary cannot be read - CVE state is unknown"
+
+    scan_pi
+    write_summary 60 ''
+    image_scan
+    t_has "a scan of no running image (Docker was down) is unknown" "${OUT}" "[WARN] The last image CVE scan covered no running or cron image"
+    t_lacks "not an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_summary 60 '{"name":"ntopng","role":"running","error":"syft failed: boom","fixable_critical":0,"fixable_high":0,"kev":0}' false
+    image_scan
+    t_has "a failed image scan warns" "${OUT}" "[WARN] ntopng: the CVE scan failed - its state is unknown (syft failed: boom)"
+    t_has "a failed database update warns" "${OUT}" "[WARN] Grype's vulnerability database was not updated by the last scan"
+    t_lacks "neither is an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_manifest '{"name":"suricata","role":"running","upstream":{"state":"repushed-unknown","detail":"same tag re-pushed"},"warnings":[]},
+        {"name":"ntopng","role":"running","upstream":{"state":"drift","detail":"ntop index is newer"},"warnings":[]},
+        {"name":"unbound","role":"running","upstream":{"state":"unknown","detail":"upstream check failed (URLError)"},"warnings":[]},
+        {"name":"speedtest","role":"running","upstream":{"state":"current"},"warnings":["digest-pinned image is 500 days old (>90): pinned does not mean current"]}' \
+        '[{"package":"firefox","installed":"162.0-1","upstream_latest":"162.0.2","state":"security-check-required"}]'
+    image_scan
+    t_has "a repush is unknown, to be inspected" "${OUT}" "[WARN] suricata: the same tag was re-pushed upstream - inspect before pulling"
+    t_has "drift warns" "${OUT}" "[WARN] ntopng: a newer or re-pushed build is available upstream (ntop index is newer)"
+    t_has "a failed upstream check is unknown" "${OUT}" "[WARN] unbound: upstream could not be checked - unknown"
+    t_has "an old pinned image warns" "${OUT}" "[WARN] speedtest: digest-pinned image is 500 days old"
+    t_has "a browser behind Mozilla needs a security check" "${OUT}" "[WARN] firefox 162.0-1 (Mozilla latest 162.0.2): security check required"
+    t_lacks "the manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
+    write_manifest '{"name":"ntopng","role":"running","upstream":{"state":"local-rollback","detail":"older local ntopng build without version labels"},"warnings":[]}' '[]'
+    image_scan
+    t_has "a running image never compared upstream is unknown" "${OUT}" "[WARN] ntopng: upstream could not be checked - unknown (older local ntopng build"
+
+    scan_pi
+    rm -f "${BRIDGE_DIR}/local_images_manifest.json"
+    image_scan
+    t_has "a missing manifest is unknown" "${OUT}" "[WARN] The local-images manifest is missing"
+    scan_pi
+    write_manifest '' '[]'
+    image_scan
+    t_has "an empty manifest (Docker was down) is unknown" "${OUT}" "[WARN] The local-images manifest lists no running or cron image"
+    t_lacks "not a clean manifest" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
+    state crontab "23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
+    image_scan
+    t_has "a missing weekly job warns" "${OUT}" "[WARN] No weekly image scan cron job"
+    t_lacks "the daily one is there" "${OUT}" "[WARN] No daily image scan"
+    state crontab ""
+    image_scan
+    t_has "and a missing daily job" "${OUT}" "[WARN] No daily image scan cron job"
+fi
+
+#===============================================================================
 t_section "disk encryption: an encrypted root as it should be"
 #===============================================================================
 FW="${DS_AUDIT_ROOT}/boot/firmware"
