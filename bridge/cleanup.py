@@ -2,7 +2,9 @@
 
 Allowlist only: category ids map to fixed functions here; no request
 text ever reaches a shell. Preserved by design: tagged Docker images
-(rollback pins), volumes, Pi-hole gravity/FTL databases and config,
+(rollback pins), volumes, Pi-hole gravity/FTL databases (including
+the last 24 hours of query history) and config, recent Suricata
+archives (28 rotations / 7 days),
 Bridge auth/CA/local config, model assets, current announce.mp3,
 newest Bridge backup per file, repo/manual backups.
 """
@@ -64,42 +66,185 @@ def _parse_bytes(s):
 # --- Suricata -------------------------------------------------------------
 SURICATA_DIR = HOME / "internet-monitoring" / "suricata" / "log"
 SURICATA_ROTATE = HOME / "netscan" / "suricata-log-rotate.sh"
+SURICATA_CONTAINER = "internet-monitoring-suricata-1"
+SURICATA_BASES = ("eve.json", "fast.log", "suricata.log", "stats.log")
+SURICATA_KEEP_ROTATIONS = 28  # 4 rotations/day = 7 days, as the rotate script
+SURICATA_KEEP_DAYS = 7
+_SURICATA_ARCHIVE_RE = re.compile(
+    r"^(?:eve\.json|fast\.log|suricata\.log|stats\.log)\.(\d+)\.gz$")
+# Same shift/move/gzip the tested rotate script runs inside the container.
+_SURICATA_ROTATE_SH = (
+    'for f in eve.json fast.log suricata.log stats.log; do '
+    '[ -f "$f" ] || continue; '
+    'rm -f "$f.28.gz"; '
+    'i=27; while [ $i -ge 1 ]; do '
+    '[ -f "$f.$i.gz" ] && mv "$f.$i.gz" "$f.$((i+1)).gz"; '
+    'i=$((i-1)); done; '
+    'mv "$f" "$f.1" && gzip -f "$f.1" || exit 1; done')
+
+
+def _container_running(name):
+    ok, out = _run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                   timeout=30)
+    return ok and out.strip() == "true"
+
+
+def _suricata_files():
+    if not SURICATA_DIR.exists():
+        return []
+    return [p for p in SURICATA_DIR.glob("*") if p.is_file()]
+
+
+def _suricata_archives():
+    return [p for p in _suricata_files() if _SURICATA_ARCHIVE_RE.match(p.name)]
+
+
+def _suricata_expired():
+    """Archives beyond retention: rotation >28 or older than 7 days.
+    Recent archives are never deleted by Clean (the old code deleted
+    every .gz on every run)."""
+    now = time.time()
+    expired = []
+    for p in _suricata_archives():
+        rotation = int(_SURICATA_ARCHIVE_RE.match(p.name).group(1))
+        try:
+            age_days = (now - p.stat().st_mtime) / 86400
+        except OSError:
+            continue
+        if rotation > SURICATA_KEEP_ROTATIONS or age_days > SURICATA_KEEP_DAYS:
+            expired.append(p)
+    return expired
 
 
 def _suricata_inv():
-    files = [p for p in SURICATA_DIR.glob("*") if p.is_file()] if SURICATA_DIR.exists() else []
-    return sum(_size(p) for p in files), len(files)
+    # Only the expired archives Clean will actually delete. Rotating the
+    # current logs also frees space, but the compressed copy stays, so
+    # counting the full current size would promise bytes Clean cannot
+    # free; that extra is reported as freed after the run, not promised.
+    expired = _suricata_expired()
+    return sum(_size(p) for p in expired), len(expired)
+
+
+def _suricata_total():
+    return sum(_size(p) for p in _suricata_files())
+
+
+def _suricata_rotate_fallback():
+    """Rotate current logs when the rotate script is absent (fresh
+    install / replica). Returns (ok, how-or-error). Never fails merely
+    because the script is missing."""
+    if _container_running(SURICATA_CONTAINER):
+        # Writer is live: rotate inside the container exactly like the
+        # rotate script, then tell Suricata to reopen fresh log files.
+        ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
+                        "cd /var/log/suricata || exit 1; " + _SURICATA_ROTATE_SH],
+                       timeout=180)
+        if not ok:
+            return False, out or "container log rotation failed"
+        ok, _out = _run(["docker", "exec", SURICATA_CONTAINER,
+                         "suricatasc", "-c", "reopen-log-files"], timeout=60)
+        if not ok:
+            _run(["docker", "restart", SURICATA_CONTAINER], timeout=120)
+        return True, "built-in fallback rotation"
+    # Container stopped/absent: nothing is writing, so rotating on the
+    # host is safe. Archives end up root-owned; the container runs its
+    # rotation as root, so later shifts/deletes still work.
+    if not any((SURICATA_DIR / b).is_file() for b in SURICATA_BASES):
+        return True, "no current Suricata logs to rotate"
+    ok, out = _run(["sudo", "-n", "sh", "-c",
+                    'cd "$1" || exit 1; ' + _SURICATA_ROTATE_SH,
+                    "sh", str(SURICATA_DIR)], timeout=180)
+    if not ok:
+        return False, out or "host log rotation failed"
+    return True, "built-in fallback rotation on host (container absent/stopped)"
 
 
 def _suricata_clean():
-    before, _ = _suricata_inv()
-    # Delete rotated archives inside the container (host dir is owned by
-    # the container user), then rotate+compress the current logs with the
-    # existing tested script so recent events survive compressed.
-    ok, out = _run(["docker", "exec", "internet-monitoring-suricata-1", "sh", "-c",
-                    "cd /var/log/suricata && rm -f ./*.gz"], timeout=60)
-    if not ok:
-        return False, out
-    ok, out = _run(["bash", str(SURICATA_ROTATE)], timeout=180)
-    after, _ = _suricata_inv()
-    return ok, "archives deleted; current logs rotated and compressed (%s)" % (out or "ok"), max(0, before - after)
+    if not SURICATA_DIR.exists():
+        return True, "Suricata log directory not present; nothing to clean", 0
+    before = _suricata_total()
+    expired = _suricata_expired()
+    if expired:
+        # Host dir is owned by the container user; delete inside the
+        # container, falling back to sudo on the host (exact allowlisted
+        # archive paths only) when the container is not there.
+        ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
+                        'cd /var/log/suricata && rm -f -- "$@"', "sh"]
+                       + [p.name for p in expired], timeout=60)
+        if not ok:
+            ok, out = _run(["sudo", "-n", "rm", "-f", "--"]
+                           + [str(p) for p in expired], timeout=60)
+        if not ok:
+            return (False,
+                    "could not delete expired Suricata archives: " + out,
+                    max(0, before - _suricata_total()))
+    if SURICATA_ROTATE.is_file() and _container_running(SURICATA_CONTAINER):
+        ok, out = _run(["bash", str(SURICATA_ROTATE)], timeout=180)
+        if not ok:
+            return (False, "Suricata rotate script failed: " + out,
+                    max(0, before - _suricata_total()))
+        how = "rotate script"
+    else:
+        # Script absent (or container down, when the script would only
+        # mask the failure): use the fallback instead of failing.
+        ok, how = _suricata_rotate_fallback()
+        if not ok:
+            return False, how, max(0, before - _suricata_total())
+    kept = len(_suricata_archives())
+    return (True,
+            "%d expired archive(s) deleted; %d recent archive(s) kept "
+            "(%d rotations / %d days); current logs rotated and "
+            "compressed via %s"
+            % (len(expired), kept, SURICATA_KEEP_ROTATIONS,
+               SURICATA_KEEP_DAYS, how),
+            max(0, before - _suricata_total()))
 
 
 # --- Pi-hole logs ---------------------------------------------------------
+# NEVER `pihole -f` here: upstream piholeLogFlush.sh truncates the log
+# files AND posts action/flush/logs, which drops the last 24 hours of
+# queries from FTL memory and from pihole-FTL.db. Cleanup must preserve
+# query history, so it truncates only the log files (the same files and
+# in-place method flush_log uses, as the pihole user) and never calls
+# the flush API. The separate Imperial Command "Flush Pi-hole logs"
+# admin action still runs pihole -f, with a confirm that says so.
+PIHOLE_LOG_FILES = tuple(
+    "/var/log/pihole/" + name + suffix
+    for name in ("pihole.log", "FTL.log", "webserver.log")
+    for suffix in ("", ".1"))
+
+
 def _pihole_inv():
+    # Every log file Clean truncates (incl. .1 rotations), nothing else:
+    # not the FTL/gravity databases, whose history is preserved.
     ok, out = _run(["docker", "exec", "pihole", "sh", "-c",
-                    "stat -c %s /var/log/pihole/pihole.log 2>/dev/null || echo 0"], timeout=30)
-    try:
-        return int(out.strip().splitlines()[-1]), 1
-    except Exception:
+                    'for f in "$@"; do if [ -f "$f" ]; then stat -c %s "$f"; fi; done',
+                    "sh"] + list(PIHOLE_LOG_FILES), timeout=30)
+    if not ok:
         return 0, 0
+    sizes = [int(x) for x in out.split() if x.isdigit()]
+    return sum(sizes), len(sizes)
 
 
 def _pihole_clean():
     before, _ = _pihole_inv()
-    ok, out = _run(["docker", "exec", "pihole", "pihole", "-f"], timeout=60)
+    ok, out = _run(["docker", "exec", "--user", "pihole", "pihole",
+                    "sh", "-c",
+                    'for f in "$@"; do [ -f "$f" ] || continue; '
+                    'echo " " > "$f" && chmod 640 "$f" || exit 1; done',
+                    "sh"] + list(PIHOLE_LOG_FILES), timeout=60)
+    if not ok:
+        _exists, inspect_out = _run(["docker", "inspect", "pihole"],
+                                    timeout=30)
+        if "no such" in inspect_out.lower():
+            return True, "Pi-hole container not present; nothing to clean", 0
+        return False, out or "Pi-hole log truncation failed", 0
     after, _ = _pihole_inv()
-    return ok, out or "recent query log flushed; long-term FTL database untouched", max(0, before - after)
+    return (True,
+            "Pi-hole log files truncated; query history preserved "
+            "(FTL database incl. last 24 hours and gravity untouched; "
+            "no pihole -f flush run)",
+            max(0, before - after))
 
 
 # --- Journal + rotated system logs ---------------------------------------
@@ -348,10 +493,10 @@ def _user_cache_clean():
 
 
 CATEGORIES = [
-    ("suricata", "Suricata logs", "Rotated archives deleted; current logs rotated + compressed", _suricata_inv, _suricata_clean),
+    ("suricata", "Suricata logs", "Deletes only archives beyond 28 rotations / 7 days (size shown); recent archives kept. Current logs also rotated + compressed, freeing extra space not counted in the size shown", _suricata_inv, _suricata_clean),
     ("docker", "Docker dangling images & build cache", "Untagged unused images, stopped containers, build cache. Tagged rollback pins and volumes kept", _docker_inv, _docker_clean),
     ("journal", "System journal & rotated logs", "Journal vacuumed to 50 MB; rotated /var/log archives deleted", _journal_inv, _journal_clean),
-    ("pihole_logs", "Pi-hole recent query log", "Flushes pihole.log only; gravity and long-term FTL database untouched", _pihole_inv, _pihole_clean),
+    ("pihole_logs", "Pi-hole log files", "Truncates pihole.log, FTL.log and webserver.log (+ .1 rotations) only; query history in the FTL database, including the last 24 hours, and gravity are untouched", _pihole_inv, _pihole_clean),
     ("apt_cache", "APT package cache", "Downloaded package cache cleared; package lists kept", _apt_inv, _apt_clean),
     ("tmp", "Temp files", "Items in /tmp older than 6 hours; system sockets/private dirs kept", _tmp_inv, _tmp_clean),
     ("user_cache", "User cache", "~/.cache contents (browser, pip); regenerates", _user_cache_inv, _user_cache_clean),
@@ -364,7 +509,8 @@ _BY_ID = {c[0]: c for c in CATEGORIES}
 
 EXCLUDED = [
     "Tagged Docker images (rollback pins) and all Docker volumes",
-    "Pi-hole gravity.db / gravity_old.db, pihole-FTL.db and config",
+    "Pi-hole gravity.db / gravity_old.db, pihole-FTL.db (incl. last-24h query history) and config",
+    "Recent Suricata archives (newest 28 rotations / 7 days)",
     "Bridge auth, CA/certs, local_config.json, model assets (Eye/Ollama), announce.mp3",
     "Newest Bridge backup per file; repo and manual backups",
     "Prometheus/Grafana/ntopng data, Fing data",

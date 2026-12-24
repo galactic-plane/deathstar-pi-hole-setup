@@ -536,7 +536,7 @@ return r;};})();
 
     <section class="card s12" id="cleanup">
       <h2>Cleanup &mdash; reclaim disk <b id="cleanup-total">&mdash;</b></h2>
-      <div class="admin-note">Sizes are live from the Pi. Each button asks first. Rollback images, volumes, Pi-hole databases/config, Bridge auth/certs/config, model assets and backups are never touched.</div>
+      <div class="admin-note">Sizes are live from the Pi. Each button asks first. Rollback images, volumes, Pi-hole databases/query history/config, recent Suricata archives (28 rotations / 7 days), Bridge auth/certs/config, model assets and backups are never touched.</div>
       <div id="cleanup-list"><div class="kv"><span>loading cleanup inventory&hellip;</span><b>&mdash;</b></div></div>
       <button class="cleanup-master" id="cleanup-all">CLEAN EVERYTHING</button>
       <button class="mini-btn" id="cleanup-refresh">Refresh sizes</button>
@@ -549,7 +549,7 @@ return r;};})();
       <div class="admin-groups">
         <div class="admin-group">
           <h3>Pi-hole</h3>
-          <button class="admin-btn danger" data-action="pihole_flush" data-label="Flush Pi-hole logs" data-confirm="Flush the Pi-hole log? This clears the recent query log. The long-term database is untouched.">Flush Pi-hole logs<small>clears the recent query log</small></button>
+          <button class="admin-btn danger" data-action="pihole_flush" data-label="Flush Pi-hole logs" data-confirm="Flush Pi-hole logs AND delete the last 24 hours of queries from the FTL database? Older query history and gravity remain. To reclaim disk without losing history, use Pi-hole log files in Cleanup above.">Flush Pi-hole logs<small>clears logs + last 24h queries</small></button>
           <button class="admin-btn" data-action="pihole_gravity" data-label="Update gravity">Update gravity<small>refresh blocklists &mdash; takes a few minutes</small></button>
           <button class="admin-btn" data-action="pihole_disable" data-label="Disable blocking">Disable blocking<small>ads stop being blocked until re-enabled</small></button>
           <button class="admin-btn" data-action="pihole_enable" data-label="Enable blocking">Enable blocking<small>turn ad blocking back on</small></button>
@@ -1709,7 +1709,7 @@ async function runCleanup(category){
   if(category === "all"){
     prompt = "Clean EVERYTHING (" + fmtBytes(cleanupData.total_bytes) + ")?\n\n" +
       cleanupData.categories.map(c => "• " + c.label + ": " + fmtBytes(c.bytes)).join("\n") +
-      "\n\nRollback images, volumes, Pi-hole databases/config, auth/certs/config, model assets and backups are kept.";
+      "\n\nRollback images, volumes, Pi-hole databases/query history/config, recent Suricata archives, auth/certs/config, model assets and backups are kept.";
   }else{
     const c = cleanupData.categories.find(x => x.id === category);
     if(!c) return;
