@@ -2238,7 +2238,7 @@ check_local_ai() {
 }
 
 check_tor() {
-    local enabled addrs addr scope="" file relay="" active instance
+    local enabled addrs addr scope="" file relay="" active
     section "Tor proxy (optional)"
     enabled=$(unit_enablement tor.service)
     addrs=$(listen_addrs "${TOR_SOCKS_PORT}")
@@ -2246,13 +2246,17 @@ check_tor() {
         absent "Tor"
         return 0
     fi
-    active=$(systemctl is-active tor.service 2>/dev/null) || true
-    instance=$(systemctl is-active tor@default.service 2>/dev/null) || true
-    if [[ "${instance}" == "active" || "${active}" == "active" ]]; then
+    # On Debian tor.service is only a wrapper that stays active; the daemon is tor@default
+    if systemctl cat tor@default.service >/dev/null 2>&1; then
+        active=$(systemctl is-active tor@default.service 2>/dev/null) || true
+    else
+        active=$(systemctl is-active tor.service 2>/dev/null) || true
+    fi
+    if [[ "${active}" == "active" ]]; then
         pass "Tor is active"
     else
-        warn "Tor is installed but not running"
-        fix "sudo systemctl enable --now tor"
+        warn "Tor is installed but not running (${active:-unknown})"
+        fix "sudo systemctl restart tor; systemctl status tor@default"
     fi
 
     if [[ -z "${addrs}" ]]; then
@@ -2283,7 +2287,7 @@ check_tor() {
     fi
     for file in "${AUDIT_ROOT}/etc/tor/torrc" "${AUDIT_ROOT}"/etc/tor/torrc.d/*; do
         if [[ -r "${file}" ]]; then
-            relay+=$(grep -iE '^[[:space:]]*((ORPort|DirPort)[[:space:]]+[^0[:space:]]|ExitRelay[[:space:]]+1)' "${file}" || true)
+            relay+=$(grep -iE '^[[:space:]]*((ORPort|DirPort)[[:space:]]+([^0[:space:]#]|0[^[:space:]#])|ExitRelay[[:space:]]+1)' "${file}" || true)
         fi
     done
     if [[ -z "${relay}" ]]; then

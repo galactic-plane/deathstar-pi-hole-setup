@@ -1284,6 +1284,7 @@ optional_live() {
 0 3 * * * ${NETSCAN_DIR}/nightly-scan.sh"
     state enabled.tor.service enabled
     state active.tor.service active
+    state unit.tor@default.service ""
     state active.tor@default.service active
     state ss.9050 "127.0.0.1:9050
 [::1]:9050
@@ -1345,12 +1346,25 @@ ${addr}"
     run check_tor
     t_has "Tor on ${addr} fails" "${OUT}" "[FAIL] Tor's SOCKS port 9050 is reachable beyond localhost and the tailnet: ${addr}"
 done
-for line in "ORPort 9001" "  dirport 9030" "ExitRelay 1"; do
+for line in "ORPort 9001" "  dirport 9030" "ExitRelay 1" "ORPort 0.0.0.0:9001" "DirPort 0.0.0.0:9030" "ORPort auto"; do
     optional_live
     put "${DS_AUDIT_ROOT}/etc/tor/torrc" "${line}"
     run check_tor
     t_has "a relay line fails: ${line}" "${OUT}" "[FAIL] Tor is configured as a relay"
 done
+optional_live
+put "${DS_AUDIT_ROOT}/etc/tor/torrc" "ORPort 0 # off"
+run check_tor
+t_has "ORPort 0 with a comment is client-only" "${OUT}" "[PASS] Tor is client-only"
+optional_live
+state active.tor@default.service failed
+run check_tor
+t_has "a failed daemon under an active wrapper warns" "${OUT}" "[WARN] Tor is installed but not running (failed)"
+t_lacks "and is not passed" "${OUT}" "[PASS] Tor is active"
+optional_live
+rm -f "${FAKE_STATE}/unit.tor@default.service" "${FAKE_STATE}/active.tor@default.service"
+run check_tor
+t_has "without a tor@default unit, tor.service is judged" "${OUT}" "[PASS] Tor is active"
 optional_live
 state active.tor.service inactive
 state active.tor@default.service inactive

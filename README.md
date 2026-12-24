@@ -760,7 +760,7 @@ It deliberately leaves in place:
 - **The local AI, Tor and netscan**: Ollama and its models, The Eye's model files, the idle watchdog's and netscan's cron lines, `~/netscan/` and Tor's configuration. Selected items can still take away what they use: `dnsutils` (the Bridge uses `dig`), the `docker` group (the Bridge asks Docker), and the monitoring stack's Suricata container
 - **The hardening**: the firewall rules, fail2ban, the SSH and sysctl settings, automatic updates, the persistent journal, Docker's log defaults and the disabled services (removing Docker completely deletes `/etc/docker`, those log defaults included). The summary prints a note saying so
 - **Tailscale** and anything you set up outside this repo
-- Git, curl, wget and python3-pip (it removes `vim`, `htop`, `iotop`, `unzip`, `net-tools` and `dnsutils` only when you enable that item)
+- Git, curl, wget and python3-pip (it removes `vim`, `htop`, `iotop`, `unzip`, `net-tools` and `dnsutils`, on trixie the `bind9-dnsutils` package, only when you enable that item)
 - Raspberry Pi Connect, unless setup is what installed it. With no record of your answer (say, after an earlier `cleanup_files` removed the state file), the `rpi_connect` item removes `rpi-connect-lite` whoever installed it
 
 ## Development and Maintenance

@@ -523,7 +523,14 @@ full_removal() {
             fi
             return 1
         }
-        pip3() { echo "pip3 $*" >>"${CALLS}"; }
+        pip3() {
+            echo "pip3 $*" >>"${CALLS}"
+            case "$1" in
+                uninstall) [[ -z "${PIP_REFUSES:-}" ]] ;;
+                show) [[ -n "${PIP_HAS_ANSIBLE:-}" ]] ;;
+                *) ;;
+            esac
+        }
         dpkg() {
             printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite
             [[ -z "${DPKG_EXTRA:-}" ]] || printf 'ii  %s  1.0  arm64  test\n' "${DPKG_EXTRA}"
@@ -991,4 +998,43 @@ incomplete "Raspberry Pi Connect that stays" "rpi-connect-lite could not be remo
 pi_layout plain
 RUN_MAIN=1 FAIL_SUDO='reboot' full_removal
 incomplete "a reboot that fails" "Reboot: sudo reboot failed"
+
+pi_layout plain
+RUN_MAIN=1 PIP_REFUSES=1 full_removal
+t_eq "pip refusing a Debian-packaged Ansible that apt then removes is no leftover" "${REMOVAL_RC}" 0
+pi_layout plain
+RUN_MAIN=1 PIP_HAS_ANSIBLE=1 full_removal
+incomplete "a pip installation of Ansible that stays" "Ansible: a pip installation is still there"
+
+pi_layout plain
+DPKG_EXTRA=bind9-dnsutils full_removal
+t_ok "dnsutils is removed by the package that provides it" grep -q '^sudo apt remove -y bind9-dnsutils$' "${CALLS}"
+
+# A real docker on PATH: bash remembers its path, also after apt-get has removed it
+DOCKER_BIN="${T_TMP}/docker-bin"
+mkdir -p "${DOCKER_BIN}"
+for tool in grep rm; do
+    ln -sf "$(command -v "${tool}")" "${DOCKER_BIN}/${tool}"
+done
+printf '#!/bin/sh\nexit 0\n' >"${DOCKER_BIN}/docker"
+chmod +x "${DOCKER_BIN}/docker"
+(
+    for fn in remove_docker_non_interactive unlock_safe_autoremove project_leftovers mark_incomplete; do
+        # shellcheck disable=SC1090
+        source <(cut_fn "${fn}")
+    done
+    unset -f docker
+    PATH="${DOCKER_BIN}"
+    REMOVAL_INCOMPLETE=()
+    ds_unlock_is_encrypted() { return 1; }
+    dpkg() { :; }
+    sudo() {
+        [[ "$1 $2" != "apt-get purge" ]] || rm -f "${DOCKER_BIN}/docker"
+    }
+    docker ps
+    remove_docker_non_interactive >/dev/null 2>&1
+    project_leftovers pi-hole >/dev/null
+    echo "rc=$? left=${#REMOVAL_INCOMPLETE[@]}"
+) >"${T_TMP}/docker-gone" 2>&1
+t_eq "a removed Docker is seen as gone, not as unreachable" "$(<"${T_TMP}/docker-gone")" "rc=0 left=0"
 t_finish

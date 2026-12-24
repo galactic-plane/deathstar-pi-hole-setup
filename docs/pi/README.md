@@ -277,7 +277,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Section | Checks |
 |---------|--------|
 | Local AI | Ollama: `ollama.service` active and enabled (else a warning), listening on localhost only (any other address is a **failure**; nothing listening is a warning), and the model `qwen3:4b-instruct-2507-q4_K_M` in its list, asked on `127.0.0.1:11434` (`/api/tags`). Missing Ollama is a warning only when the Bridge has Reactor Core. The Bridge's Reactor Core and Eye tabs, read from `index.html` and their modules on disk (a tab without its module, or a module without its tab, is a warning). The Eye's model files (a missing or empty one is named). The idle watchdog's `eye_cleanup.py` line in this user's crontab (a comment does not count; a crontab that cannot be read is a note) |
-| Tor proxy | Running (`tor` or `tor@default`); SOCKS port 9050 listening on localhost and tailnet addresses only (any other address, `0.0.0.0` or `::` included, is a **failure**); `torrc` configures no `ORPort`, `DirPort` or `ExitRelay 1` (a relay is a **failure**) |
+| Tor proxy | Running (`tor@default`, or `tor.service` where there is no such unit); SOCKS port 9050 listening on localhost and tailnet addresses only (any other address, `0.0.0.0` or `::` included, is a **failure**); `torrc` configures no `ORPort`, `DirPort` or `ExitRelay 1` (a relay is a **failure**) |
 | Network scan | `netscan/nightly-scan.sh` in this user's crontab (else a warning) and a `scans/scan-*.xml` in `~/netscan` (or `DS_AUDIT_NETSCAN_DIR`) no older than 2 days (none or older is a warning) |
 
 The crontab is the one of the user who runs the audit, so run it as the Bridge's user, not through `sudo` or from root's cron, when these checks matter.
@@ -471,7 +471,7 @@ On an **encrypted root** the second run is under the [unlock guard](#libboot_unl
 | `system_modifications` | `pi5_optimizations` | Reverts the boot configuration and GPU memory changes (Pi 5 only), restoring the original pre-setup backups. Restores the previous boot target if it was recorded; otherwise leaves the current target alone. On an encrypted root setup's old `cmdline.txt` and `config.txt` are **not** put back (they predate the encryption); only setup's own settings are taken out, after copying each file to `*.pre-remove`. It also removes the `padd` alias from `~/.bashrc` |
 | `system_modifications` | `padd` | Removes PADD from the Pi-hole container and the `padd` alias from `~/.bashrc` (`padd-simple` stays) |
 | `system_modifications` | `docker_group` | Removes your user from the `docker` group (log in again afterwards) |
-| `system_packages` | (category) | Removes `vim`, `htop`, `iotop`, `unzip`, `net-tools` and `dnsutils`; `git`, `curl`, `wget` and `python3-pip` are kept |
+| `system_packages` | (category) | Removes `vim`, `htop`, `iotop`, `unzip`, `net-tools` and `dnsutils` (on trixie the `bind9-dnsutils` package that provides it, so `dig` goes); `git`, `curl`, `wget` and `python3-pip` are kept |
 | `cleanup_files` | (category) | Removes the state files (`~/.deathstar_setup_state`, `~/.deathstar_config`), temporary files, internet-pi's `config.yml` and the `~/Repo` directory if it is empty. It deletes `docker-compose.yml` and `.env` only from stacks selected for removal; files in kept stacks survive |
 | `system_reboot` | (item) | Reboots 5 seconds after the removal, without asking (Ctrl+C cancels) |
 

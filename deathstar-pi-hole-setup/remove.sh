@@ -1143,6 +1143,9 @@ remove_docker_non_interactive() {
             mark_incomplete infrastructure "Docker: a Docker package is still installed (dpkg -l 'docker*' 'containerd*')"
         fi
 
+        # apt-get just took docker off the PATH; bash still remembers where it was
+        hash -r
+
         if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
             print_success "✅ Docker completely removed"
         else
@@ -1171,12 +1174,8 @@ remove_ansible_non_interactive() {
         # Remove Ansible collections
         [[ -d "${HOME}/.ansible" ]] && rm -rf "${HOME}/.ansible"
         
-        # Remove pip installations
-        if command -v pip3 >/dev/null 2>&1 &&
-            ! pip3 uninstall -y ansible ansible-core 2>/dev/null &&
-            ! pip3 uninstall --break-system-packages -y ansible ansible-core 2>/dev/null; then
-            mark_incomplete infrastructure "Ansible: pip3 could not uninstall it"
-        fi
+        # Remove pip installations (a Debian-packaged Ansible refuses this; apt removes that one below)
+        pip3 uninstall -y ansible ansible-core 2>/dev/null || pip3 uninstall --break-system-packages -y ansible ansible-core 2>/dev/null || true
         
         # Remove system packages
         sudo apt remove -y ansible ansible-core python3-resolvelib 2>/dev/null || true
@@ -1184,6 +1183,8 @@ remove_ansible_non_interactive() {
         packages=$(dpkg -l 2>/dev/null) || packages=""
         if grep -qE '^ii[[:space:]]+ansible(-core)?(:[a-z0-9]+)?[[:space:]]' <<<"${packages}"; then
             mark_incomplete infrastructure "Ansible: its system package is still installed (sudo apt remove ansible ansible-core)"
+        elif command -v pip3 >/dev/null 2>&1 && pip3 show ansible ansible-core >/dev/null 2>&1; then
+            mark_incomplete infrastructure "Ansible: a pip installation is still there (pip3 uninstall ansible ansible-core)"
         fi
     fi
 
@@ -1219,6 +1220,10 @@ remove_system_packages_non_interactive() {
         local dpkg_check
         dpkg_check=$(dpkg -l) || true
         if echo "${dpkg_check}" | grep -q "^ii.*${package}"; then
+            # On trixie "dnsutils" is only a name bind9-dnsutils provides: apt "removes" the name, keeps the package
+            if [[ "${package}" == "dnsutils" ]] && grep -qE '^ii[[:space:]]+bind9-dnsutils(:[a-z0-9]+)?[[:space:]]' <<<"${dpkg_check}"; then
+                package="bind9-dnsutils"
+            fi
             print_status "Removing ${package}..."
             if ! sudo apt remove -y "${package}" 2>/dev/null; then
                 print_warning "⚠️ Could not remove ${package}"
@@ -2182,10 +2187,10 @@ finish_removal() {
 
 safe_reboot() {
     ds_unlock_update_verify || exit 1
-    if ! sudo reboot; then
+    sudo reboot || {
         print_error "Could not reboot"
         mark_incomplete reboot "Reboot: sudo reboot failed"
-    fi
+    }
 }
 
 # Main removal function
