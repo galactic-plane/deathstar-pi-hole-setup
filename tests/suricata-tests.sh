@@ -675,6 +675,18 @@ t_ok "the newest of an earlier day is kept" test -e "${ROT_DIR}/log/eve.json.202
 t_not "the day's first rotation goes before the later ones" test -e "${ROT_DIR}/log/eve.json.20200101.gz"
 t_not "as does the second" test -e "${ROT_DIR}/log/eve.json.20200101-063000.gz"
 
+# KEEP=1 and several rotations in a day: pruning frees the date-only name, which sorts as the day's oldest,
+# so a later run must not take it again
+rotate_env
+rm -f "${ROT_DIR}"/log/*.gz
+for round in first second third fourth; do
+    echo "${round}" >"${ROT_DIR}/log/eve.json"
+    DS_SURICATA_KEEP=1 rotate
+    t_eq "KEEP=1, the ${round} rotation of a day leaves one archive, holding that log" \
+        "$(archives eve.json): $(gzip -dc "${ROT_DIR}"/log/eve.json.[0-9]*.gz 2>/dev/null)" "1: ${round}"
+    sleep 1
+done
+
 rotate_env
 export ROT_PRELUDE='gzip() { case "$*" in *eve.json*) return 1 ;; esac; command gzip "$@"; }'
 rotate

@@ -1973,7 +1973,6 @@ check_bridge_login() {
 # and this audit changes nothing.
 check_bridge_cleanup() {
     local module=false route=false card=false
-    local -a dated
     [[ -f "${BRIDGE_DIR}/cleanup.py" ]] && module=true
     grep -q '"/api/cleanup"' "${BRIDGE_DIR}/app.py" 2>/dev/null && route=true
     grep -q 'id="cleanup"' "${BRIDGE_DIR}/index.html" 2>/dev/null && card=true
@@ -1988,13 +1987,6 @@ check_bridge_cleanup() {
             fix "Restore app.py, index.html and cleanup.py together from the repository's bridge/ folder or your backup"
             ;;
     esac
-    # Its Suricata button reads the number before .gz as a rotation number, but this repository's
-    # rotate-suricata-logs.sh puts the date there, so a date-only archive always looks expired
-    dated=("${HOME}/internet-monitoring/suricata/log/"*.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].gz)
-    if [[ -e "${dated[0]:-}" ]] && grep -qF '\.(\d+)\.gz$' "${BRIDGE_DIR}/cleanup.py" 2>/dev/null; then
-        warn "Cleanup's Suricata button would delete ${#dated[@]} date-named Suricata archive(s), recent ones included: it reads the date as a rotation number"
-        fix "Do not use that button (or CLEAN EVERYTHING) on this Pi (docs/pi/README.md, Cleanup)"
-    fi
 }
 
 check_bridge() {
@@ -2423,7 +2415,7 @@ check_tor() {
 }
 
 check_netscan() {
-    local scan newest=0 mtime days
+    local scan newest=0 mtime
     section "Network scan (optional)"
     load_crontab
     if [[ ! -d "${NETSCAN_DIR}" ]] && ! grep -q 'netscan/' <<<"${CRONTAB_TEXT}"; then
@@ -2449,11 +2441,11 @@ check_netscan() {
     else
         local age
         age=$(($(date +%s || true) - newest))
-        days=$((age / 86400))
-        if ((days <= NETSCAN_MAX_AGE_DAYS)); then
+        # Compared in seconds, so 2 days 23 hours is over a 2-day limit; exactly the limit passes
+        if ((age <= NETSCAN_MAX_AGE_DAYS * 86400)); then
             pass "The last network scan is recent ($(duration_text "${age}" || true) old)"
         else
-            warn "The last network scan is ${days} days old"
+            warn "The last network scan is over the ${NETSCAN_MAX_AGE_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old"
             fix "Run it by hand to see why: ${NETSCAN_DIR}/nightly-scan.sh"
         fi
     fi

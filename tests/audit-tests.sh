@@ -1376,7 +1376,21 @@ t_has "and its bind is not claimed" "${OUT}" "[WARN] Nothing listens on Tor's SO
 optional_live
 touch -d "5 days ago" "${NETSCAN_DIR}/scans/scan-20260101.xml"
 run check_netscan
-t_has "an old scan warns" "${OUT}" "[WARN] The last network scan is 5 days old"
+t_has "an old scan warns" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 5 days and 0 hours old"
+# scan_age <seconds>: check_netscan on a scan exactly that old, with the clock held still
+scan_age() {
+    optional_live
+    touch -d "@$((1800000000 - $1))" "${NETSCAN_DIR}/scans/scan-20260101.xml"
+    date() { if [[ "$*" == "+%s" ]]; then echo 1800000000; else command date "$@"; fi; }
+    run check_netscan
+    unset -f date
+}
+scan_age $((2 * 86400))
+t_has "a scan exactly at the 2-day limit passes" "${OUT}" "[PASS] The last network scan is recent (2 days old)"
+scan_age $((2 * 86400 + 1))
+t_has "a second over the limit warns" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 2 days and 0 hours old"
+scan_age $((3 * 86400 - 3600))
+t_has "2 days 23 hours is over a 2-day limit" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 2 days and 23 hours old"
 optional_live
 rm -f "${NETSCAN_DIR}"/scans/*
 state crontab "17 3 * * * /usr/bin/something"
@@ -1489,15 +1503,11 @@ t_has "a missing module warns" "${OUT}" "[WARN] The Bridge's Cleanup is incomple
 
 cleanup_bridge
 suricata_logs="${HOME}/internet-monitoring/suricata/log"
-put "${suricata_logs}/eve.json.1.gz" "numbered"
-run check_bridge_cleanup
-t_lacks "numbered archives, and no netscan script, do not warn" "${OUT}" "[WARN]"
 put "${suricata_logs}/eve.json.20261224.gz" "date-named, as rotate-suricata-logs.sh writes"
+put "${suricata_logs}/eve.json.20261224-063000.gz" "date-named with a time"
 run check_bridge_cleanup
-t_has "date-named archives the Suricata button would delete warn" "${OUT}" "[WARN] Cleanup's Suricata button would delete 1 date-named Suricata archive(s)"
-sed -i 's/(\\d+)\\\.gz\$/(\\d{1,2})\\.gz$/' "${BRIDGE_DIR}/cleanup.py"
-run check_bridge_cleanup
-t_lacks "a Cleanup that only takes rotation numbers does not" "${OUT}" "[WARN]"
+t_lacks "date-named archives do not warn: Cleanup reads them as dates" "${OUT}" "[WARN]"
+counts "Cleanup with date-named archives" 1 0 0
 
 # An unreadable passkey store answers like an enrolled, closed Bridge
 (

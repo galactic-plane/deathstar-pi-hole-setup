@@ -126,7 +126,7 @@ Each script documentation includes:
 | Pi | 5 main + 10 lib | ~20,400 lines | [Detailed docs](pi/README.md) |
 | **Total** | **20 components** | **~25,500 lines** | |
 
-Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The Bridge source in `bridge/` and the unit tests in `tests/` (thirteen suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
+Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The Bridge source in `bridge/` and the unit tests in `tests/` (fourteen suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
 
 ---
 

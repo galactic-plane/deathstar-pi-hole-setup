@@ -463,7 +463,7 @@ full_removal() {
     (
         cd "${T_TMP}/rm-cwd" || exit 1
         export HOME="${home}" DS_CONFIG_DIR="${home}" DS_INTERNET_PI_DIR="${home}/internet-pi" DS_STATE_FILE="${home}/state"
-        export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}"
+        export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}" DS_ANSIBLE_LINK_DIR="${PI}/usr/local/bin"
         [[ -z "${STATE_IN_HOME:-}" ]] || export DS_STATE_FILE="${home}/.deathstar_setup_state"
         if [[ -n "${PREV_TARGET-multi-user.target}" ]]; then
             printf 'PI5_PREV_TARGET=%s\n' "${PREV_TARGET-multi-user.target}" >"${DS_STATE_FILE}"
@@ -986,6 +986,38 @@ incomplete "a prune that fails" "Docker cleanup: a prune failed"
 pi_layout plain
 RUN_MAIN=1 NO_ANSIBLE=1 full_removal
 incomplete "Ansible files with no ansible command" "rm-home/.ansible is still there"
+
+# setup's links dangle once the virtual environment is gone, and then command -v finds no ansible
+ansible_links() {
+    local name
+    mkdir -p "${PI}/usr/local/bin"
+    for name in ansible ansible-playbook ansible-galaxy; do
+        ln -s "${T_TMP}/no-venv/bin/${name}" "${PI}/usr/local/bin/${name}"
+    done
+}
+links_left() { compgen -G "${PI}/usr/local/bin/ansible*" | wc -l | tr -d ' '; }
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 NO_ANSIBLE=1 full_removal
+t_eq "dangling Ansible links are removed with no ansible command" "$(links_left)" 0
+t_lacks "and none is reported" "$(<"${T_TMP}/removal.out")" "is still there (sudo rm "
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 full_removal
+t_eq "with an ansible command the links go too" "$(links_left) ${REMOVAL_RC}" "0 0"
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 FAIL_SUDO="rm -f ${PI}/usr/local/bin/*" full_removal
+incomplete "an Ansible link that stays" "Ansible: ${PI}/usr/local/bin/ansible-playbook is still there (sudo rm"
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 NO_ANSIBLE=1 FAIL_SUDO="rm -f ${PI}/usr/local/bin/*" full_removal
+t_has "a dangling link that stays is reported with no ansible command" "$(<"${T_TMP}/removal.out")" \
+    "Ansible: ${PI}/usr/local/bin/ansible is still there (sudo rm"
 
 pi_layout plain
 RUN_MAIN=1 FAIL_SUDO='gpasswd *' full_removal

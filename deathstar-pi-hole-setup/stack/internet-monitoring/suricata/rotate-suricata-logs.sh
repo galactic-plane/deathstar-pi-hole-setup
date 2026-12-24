@@ -81,9 +81,14 @@ status=0
 for log in "$@"; do
     [ -s "$log" ] || continue
     suffix="$stamp"
-    if [ -e "$log.$suffix" ] || [ -e "$log.$suffix.gz" ]; then
-        suffix=$(date +%Y%m%d-%H%M%S)
-    fi
+    # The date-only name is the day's first, so it sorts as the oldest of that day: once any archive of
+    # today exists (the date-only one may already be pruned), the time goes into the name
+    for old in "$log.$stamp" "$log.$stamp.gz" "$log.$stamp"-*; do
+        if [ -e "$old" ]; then
+            suffix=$(date +%Y%m%d-%H%M%S)
+            break
+        fi
+    done
     if mv "$log" "$log.$suffix"; then
         moved="$moved $log.$suffix"
     else

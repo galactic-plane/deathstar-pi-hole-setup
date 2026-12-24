@@ -1170,6 +1170,8 @@ remove_docker_non_interactive() {
 
 remove_ansible_non_interactive() {
     local venv_dir="${HOME}/.local/venv-ansible" before=${#REMOVAL_INCOMPLETE[@]} leftover packages ran=false
+    local link_dir="${DS_ANSIBLE_LINK_DIR:-/usr/local/bin}" link
+    local -a links=()
     if command -v ansible >/dev/null 2>&1; then
         print_status "🗑️ Removing Ansible..."
         ran=true
@@ -1180,10 +1182,6 @@ remove_ansible_non_interactive() {
             rm -rf "${venv_dir}"
             print_success "✅ Ansible virtual environment removed"
         fi
-        
-        # Remove symlinks
-        sudo rm -f /usr/local/bin/ansible /usr/local/bin/ansible-playbook /usr/local/bin/ansible-galaxy 2>/dev/null ||
-            mark_incomplete infrastructure "Ansible: its links in /usr/local/bin could not be removed"
         
         # Remove Ansible collections
         [[ -d "${HOME}/.ansible" ]] && rm -rf "${HOME}/.ansible"
@@ -1200,6 +1198,21 @@ remove_ansible_non_interactive() {
         elif command -v pip3 >/dev/null 2>&1 && pip3 show ansible ansible-core >/dev/null 2>&1; then
             mark_incomplete infrastructure "Ansible: a pip installation is still there (pip3 uninstall ansible ansible-core)"
         fi
+    fi
+
+    # setup's links outlive the command: once the virtual environment is gone they dangle and command -v no
+    # longer finds them, so they are looked for on every run
+    for link in "${link_dir}/ansible" "${link_dir}/ansible-playbook" "${link_dir}/ansible-galaxy"; do
+        [[ -L "${link}" || -e "${link}" ]] && links+=("${link}")
+    done
+    if [[ ${#links[@]} -gt 0 ]]; then
+        ran=true
+        sudo rm -f "${links[@]}" 2>/dev/null || true
+        for link in "${links[@]}"; do
+            if [[ -L "${link}" || -e "${link}" ]]; then
+                mark_incomplete infrastructure "Ansible: ${link} is still there (sudo rm ${link})"
+            fi
+        done
     fi
 
     for leftover in "${venv_dir}" "${HOME}/.ansible"; do

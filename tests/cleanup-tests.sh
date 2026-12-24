@@ -5,9 +5,10 @@
 # Description: Tests of bridge/cleanup.py, the Bridge's Cleanup: a category that
 #              is not on the allowlist is refused, a dry run deletes nothing, and
 #              each category runs only its own commands and removes only its own
-#              files. Suricata keeps recent archives and rotates without the
-#              netscan script, Pi-hole keeps its query history, and the sizes
-#              shown count only what Clean removes.
+#              files. Suricata keeps recent archives, numbered or date-named, and
+#              rotates without the netscan script, /tmp keeps live socket
+#              folders, Pi-hole keeps its query history, and the sizes shown count
+#              only what Clean removes.
 #
 #              A copy of cleanup.py runs with HOME in a scratch directory and its
 #              command runner replaced by stand-ins, so no system command is run
@@ -39,8 +40,10 @@ cp "${T_ROOT}/bridge/cleanup.py" "${T_TMP}/bridge/cleanup.py"
 
 # The Python part prints "name<TAB>got<TAB>want" lines, checked below
 HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 python3 - "${T_TMP}/bridge" >"${T_TMP}/results" <<'PY'
+import datetime
 import os
 import pathlib
+import socket
 import subprocess
 import sys
 
@@ -165,6 +168,7 @@ def result(category, dry_run=False):
 
 logs = cleanup.SURICATA_DIR
 SURICATA = "internet-monitoring-suricata-1"
+reopened = []  # at each reopen: was the renamed eve.json still uncompressed?
 
 
 def suricata_pi(running=True, script=True):
@@ -176,6 +180,7 @@ def suricata_pi(running=True, script=True):
             if not running:
                 return False, "container is not running"
             if cmd[3] == "suricatasc":
+                reopened.append((logs / "eve.json.1").is_file())
                 return True, ""
             return sh(cmd[5].replace("/var/log/suricata", str(logs)), cmd[6:], logs)
         if cmd[0] == "bash":
@@ -223,7 +228,12 @@ check("the netscan script rotates when it is there",
 
 for running, where in ((True, "in the container"), (False, "on the host, container stopped")):
     suricata_pi(running=running, script=False)
+    reopened.clear()
     out = result("suricata")
+    if running:
+        check("Suricata reopens its logs before the renamed one is compressed", reopened, [True])
+        check("which is compressed afterwards",
+              "%s %s" % ((logs / "eve.json.1").exists(), (logs / "eve.json.1.gz").exists()), "False True")
     check("without the netscan script suricata succeeds %s" % where, out["ok"], True)
     check("the built-in rotation shifts and keeps the archives %s" % where, names(),
           "eve.json.1.gz|eve.json.2.gz|eve.json.3.gz|fast.log.1.gz")
@@ -238,6 +248,49 @@ for f in logs.iterdir():
     f.unlink()
 logs.rmdir()
 check("no Suricata log directory is not a failure", result("suricata")["ok"], True)
+
+# Date-named archives, as this repository's rotate-suricata-logs.sh writes them
+NOW = datetime.datetime.now(datetime.timezone.utc)
+
+
+def stamp(hours_ago, fmt="%Y%m%d-%H%M%S"):
+    return (NOW - datetime.timedelta(hours=hours_ago)).strftime(fmt)
+
+
+suricata_pi()
+for f in logs.iterdir():
+    f.unlink()
+timed = ["eve.json.%s.gz" % stamp(5 * i) for i in range(1, 31)]  # 30 in a little over six days
+today = "fast.log.%s.gz" % stamp(0, "%Y%m%d")
+for name in timed + [today, "fast.log.%s.gz" % stamp(8 * 24, "%Y%m%d"), "fast.log.%s.gz" % stamp(30 * 24)]:
+    (logs / name).write_text("x")
+check("suricata counts the date-named archives past retention", cleanup._suricata_inv()[1], 4)
+result("suricata")
+check("the newest 28 of a log under 7 days old stay, today's date-named one too", names(),
+      "|".join(sorted(timed[:28] + [today])))
+
+# /tmp stands in as a scratch directory: ssh, tmux and socket folders older than the 6 hours stay
+real_path = cleanup.Path
+tmp = here.parent / "scratch-tmp"
+tmp.mkdir()
+cleanup.Path = lambda p: tmp if str(p) == "/tmp" else real_path(p)
+for name in ("ssh-Abc", "tmux-1000", "agent-dir", "stale-dir"):
+    (tmp / name).mkdir()
+(tmp / "stale-file").write_text("x")
+os.chdir(tmp / "agent-dir")  # a socket path may only be about 100 bytes long
+agent = socket.socket(socket.AF_UNIX)
+agent.bind("agent.sock")
+os.chdir(here.parent)
+for p in tmp.iterdir():
+    os.utime(p, (1, 1))
+check("ssh, tmux and socket folders in /tmp are kept",
+      "|".join(sorted(p.name for p in cleanup._tmp_items())), "stale-dir|stale-file")
+cleanup._run = lambda cmd, timeout=180: (False, "a password is required")
+out = result("tmp")
+check("temp items that cannot be removed are a failure and free nothing",
+      "%s %s" % (out["ok"], out["freed_bytes"]), "False 0")
+agent.close()
+cleanup.Path = real_path
 
 phlog = pathlib.Path(sys.argv[1]).parent / "pihole"
 PIHOLE_LOGS = [n + s for n in ("pihole.log", "FTL.log", "webserver.log") for s in ("", ".1")]
