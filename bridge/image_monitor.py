@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Local-image security monitoring for deathstar.core.
+
+Modes:
+  manifest  refresh local_images_manifest.json (docker inspect + upstream)
+  daily     manifest + Grype DB update + rescan existing SBOMs
+            (generates an SBOM only when the image ID is new/missing)
+  weekly    manifest + fresh Syft SBOM for every image + Grype rescan
+
+Read-only toward Docker: never pulls, builds, restarts or removes.
+Runs sequential, nice/ionice/taskset-capped by the cron line and by
+GOMAXPROCS=2 here, so Pi-hole/Unbound DNS keeps the CPU it needs.
+Outputs (atomic):
+  ~/network-dashboard/local_images_manifest.json
+  ~/network-dashboard/image_scan_summary.json
+  ~/image-scan/sbom/<slug>-<shortid>.json   (Syft JSON)
+  ~/image-scan/db, ~/image-scan/cache       (Grype DB / caches)
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+DASH = HOME / "network-dashboard"
+SCAN = HOME / "image-scan"
+BIN = SCAN / "bin"
+MANIFEST = DASH / "local_images_manifest.json"
+SUMMARY = DASH / "image_scan_summary.json"
+STALE_SECONDS = 48 * 3600          # daily scan; >48h old = unknown, not OK
+PINNED_AGE_WARN_DAYS = 90
+ENV = {**os.environ,
+       "GRYPE_DB_CACHE_DIR": str(SCAN / "db"),
+       "GRYPE_CHECK_FOR_APP_UPDATE": "false",
+       "SYFT_CHECK_FOR_APP_UPDATE": "false",
+       "XDG_CACHE_HOME": str(SCAN / "cache"),
+       "GOMAXPROCS": "2", "HOME": str(HOME)}
+LOW = []
+for _c in (["nice", "-n", "19"], ["ionice", "-c", "3"],
+           ["taskset", "-c", "0-1"]):
+    if subprocess.run(["which", _c[0]], capture_output=True).returncode == 0:
+        LOW += _c
+
+
+def log(msg):
+    print("[%s] %s" % (datetime.now().strftime("%F %T"), msg), flush=True)
+
+
+def run(cmd, timeout=600):
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=timeout, env=ENV)
+
+
+def docker_json(args):
+    r = run(["docker"] + args, timeout=60)
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+
+
+def http_text(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": "deathstar-image-monitor/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def http_json(url, timeout=15):
+    return json.loads(http_text(url, timeout))
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def slug(s):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", s).strip("-")[:80] or "image"
+
+
+def split_ref(ref):
+    """(repo, tag, pinned_digest) for an image reference."""
+    pinned = None
+    if "@" in ref:
+        ref, pinned = ref.split("@", 1)
+    last = ref.rsplit("/", 1)[-1]
+    if ":" in last:
+        repo, tag = ref.rsplit(":", 1)
+    else:
+        repo, tag = ref, "latest"
+    return repo, tag, pinned
+
+
+# ---------------------------------------------------------------- inventory
+KNOWN = {
+    "ntopng-arm64": dict(
+        kind="local-build",
+        source="local build: ~/internet-monitoring/ntopng/Dockerfile from "
+               "packages.ntop.org trixie_pi .debs on debian:trixie-slim",
+        exposure="host network, web UI 127.0.0.1:3000, NET_ADMIN+NET_RAW"),
+    "fing/fing-agent": dict(
+        kind="upstream-latest",
+        source="Docker Hub fing/fing-agent:latest (proprietary; OCI version "
+               "label 22.04 is the Ubuntu base, not the Fing version)",
+        exposure="host network (LAN device discovery)"),
+    "miguelndecarvalho/speedtest-exporter": dict(
+        kind="digest-pinned",
+        source="Docker Hub miguelndecarvalho/speedtest-exporter, digest-pinned "
+               "in compose; image built 2023-06, Alpine 3.15 (EOL 2023-11)",
+        exposure="back-tier only, expose 9798, no published port"),
+    "instrumentisto/nmap": dict(
+        kind="cron-ephemeral",
+        source="Docker Hub instrumentisto/nmap:latest, run by "
+               "~/netscan/nightly-scan.sh (cron 03:00, --rm, host network)",
+        exposure="ephemeral nightly, host network, SYN scan of LAN"),
+    "debian": dict(
+        kind="base-image",
+        source="Docker Hub library/debian:trixie-slim (ntopng base, digest-pinned in Dockerfile)",
+        exposure="not run directly; base layer of ntopng-arm64"),
+}
+
+
+def inventory():
+    """Entries for running containers, cron images, and every image on disk."""
+    containers = docker_json(["inspect"] +
+                             run(["docker", "ps", "-aq"], 30).stdout.split())
+    all_ids = run(["docker", "images", "-q", "--no-trunc"], 30).stdout.split()
+    images = {im["Id"]: im for im in docker_json(["image", "inspect"] + all_ids)}
+    # Cron/ephemeral images referenced from netscan scripts.
+    cron_refs = set()
+    for p in list((HOME / "netscan").glob("*.sh")):
+        text = p.read_text(errors="replace")
+        for m in re.finditer(r"docker\s+run\b.*?\s([a-z0-9][\w./-]*:[\w.-]+)\s*(?:\\|\n)",
+                             text, re.S):
+            cron_refs.add(m.group(1))
+    entries, seen = [], set()
+
+    def add(image_id, ref, role, container=None, extra=None):
+        im = images.get(image_id)
+        if im is None:
+            got = docker_json(["image", "inspect", image_id])
+            if not got:
+                return None
+            im = got[0]
+            images[image_id] = im
+        repo, tag, pinned = split_ref(ref)
+        labels = (im.get("Config") or {}).get("Labels") or {}
+        created = parse_ts(im.get("Created"))
+        age_days = int((time.time() - created) / 86400) if created else None
+        known = KNOWN.get(repo, {})
+        key = "%s|%s" % (role, container or ref)
+        if key in seen:
+            return None
+        seen.add(key)
+        tags = im.get("RepoTags") or []
+        digests = im.get("RepoDigests") or []
+        # Rollback: another on-disk image of the same repo, preferring
+        # an explicit *-rollback* tag.
+        rollbacks = [t for other in images.values() if other["Id"] != image_id
+                     for t in (other.get("RepoTags") or [])
+                     if split_ref(t)[0] == repo and "rollback" in t]
+        e = {
+            "key": key, "name": container or ref, "container": container,
+            "ref": ref, "repo": repo, "tag": tag, "pinned_digest": pinned,
+            "image_id": image_id, "repo_tags": tags, "repo_digests": digests,
+            "role": role,
+            "kind": known.get("kind") or ("digest-pinned" if pinned else
+                    "local-build" if not digests else "upstream"),
+            "source": known.get("source") or labels.get(
+                "org.opencontainers.image.source") or ("Docker Hub " + repo),
+            "version_label": labels.get("org.opencontainers.image.version"),
+            "labels": {k: v for k, v in labels.items()
+                       if k.startswith(("com.deathstar.", "org.opencontainers.image."))},
+            "base": labels.get("org.opencontainers.image.base.name"),
+            "base_digest": labels.get("org.opencontainers.image.base.digest"),
+            "created": im.get("Created"), "age_days": age_days,
+            "size_bytes": im.get("Size"),
+            "layers": (im.get("RootFS") or {}).get("Layers") or [],
+            "exposure": known.get("exposure") or "",
+            "rollback": rollbacks[0] if rollbacks else None,
+            "upstream": {"state": "unknown", "detail": "not checked yet"},
+            "warnings": [],
+        }
+        if extra:
+            e.update(extra)
+        if pinned and age_days is not None and age_days > PINNED_AGE_WARN_DAYS:
+            e["warnings"].append(
+                "digest-pinned image is %d days old (>%d): pinned does not "
+                "mean current; check upstream/EOL" % (age_days, PINNED_AGE_WARN_DAYS))
+        elif age_days is not None and age_days > PINNED_AGE_WARN_DAYS and role in ("running", "cron"):
+            e["warnings"].append("running/cron image is %d days old (>%d)"
+                                 % (age_days, PINNED_AGE_WARN_DAYS))
+        entries.append(e)
+        return e
+
+    for c in containers:
+        name = c["Name"].lstrip("/")
+        host = c.get("HostConfig") or {}
+        ports = sorted((c.get("NetworkSettings") or {}).get("Ports") or {})
+        extra = {"status": (c.get("State") or {}).get("Status"),
+                 "network_mode": host.get("NetworkMode"),
+                 "ports": ports, "cap_add": host.get("CapAdd") or []}
+        e = add(c["Image"], c["Config"]["Image"], "running", name, extra)
+        if e and not e["exposure"]:
+            e["exposure"] = "network=%s ports=%s" % (
+                extra["network_mode"], ",".join(ports) or "none published")
+    # Cron images (nmap): resolve ref -> image on disk.
+    for ref in sorted(cron_refs):
+        got = docker_json(["image", "inspect", ref])
+        if got:
+            images[got[0]["Id"]] = got[0]
+            add(got[0]["Id"], ref, "cron")
+        else:
+            entries.append({"key": "cron|" + ref, "name": ref, "container": None,
+                            "ref": ref, "repo": split_ref(ref)[0],
+                            "tag": split_ref(ref)[1], "role": "cron",
+                            "kind": "cron-ephemeral", "image_id": None,
+                            "source": KNOWN.get(split_ref(ref)[0], {}).get("source", ""),
+                            "exposure": KNOWN.get(split_ref(ref)[0], {}).get("exposure", ""),
+                            "created": None, "age_days": None, "rollback": None,
+                            "upstream": {"state": "unknown",
+                                         "detail": "cron image not present on disk"},
+                            "warnings": ["cron image missing from disk"]})
+    # Everything else on disk: local builds, bases, rollbacks, unused.
+    running_ids = {c["Image"] for c in containers}
+    for im in images.values():
+        if im["Id"] in running_ids:
+            continue
+        for t in (im.get("RepoTags") or ["<untagged>"]):
+            if "@sha256:" in t:
+                continue
+            repo = split_ref(t)[0]
+            if any(e["image_id"] == im["Id"] and e["role"] == "cron" for e in entries):
+                continue
+            role = ("rollback" if "rollback" in t else
+                    "base" if repo == "debian" else
+                    "reference" if t == "fing/fing-agent:latest" else
+                    "local" if repo == "ntopng-arm64" else "unused")
+            add(im["Id"], t, role)
+    return entries
+
+
+# ---------------------------------------------------------------- upstream
+def hub_digest(repo, tag):
+    hub_repo = repo if "/" in repo else "library/" + repo
+    d = http_json("https://hub.docker.com/v2/repositories/%s/tags/%s"
+                  % (hub_repo, urllib.parse.quote(tag, safe="")))
+    return d.get("digest"), d.get("last_updated")
+
+
+def check_upstream(entries, prev):
+    prev_by_key = {e.get("key"): e for e in (prev or {}).get("entries", [])}
+    for e in entries:
+        repo, tag = e["repo"], e["tag"]
+        old = prev_by_key.get(e["key"]) or {}
+        old_up = old.get("upstream") or {}
+        try:
+            if "rollback" in tag:
+                e["upstream"] = {"state": "local-rollback",
+                                 "detail": "rollback tag kept on the Pi; not a registry tag",
+                                 "checked_at": time.time()}
+            elif repo == "ntopng-arm64":
+                e["upstream"] = ntop_upstream(e)
+            elif repo == "fing/fing-agent":
+                e["upstream"] = fing_upstream(e, entries)
+            elif e["kind"] == "local-build" and not e["repo_digests"]:
+                e["upstream"] = {"state": "local",
+                                 "detail": "built on the Pi; no registry upstream"}
+            else:
+                digest, pushed = hub_digest(repo, tag)
+                local = None
+                for d in e["repo_digests"]:
+                    if "@" in d:
+                        local = d.split("@", 1)[1]
+                local = e["pinned_digest"] or local or e["image_id"]
+                up = {"remote_digest": digest, "remote_pushed": pushed,
+                      "local_digest": local, "checked_at": time.time()}
+                # Same tag, remote digest changed since last manifest and
+                # we have not pulled it: a repush. Priority is unknown
+                # until a human reads what changed -- never "normal".
+                if (old_up.get("remote_digest") and digest
+                        and old_up["remote_digest"] != digest
+                        and digest != local):
+                    up.update(state="repushed-unknown",
+                              detail="same tag %s re-pushed upstream (digest "
+                                     "changed since last check); inspect "
+                                     "before pulling" % tag)
+                elif digest and local and digest != local:
+                    up.update(state="drift",
+                              detail="upstream %s:%s digest differs from local "
+                                     "(newer/re-pushed build available)" % (repo, tag))
+                elif digest:
+                    detail = "upstream digest matches local"
+                    if e["pinned_digest"] and (e["age_days"] or 0) > PINNED_AGE_WARN_DAYS:
+                        detail = ("upstream %s still points at this %d-day-old "
+                                  "digest; upstream itself is stale/EOL"
+                                  % (tag, e["age_days"]))
+                    up.update(state="current", detail=detail)
+                else:
+                    up.update(state="unknown", detail="registry gave no digest")
+                e["upstream"] = up
+        except Exception as ex:  # failure is unknown, never current
+            e["upstream"] = {"state": "unknown",
+                             "detail": "upstream check failed (%s)" % type(ex).__name__,
+                             "checked_at": time.time()}
+        if e["upstream"].get("state") in ("drift", "repushed-unknown"):
+            e["warnings"].append(e["upstream"]["detail"])
+    return entries
+
+
+def ntop_upstream(e):
+    """Compare baked-in .deb versions with the ntop packages index."""
+    want = {"ntopng": e["labels"].get("com.deathstar.ntopng.version"),
+            "ntopng-data": e["labels"].get("com.deathstar.ntopng-data.version"),
+            "ndpi": e["labels"].get("com.deathstar.ndpi.version")}
+    latest = {}
+    for arch in ("arm64", "all"):
+        text = http_text("https://packages.ntop.org/apt/trixie_pi/%s/Packages" % arch)
+        pkg = None
+        for line in text.splitlines():
+            if line.startswith("Package: "):
+                pkg = line[9:].strip()
+            elif line.startswith("Version: ") and pkg:
+                latest[pkg] = line[9:].strip()
+    if not want.get("ntopng"):
+        return {"state": "local-rollback",
+                "detail": "older local ntopng build without version labels; "
+                          "kept for rollback, not compared to the index",
+                "checked_at": time.time()}
+    drift = {k: (want[k], latest.get(k)) for k in want
+             if want[k] and latest.get(k) and want[k] != latest[k]}
+    base_note = ""
+    try:
+        digest, pushed = hub_digest("debian", "trixie-slim")
+        if e.get("base_digest") and digest and digest != e["base_digest"]:
+            base_note = "; debian:trixie-slim base has moved (%s)" % (pushed or digest[:19])
+    except Exception:
+        base_note = "; base digest check failed"
+    if drift:
+        detail = "ntop packages index is newer: " + ", ".join(
+            "%s %s -> %s" % (k, v[0], v[1]) for k, v in drift.items())
+        return {"state": "drift", "detail": detail + base_note,
+                "installed": want, "latest": {k: latest.get(k) for k in want},
+                "checked_at": time.time()}
+    if not all(latest.get(k) for k in want):
+        return {"state": "unknown",
+                "detail": "ntop packages index incomplete" + base_note,
+                "installed": want, "checked_at": time.time()}
+    state = "drift" if base_note.startswith("; debian") else "current"
+    return {"state": state,
+            "detail": ("ntop .debs match packages.ntop.org index "
+                       "(ntopng %s)" % want["ntopng"]) + base_note,
+            "installed": want, "latest": {k: latest.get(k) for k in want},
+            "checked_at": time.time()}
+
+
+def fing_upstream(e, entries):
+    """Fing identity by layer/digest match, not by assuming local."""
+    digest, pushed = hub_digest("fing/fing-agent", "latest")
+    tagged = [x for x in entries if x["ref"] == "fing/fing-agent:latest"
+              and x["role"] != "running"]
+    layer_match = bool(tagged and e["layers"]
+                       and tagged[0]["layers"] == e["layers"])
+    identity = ("running image layers exactly match fing/fing-agent:latest "
+                "on disk" if layer_match else
+                "running image layers do NOT match the tagged fing image")
+    tagged_id = tagged[0]["image_id"] if tagged else None
+    if digest and tagged_id and digest == tagged_id:
+        state = "current" if layer_match else "drift"
+        detail = identity + "; Docker Hub latest digest matches the tagged image"
+    elif digest:
+        state = "drift"
+        detail = identity + "; Docker Hub latest has moved since the local pull"
+    else:
+        state, detail = "unknown", identity + "; registry gave no digest"
+    return {"state": state, "detail": detail, "remote_digest": digest,
+            "remote_pushed": pushed, "layer_match": layer_match,
+            "checked_at": time.time()}
+
+
+def host_browsers():
+    """Firefox/Chromium: apt suite is not named *-security, so check Mozilla."""
+    out = []
+    for pkg in ("firefox", "chromium"):
+        r = run(["dpkg-query", "-W", "-f=${Status}\t${Version}", pkg], 15)
+        parts = r.stdout.strip().split("\t")
+        installed = parts[1] if (r.returncode == 0 and len(parts) == 2
+                                 and parts[0].startswith("install ok installed")) else None
+        if installed:
+            out.append({"package": pkg, "installed": installed})
+    try:
+        moz = http_json("https://product-details.mozilla.org/1.0/firefox_versions.json")
+        latest = moz.get("LATEST_FIREFOX_VERSION")
+    except Exception:
+        latest = None
+    for b in out:
+        if b["package"] == "firefox":
+            inst = b["installed"].split("-")[0].split("+")[0]
+            b["upstream_latest"] = latest
+            if latest and inst != latest:
+                b.update(state="security-check-required",
+                         detail="Mozilla latest stable is %s, installed %s; "
+                                "point releases are usually security fixes and "
+                                "the Raspberry Pi apt suite is not named "
+                                "*-security, so treat as security until checked"
+                                % (latest, inst))
+            elif latest:
+                b.update(state="current", detail="matches Mozilla latest stable")
+            else:
+                b.update(state="unknown", detail="Mozilla version feed unreachable")
+        else:
+            b.update(state="security-check-required",
+                     detail="Chromium updates from the Raspberry Pi suite are "
+                            "not labelled security; check upstream advisories")
+    return out
+
+
+# ---------------------------------------------------------------- scan
+def tool_version(name):
+    r = run([str(BIN / name), "version"], 30)
+    m = re.search(r"Version:\s+(\S+)", r.stdout)
+    return m.group(1) if m else None
+
+
+def scan(entries, fresh_sbom):
+    (SCAN / "sbom").mkdir(parents=True, exist_ok=True)
+    log("grype db update")
+    r = run(LOW + [str(BIN / "grype"), "db", "update"], timeout=900)
+    db_ok = r.returncode == 0
+    if not db_ok:
+        log("grype db update failed: " + (r.stderr or r.stdout)[-300:])
+    results = []
+    for e in entries:
+        if not e.get("image_id"):
+            results.append({**scan_stub(e), "error": "image not on disk"})
+            continue
+        short = e["image_id"].replace("sha256:", "")[:12]
+        sbom = SCAN / "sbom" / ("%s-%s.json" % (slug(e["ref"]), short))
+        if fresh_sbom or not sbom.exists():
+            log("syft %s (%s)" % (e["ref"], e["role"]))
+            tmp = sbom.with_suffix(".tmp")
+            r = run(LOW + [str(BIN / "syft"), "docker:" + e["image_id"],
+                           "-o", "syft-json=" + str(tmp), "-q"], timeout=900)
+            if r.returncode != 0 or not tmp.exists():
+                results.append({**scan_stub(e),
+                                "error": "syft failed: " + (r.stderr or "")[-200:]})
+                continue
+            tmp.replace(sbom)
+        log("grype %s (%s)" % (e["ref"], e["role"]))
+        r = run(LOW + [str(BIN / "grype"), "sbom:" + str(sbom),
+                       "-o", "json", "-q"], timeout=900)
+        if r.returncode != 0:
+            results.append({**scan_stub(e), "sbom": str(sbom),
+                            "error": "grype failed: " + (r.stderr or "")[-200:]})
+            continue
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            results.append({**scan_stub(e), "sbom": str(sbom),
+                            "error": "grype output not JSON"})
+            continue
+        results.append(summarize(e, sbom, data))
+    now = time.time()
+    live = [x for x in results if x["role"] in ("running", "cron")]
+    summary = {
+        "generated_at": now,
+        "generated_iso": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "stale_after_seconds": STALE_SECONDS,
+        "tools": {"syft": tool_version("syft"), "grype": tool_version("grype"),
+                  "trivy": "not installed (second vuln DB; Syft+Grype cover this)"},
+        "grype_db_updated": db_ok,
+        "images": results,
+        "totals_running_cron": {
+            "fixable_critical": sum(x["fixable_critical"] for x in live),
+            "fixable_high": sum(x["fixable_high"] for x in live),
+            "kev": sum(x["kev"] for x in live),
+            "images_with_fixable_high_or_critical":
+                sum(1 for x in live if x["fixable_critical"] or x["fixable_high"]),
+            "scan_errors": sum(1 for x in live if x.get("error")),
+        },
+    }
+    return summary
+
+
+def scan_stub(e):
+    return {"key": e["key"], "name": e["name"], "ref": e["ref"],
+            "role": e["role"], "image_id": e.get("image_id"),
+            "scanned_at": time.time(), "fixable_critical": 0, "fixable_high": 0,
+            "fixable_medium": 0, "total_matches": 0, "kev": 0, "top": []}
+
+
+def summarize(e, sbom, data):
+    out = scan_stub(e)
+    out["sbom"] = str(sbom)
+    counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+    fixable = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+    top, kev_ids = [], set()
+    for m in data.get("matches") or []:
+        v = m.get("vulnerability") or {}
+        sev = (v.get("severity") or "").capitalize()
+        if sev in counts:
+            counts[sev] += 1
+        fix = v.get("fix") or {}
+        is_fixable = bool(fix.get("versions")) or fix.get("state") == "fixed"
+        if is_fixable and sev in fixable:
+            fixable[sev] += 1
+        kev = v.get("knownExploited") or []
+        if kev:
+            kev_ids.add(v.get("id"))
+        if is_fixable and sev in ("Critical", "High"):
+            art = m.get("artifact") or {}
+            top.append({"id": v.get("id"), "severity": sev,
+                        "package": art.get("name"),
+                        "installed": art.get("version"),
+                        "fixed_in": (fix.get("versions") or [None])[0],
+                        "kev": bool(kev)})
+    # De-dupe identical id+package rows, critical first.
+    seen, dedup = set(), []
+    for t in sorted(top, key=lambda x: (x["severity"] != "Critical", x["id"] or "")):
+        k = (t["id"], t["package"], t["installed"])
+        if k not in seen:
+            seen.add(k)
+            dedup.append(t)
+    out.update(total_matches=sum(counts.values()), counts=counts,
+               fixable_critical=fixable["Critical"],
+               fixable_high=fixable["High"],
+               fixable_medium=fixable["Medium"],
+               kev=len(kev_ids), kev_ids=sorted(x for x in kev_ids if x),
+               top=dedup[:12], top_total=len(dedup))
+    distro = ((data.get("source") or {}).get("target") or {})
+    out["distro"] = distro.get("distro") if isinstance(distro, dict) else None
+    return out
+
+
+def atomic_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
+    if mode not in ("manifest", "daily", "weekly"):
+        print(__doc__)
+        return 64
+    for d in (SCAN / "sbom", SCAN / "db", SCAN / "cache", SCAN / "logs"):
+        d.mkdir(parents=True, exist_ok=True)
+    lock = open(SCAN / "monitor.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another image-monitor run holds the lock; exiting")
+        return 0
+    prev = None
+    try:
+        prev = json.loads(MANIFEST.read_text())
+    except Exception:
+        pass
+    entries = check_upstream(inventory(), prev)
+    manifest = {"generated_at": time.time(),
+                "generated_iso": datetime.now(timezone.utc).isoformat(),
+                "entries": entries, "host_browsers": host_browsers(),
+                "notes": "running + cron + local/base/rollback/unused images; "
+                         "upstream drift/repush/age warnings per entry"}
+    atomic_json(MANIFEST, manifest)
+    log("manifest: %d entries -> %s" % (len(entries), MANIFEST))
+    if mode != "manifest":
+        summary = scan(entries, fresh_sbom=(mode == "weekly"))
+        atomic_json(SUMMARY, summary)
+        t = summary["totals_running_cron"]
+        log("scan done: running+cron fixable critical=%d high=%d kev=%d "
+            "errors=%d" % (t["fixable_critical"], t["fixable_high"],
+                           t["kev"], t["scan_errors"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

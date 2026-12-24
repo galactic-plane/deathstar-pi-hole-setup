@@ -138,6 +138,7 @@
         "bridge/cleanup.py",
         "bridge/eye.py",
         "bridge/eye_cleanup.py",
+        "bridge/image_monitor.py",
         "bridge/model_idle.py",
         "bridge/reactor.py",
         "bridge/restart.sh",

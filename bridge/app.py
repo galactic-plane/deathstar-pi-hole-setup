@@ -995,7 +995,12 @@ def security_summary():
     now = time.time()
     if SECURITY_CACHE["data"] is not None and now - SECURITY_CACHE["updated"] < SECURITY_CACHE_SECONDS:
         return SECURITY_CACHE["data"]
+    _vp = versions_tab.versions_payload()
+    _vd = _vp.get("data") or {}
     result = {"ok": True, "error": None, "updated": now,
+              "security_updates": _vd.get("security_updates") or [],
+              "image_scan": _vd.get("image_scan"),
+              "local_images": _vd.get("local_images") or [],
               "suricata": _suricata_section(),
               "nmap": _nmap_section(),
               "unbound": _unbound_section(),
@@ -1466,10 +1471,54 @@ def _lan_ip():
 
 
 LAN_IP = _lan_ip()
+# Legacy shared file, still served for a bare /cast-announce.mp3 (or
+# the old ?t=<epoch> form). New announcements each get a unique
+# announce-<token>.mp3 and the speaker is handed that token: with a
+# single shared file, a second announcement could replace the audio
+# after play_media but before the speaker fetched the first one.
 ANNOUNCE_FILE = HERE / "announce.mp3"
-ANNOUNCE_UPLOAD = HERE / "announce-upload.webm"
-_ANNOUNCE_LOCK = threading.Lock()  # serialize: shared upload/mp3 files
+_ANNOUNCE_LOCK = threading.Lock()  # serialize transcode + play_media
 ANNOUNCE_MAX_BYTES = 5 * 1024 * 1024
+_ANNOUNCE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _announce_path(token):
+    return HERE / ("announce-%s.mp3" % token)
+
+
+def _announce_prune(keep):
+    """Delete old per-announcement files, never `keep` and never a
+    young file a speaker may still be about to fetch (fetch can lag
+    play_media by minutes on a slow receiver). Age is the primary
+    bound; the count cap only trims files already 10+ minutes old."""
+    try:
+        files = sorted(HERE.glob("announce-*.mp3"),
+                       key=lambda q: q.stat().st_mtime)
+    except OSError:
+        return
+    now = time.time()
+    for i, q in enumerate(files):
+        if q == keep:
+            continue
+        try:
+            age = now - q.stat().st_mtime
+        except OSError:
+            continue
+        if age > 3600 or (age > 600 and i < len(files) - 20):
+            try:
+                q.unlink()
+            except OSError:
+                pass
+    try:
+        uploads = list(HERE.glob("announce-upload-*.webm"))
+    except OSError:
+        uploads = []
+    for q in uploads:
+        try:
+            if now - q.stat().st_mtime > 3600:
+                q.unlink()
+        except OSError:
+            pass
 
 
 def _cast_announce_waiter(cc, duration):
@@ -1503,8 +1552,8 @@ def _cast_announce_waiter(cc, duration):
             pass
 
 
-def _cast_play_announce():
-    """Play the saved announcement file on the selected Cast device.
+def _cast_play_announce(token):
+    """Play one announcement file (by token) on the Cast device.
 
     The file is always MP3: the browser records webm/opus, which the
     Cast receiver would not play, so the upload is transcoded with
@@ -1521,8 +1570,8 @@ def _cast_play_announce():
         if cc is None:
             return False, err, None
         try:
-            url = "http://%s:%d/cast-announce.mp3?t=%d" % (
-                LAN_IP, PORT, int(time.time()))
+            url = "http://%s:%d/cast-announce.mp3?t=%s" % (
+                LAN_IP, PORT, token)
             mc = cc.media_controller
             mc.play_media(url, "audio/mpeg", title="Bridge announcement")
             time.sleep(1.0)
@@ -1938,18 +1987,20 @@ def _auth_parse_auth_data(auth_data, rp_id):
     return flags, counter
 
 
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><radialGradient id="g" cx="38%" cy="30%" r="80%"><stop offset="0" stop-color="#c9ccd4"/><stop offset=".5" stop-color="#666c78"/><stop offset="1" stop-color="#111418"/></radialGradient></defs><circle cx="32" cy="32" r="29" fill="url(#g)"/><rect x="3" y="30" width="58" height="4" fill="#090a0c"/><circle cx="43" cy="23" r="8" fill="#15171c" stroke="#8a8f98"/><circle cx="43" cy="23" r="2.6" fill="#ff2e3f"/></svg>"""
+
 LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Death Star Bridge - Sign in</title>
-<style>body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6e6e6;
+<title>Death Star Bridge - Sign in</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><meta name="theme-color" content="#000000">
+<style>body{font-family:system-ui,sans-serif;background:#000000;color:#ffffff;font-family:"Segoe UI",system-ui,sans-serif;
 display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
-.card{background:#151a24;padding:2rem;border-radius:12px;max-width:340px;width:90%;
-text-align:center}button{background:#7c3aed;color:#fff;border:0;padding:.8rem 1.4rem;
-border-radius:8px;font-size:1rem;cursor:pointer;width:100%;margin-top:.6rem}
+.card{background:#000000;border:1px solid #8f1220;box-shadow:0 8px 16px rgba(0,0,0,.42);padding:2rem;border-radius:8px;max-width:340px;width:90%;
+text-align:center}button{background:#c8102e;color:#fff;border:0;padding:.8rem 1.4rem;
+border-radius:4px;font-size:1rem;cursor:pointer;width:100%;margin-top:.6rem}
 #msg{color:#f0a35e;min-height:1.2em;font-size:.9rem}</style></head><body>
 <div class="card"><h1>Death Star Bridge</h1><p>Sign in with your passkey.</p>
 <button id="login">Sign in with passkey</button>
-<button id="enroll" style="display:none;background:#334155">Enroll this device</button>
+<button id="enroll" style="display:none;background:#000000;border:1px solid #8f1220;color:#ffb3b8">Enroll this device</button>
 <p id="msg"></p></div><script>
 const b64u=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+
 '='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
@@ -2429,43 +2480,56 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(json.dumps({"ok": False, "error": "could not read audio"}), "application/json")
                 return
-            # Serialize announcements: concurrent requests share
-            # announce-upload.webm/announce.mp3 and would clobber
-            # each other mid-transcode/playback.
+            # Serialize transcode + play_media, but each announcement
+            # gets unique upload/mp3 files: the lock is released long
+            # before the speaker necessarily fetches the audio, so a
+            # shared file would let announcement two replace
+            # announcement one's audio mid-fetch-window.
+            token = uuid.uuid4().hex
+            upload = HERE / ("announce-upload-%s.webm" % token)
+            announce_file = _announce_path(token)
             with _ANNOUNCE_LOCK:
                 try:
-                    ANNOUNCE_UPLOAD.write_bytes(data)
-                except Exception as e:
-                    self._send(json.dumps({"ok": False, "error": "could not save audio: %s" % e}), "application/json")
+                    try:
+                        upload.write_bytes(data)
+                    except Exception as e:
+                        self._send(json.dumps({"ok": False, "error": "could not save audio: %s" % e}), "application/json")
+                        return
+                    # The browser records webm/opus, which the Cast
+                    # receiver will not play, so transcode to MP3 with
+                    # ffmpeg. (An MP3 upload is used as-is.)
+                    try:
+                        if ctype == "audio/mpeg":
+                            announce_file.write_bytes(data)
+                        else:
+                            r = subprocess.run(
+                                ["ffmpeg", "-y", "-v", "error", "-i", str(upload),
+                                 "-c:a", "libmp3lame", "-q:a", "4", str(announce_file)],
+                                capture_output=True, text=True, timeout=30)
+                            if r.returncode != 0 or not announce_file.exists() \
+                                    or announce_file.stat().st_size == 0:
+                                self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % (r.stderr or "ffmpeg failed")}), "application/json")
+                                return
+                    except Exception as e:
+                        self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % e}), "application/json")
+                        return
+                    _announce_prune(keep=announce_file)
+                    try:
+                        ok, err, result = _cast_play_announce(token)
+                    except Exception as e:
+                        ok, err, result = False, str(e), None
+                    out = {"ok": ok}
+                    if err:
+                        out["error"] = err
+                    if result:
+                        out.update(result)
+                    self._send(json.dumps(out), "application/json")
                     return
-                # The browser records webm/opus, which the Cast receiver
-                # will not play, so transcode to MP3 with ffmpeg. (An MP3
-                # upload is used as-is.)
-                try:
-                    if ctype == "audio/mpeg":
-                        ANNOUNCE_FILE.write_bytes(data)
-                    else:
-                        r = subprocess.run(
-                            ["ffmpeg", "-y", "-v", "error", "-i", str(ANNOUNCE_UPLOAD),
-                             "-c:a", "libmp3lame", "-q:a", "4", str(ANNOUNCE_FILE)],
-                            capture_output=True, text=True, timeout=30)
-                        if r.returncode != 0 or not ANNOUNCE_FILE.exists():
-                            self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % (r.stderr or "ffmpeg failed")}), "application/json")
-                            return
-                except Exception as e:
-                    self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % e}), "application/json")
-                    return
-                try:
-                    ok, err, result = _cast_play_announce()
-                except Exception as e:
-                    ok, err, result = False, str(e), None
-                out = {"ok": ok}
-                if err:
-                    out["error"] = err
-                if result:
-                    out.update(result)
-                self._send(json.dumps(out), "application/json")
-                return
+                finally:
+                    try:
+                        upload.unlink()
+                    except OSError:
+                        pass
         if self.path == "/api/cast":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -2526,13 +2590,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self._lan_http_blocked():
             return
+        if self.path in ("/favicon.svg", "/favicon.ico"):
+            self._send(FAVICON_SVG, "image/svg+xml")
+            return
         if not self._auth_gate():
             return
         if self.path in ("/", "/index.html"):
             self._send((HERE / "index.html").read_text(), "text/html; charset=utf-8")
         elif self.path.startswith("/cast-announce.mp3"):
+            # ?t=<32-hex token> serves that announcement's own file;
+            # bare or legacy ?t=<epoch> serves the old shared file.
+            # Anything else is a 404, never a path from the request.
+            token = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get("t", [""])[0]
+            if _ANNOUNCE_TOKEN_RE.match(token):
+                announce_file = _announce_path(token)
+            elif token == "" or token.isdigit():
+                announce_file = ANNOUNCE_FILE
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
             try:
-                data = ANNOUNCE_FILE.read_bytes()
+                data = announce_file.read_bytes()
             except Exception:
                 self.send_response(404)
                 self.end_headers()

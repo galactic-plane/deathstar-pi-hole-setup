@@ -73,21 +73,53 @@ SURICATA_KEEP_ROTATIONS = 28  # 4 rotations/day = 7 days, as the rotate script
 SURICATA_KEEP_DAYS = 7
 _SURICATA_ARCHIVE_RE = re.compile(
     r"^(eve\.json|fast\.log|suricata\.log|stats\.log)\."
-    r"(?:(\d{1,2})|(\d{8})(?:-(\d{6}))?)\.gz$")
+    r"(?:(\d{1,2})|(\d{8})(?:-(\d{6})(?:-(\d+))?)?)\.gz$")
+_SURICATA_ROTATED_RE = re.compile(
+    r"^(eve\.json|fast\.log|suricata\.log|stats\.log)\."
+    r"\d{8}-\d{6}-\d+$")
 # Rename first, reopen, gzip last: gzipping (which removes the renamed
 # file) before Suricata reopens loses events written in between.
+# Fallback archives get unique date-time-counter names, never the
+# numbered "$f.1" slot: a leftover uncompressed "$f.1" from a failed
+# compression must not be overwritten by the next rotation, and no
+# existing archive is ever clobbered (retention prunes date-stamped
+# archives to the newest 28 / 7 days, same as numbered ones).
 _SURICATA_RENAME_SH = (
+    'stamp=$(date +%Y%m%d-%H%M%S) || exit 1; '
     'for f in eve.json fast.log suricata.log stats.log; do '
     '[ -f "$f" ] || continue; '
-    'rm -f "$f.28.gz"; '
-    'i=27; while [ $i -ge 1 ]; do '
-    '[ -f "$f.$i.gz" ] && mv "$f.$i.gz" "$f.$((i+1)).gz"; '
-    'i=$((i-1)); done; '
-    'mv "$f" "$f.1" || exit 1; done')
+    'n=0; while :; do dest="$f.$stamp-$n"; '
+    '[ ! -e "$dest" ] && [ ! -e "$dest.gz" ] && break; '
+    'n=$((n+1)); [ $n -lt 1000 ] || exit 1; done; '
+    'mv "$f" "$dest" || exit 1; '
+    '[ -f "$dest" ] && [ ! -e "$f" ] || exit 1; '
+    'echo "ROTATED $f $dest"; done')
+# Compress exactly the rotated files named in "$@", each to a temp
+# file first: any gzip failure removes only the partial temp, leaves
+# the rotated original intact, and exits nonzero (fail loudly).
 _SURICATA_GZIP_SH = (
-    'for f in eve.json fast.log suricata.log stats.log; do '
-    '[ -f "$f.1" ] && gzip -f "$f.1" || true; done')
-_SURICATA_ROTATE_SH = _SURICATA_RENAME_SH + '; ' + _SURICATA_GZIP_SH
+    'for src in "$@"; do '
+    '[ -f "$src" ] || { echo "missing rotated log $src" >&2; exit 1; }; '
+    'dest="$src.gz"; '
+    '[ ! -e "$dest" ] || { echo "archive already exists $dest" >&2; '
+    'exit 1; }; '
+    'tmp="$dest.tmp-$$"; [ ! -e "$tmp" ] || exit 1; '
+    'gzip -c "$src" > "$tmp" || { rm -f "$tmp"; '
+    'echo "gzip failed for $src; original left intact" >&2; exit 1; }; '
+    'gzip -t "$tmp" || { rm -f "$tmp"; '
+    'echo "gzip verify failed for $src; original left intact" >&2; '
+    'exit 1; }; '
+    '[ ! -e "$dest" ] || { rm -f "$tmp"; '
+    'echo "archive already exists $dest" >&2; exit 1; }; '
+    'mv "$tmp" "$dest" || { rm -f "$tmp"; exit 1; }; '
+    '[ -f "$dest" ] || exit 1; '
+    'rm "$src" || { echo "compressed $dest but could not remove '
+    '$src" >&2; exit 1; }; '
+    'echo "COMPRESSED $dest"; done')
+# Fresh current logs exist again (reopen/restart actually worked).
+_SURICATA_FRESH_SH = (
+    'for f in "$@"; do [ -f "$f" ] || '
+    '{ echo "fresh log $f not recreated" >&2; exit 1; }; done')
 
 
 def _container_running(name):
@@ -117,7 +149,7 @@ def _suricata_archive_info(p):
     m = _SURICATA_ARCHIVE_RE.match(p.name)
     if not m:
         return None
-    base, rotation, date, tod = m.groups()
+    base, rotation, date, tod, suffix = m.groups()
     if rotation is not None:
         try:
             ts = p.stat().st_mtime
@@ -128,6 +160,8 @@ def _suricata_archive_info(p):
         dt = datetime.datetime.strptime(date + (tod or "000000"),
                                         "%Y%m%d%H%M%S")
         ts = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+        # Same-second fallback archives order by their counter.
+        ts += int(suffix or 0) / 1000.0
     except ValueError:
         return None
     return base, None, ts
@@ -176,40 +210,124 @@ def _suricata_total():
     return sum(_size(p) for p in _suricata_files())
 
 
+def _suricata_parse_rotated(out):
+    """[(base, archive-name)] from rename output, strictly validated;
+    None if any ROTATED line is malformed (never gzip a name we did
+    not expect)."""
+    rotated = []
+    for line in (out or "").splitlines():
+        if not line.startswith("ROTATED "):
+            continue
+        parts = line.split()
+        if len(parts) != 3 or parts[1] not in SURICATA_BASES \
+                or not _SURICATA_ROTATED_RE.match(parts[2]) \
+                or not parts[2].startswith(parts[1] + "."):
+            return None
+        rotated.append((parts[1], parts[2]))
+    return rotated
+
+
+def _suricata_fresh_logs(bases, tries=5, delay=2.0):
+    """True once fresh current logs exist in the container again --
+    the proof reopen/restart worked. Until then Suricata may still
+    be writing to the renamed inodes, so gzip must not run."""
+    for i in range(tries):
+        if i:
+            time.sleep(delay)
+        if not _container_running(SURICATA_CONTAINER):
+            continue
+        ok, _out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
+                         "cd /var/log/suricata || exit 1; "
+                         + _SURICATA_FRESH_SH, "sh"] + list(bases),
+                        timeout=30)
+        if ok:
+            return True
+    return False
+
+
+def _suricata_reopen_verified(bases):
+    """Reopen log files, restart only if that does not verifiably
+    recreate fresh logs. Returns (ok, detail); ok is never assumed
+    from a command merely exiting zero."""
+    ok, _out = _run(["docker", "exec", SURICATA_CONTAINER,
+                     "suricatasc", "-c", "reopen-log-files"], timeout=60)
+    if ok and _suricata_fresh_logs(bases):
+        return True, "reopen verified"
+    ok, out = _run(["docker", "restart", SURICATA_CONTAINER], timeout=120)
+    if not ok:
+        return False, ("Suricata reopen failed and container restart "
+                       "failed: " + (out or "docker restart error"))
+    if _suricata_fresh_logs(bases, tries=15, delay=2.0):
+        return True, "restart verified"
+    return False, ("Suricata container restarted but fresh log files "
+                   "were not recreated; refusing to compress rotated "
+                   "logs the writer may still hold")
+
+
 def _suricata_rotate_fallback():
     """Rotate current logs when the rotate script is absent (fresh
     install / replica). Returns (ok, how-or-error). Never fails merely
-    because the script is missing."""
+    because the script is missing, and never overwrites an existing
+    archive or compresses a log the writer may still hold."""
     if _container_running(SURICATA_CONTAINER):
-        # Writer is live: rotate inside the container exactly like the
-        # rotate script, then tell Suricata to reopen fresh log files.
+        # Writer is live: rename inside the container to unique
+        # archive names, prove reopen/restart recreated fresh logs,
+        # only then compress (gzip removes the renamed file, and
+        # Suricata writes to that inode until reopened).
         ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
                         "cd /var/log/suricata || exit 1; "
                         + _SURICATA_RENAME_SH], timeout=180)
-        if not ok:
+        rotated = _suricata_parse_rotated(out)
+        if rotated is None:
+            return False, ("container log rotation returned unexpected "
+                           "output; nothing compressed: " + out)
+        if not rotated:
+            if ok:
+                return True, "no current Suricata logs to rotate"
             return False, out or "container log rotation failed"
-        # Reopen BEFORE gzip: Suricata keeps writing to the renamed
-        # inode until reopened, and gzip would remove that file.
-        ok, _out = _run(["docker", "exec", SURICATA_CONTAINER,
-                         "suricatasc", "-c", "reopen-log-files"], timeout=60)
+        reopened, detail = _suricata_reopen_verified(
+            [base for base, _name in rotated])
+        if not reopened:
+            return False, (detail + "; rotated logs left uncompressed: "
+                           + ", ".join(n for _b, n in rotated))
+        gz_ok, gz_out = _run(
+            ["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
+             "cd /var/log/suricata || exit 1; " + _SURICATA_GZIP_SH,
+             "sh"] + [name for _base, name in rotated], timeout=180)
         if not ok:
-            _run(["docker", "restart", SURICATA_CONTAINER], timeout=120)
-        ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
-                        "cd /var/log/suricata || exit 1; "
-                        + _SURICATA_GZIP_SH], timeout=180)
-        if not ok:
-            return False, out or "compressing rotated Suricata logs failed"
-        return True, "built-in fallback rotation"
+            return False, ("container log rotation failed partway "
+                           "(rotated logs %s): %s"
+                           % ("compressed" if gz_ok else
+                              "left intact: " + gz_out, out))
+        if not gz_ok:
+            return False, gz_out or "compressing rotated Suricata logs failed"
+        return True, "built-in fallback rotation (%s)" % detail
     # Container stopped/absent: nothing is writing, so rotating on the
     # host is safe. Archives end up root-owned; the container runs its
     # rotation as root, so later shifts/deletes still work.
     if not any((SURICATA_DIR / b).is_file() for b in SURICATA_BASES):
         return True, "no current Suricata logs to rotate"
     ok, out = _run(["sudo", "-n", "sh", "-c",
-                    'cd "$1" || exit 1; ' + _SURICATA_ROTATE_SH,
+                    'cd "$1" || exit 1; ' + _SURICATA_RENAME_SH,
                     "sh", str(SURICATA_DIR)], timeout=180)
-    if not ok:
+    rotated = _suricata_parse_rotated(out)
+    if rotated is None:
+        return False, ("host log rotation returned unexpected output; "
+                       "nothing compressed: " + out)
+    if not rotated:
         return False, out or "host log rotation failed"
+    gz_ok, gz_out = _run(["sudo", "-n", "sh", "-c",
+                          'cd "$1" || exit 1; shift; '
+                          + _SURICATA_GZIP_SH,
+                          "sh", str(SURICATA_DIR)]
+                         + [name for _base, name in rotated], timeout=180)
+    if not ok:
+        return False, ("host log rotation failed partway (rotated logs "
+                       "%s): %s"
+                       % ("compressed" if gz_ok else
+                          "left intact: " + gz_out, out))
+    if not gz_ok:
+        return False, gz_out or "compressing rotated Suricata logs failed"
     return True, "built-in fallback rotation on host (container absent/stopped)"
 
 
@@ -443,7 +561,11 @@ def _bridge_bak_clean():
 
 # --- Bridge logs & caches -------------------------------------------------
 BRIDGE_LOGS = ["app.log", "cast-volume.log", "eye-cleanup.log"]
-BRIDGE_CACHE_FILES = ["versions_cache.json", "announce-upload.webm", "announce.webm"]
+# versions_cache.json, local_images_manifest.json and
+# image_scan_summary.json are deliberately NOT deletable here: they
+# carry the security-update / CVE-scan state the daily audit reads,
+# and deleting them would turn a known state into an unknown one.
+BRIDGE_CACHE_FILES = ["announce-upload.webm", "announce.webm"]
 
 
 def _bridge_cache_inv():
@@ -462,7 +584,7 @@ def _bridge_cache_clean():
         (HERE / n).unlink(missing_ok=True)
     shutil.rmtree(HERE / "__pycache__", ignore_errors=True)
     after, _ = _bridge_cache_inv()
-    return True, "Bridge logs emptied; versions cache, announce temp and __pycache__ removed", max(0, before - after)
+    return True, "Bridge logs emptied; announce temp and __pycache__ removed (versions/monitoring state preserved)", max(0, before - after)
 
 
 # --- Netscan logs ---------------------------------------------------------

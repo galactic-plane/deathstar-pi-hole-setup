@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Death Star Bridge</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='38%25' cy='30%25' r='80%25'%3E%3Cstop offset='0' stop-color='%23c9ccd4'/%3E%3Cstop offset='.5' stop-color='%23666c78'/%3E%3Cstop offset='1' stop-color='%23111418'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='29' fill='url(%23g)'/%3E%3Crect x='3' y='30' width='58' height='4' fill='%23090a0c'/%3E%3Ccircle cx='43' cy='23' r='8' fill='%2315171c' stroke='%238a8f98'/%3E%3Ccircle cx='43' cy='23' r='2.6' fill='%23ff2e3f'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<meta name="theme-color" content="#000000">
 <style>
   :root{
     --bg:#030304; --panel:#0b0c0f; --panel2:#101218; --line:#23262e;
@@ -250,6 +253,39 @@
     #tab-security .ver-badge{white-space:normal;overflow-wrap:anywhere}
   }
 
+
+  /* Security updates: CVE findings as clean cards (no kv flex overlap) */
+  .sec-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:12px;margin:4px 0 12px}
+  .sec-item{background:#050505;border:1px solid #2a2a2a;border-left:3px solid var(--red);border-radius:10px;padding:14px 16px;min-width:0}
+  .sec-item.unknown{border-left-color:var(--amber)}
+  .sec-item-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+  .sec-name{font-size:17px;font-weight:750;line-height:1.25;overflow-wrap:anywhere}
+  .sec-image{color:var(--muted);font-size:11px;margin-top:3px;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}
+  .sec-badges{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .sec-kev{color:#fff;background:#7a0010;border:1px solid var(--red);box-shadow:0 0 12px rgba(255,46,63,.35)}
+  .sec-counts{display:flex;gap:18px;flex-wrap:wrap;margin:14px 0 10px}
+  .sec-count{min-width:92px}
+  .sec-count b{display:block;font-size:28px;line-height:1;color:var(--red);font-family:ui-monospace,Consolas,monospace}
+  .sec-count span{display:block;margin-top:5px;color:var(--muted);font-size:10px;letter-spacing:.14em;text-transform:uppercase}
+  .sec-count.zero b{color:var(--muted)}
+  .sec-examples{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .sec-example{border:1px solid #333;border-radius:999px;padding:4px 9px;font-size:11px;color:#ddd;background:#0a0a0a;overflow-wrap:anywhere}
+  .sec-example b{color:#fff;font-family:ui-monospace,Consolas,monospace;font-weight:650}
+  .sec-detail{color:#cfcfcf;font-size:13px;line-height:1.5;margin-top:10px;overflow-wrap:anywhere}
+  .sec-foot{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:12px;border-top:1px solid #1c1c1c;padding-top:10px;margin-top:2px}
+  .sec-foot b{color:var(--text);font-family:ui-monospace,Consolas,monospace}
+  @media (max-width:700px){
+    .sec-grid{grid-template-columns:1fr}
+    .sec-item{padding:13px}
+    .sec-item-head{display:block}
+    .sec-badges{justify-content:flex-start;margin-top:9px}
+    .sec-counts{gap:12px}
+    .sec-count{min-width:76px}
+    .sec-count b{font-size:24px}
+    .sec-foot{display:block}
+    .sec-foot div+div{margin-top:6px}
+  }
+
   /* Reactor Core terminal */
   .rc-term{position:relative;background:#020604;border:1px solid var(--green-dim);
     border-radius:12px;padding:16px;min-width:0;overflow:hidden;
@@ -394,6 +430,265 @@
     #eye-panel-conf{display:none}
     .eye-panel-actions button{width:38px;height:38px}
   }
+
+  /* fluent-override: Fluent UI 2 dark tokens, vanilla (no React) */
+  :root{
+    --colorNeutralBackground1:#292929; --colorNeutralBackground2:#1f1f1f;
+    --colorNeutralBackground3:#141414; --colorNeutralBackground4:#0f0f0f;
+    --colorNeutralStroke1:#666666; --colorNeutralStroke2:#525252;
+    --colorNeutralStrokeAccessible:#adadad;
+    --colorNeutralForeground1:#ffffff; --colorNeutralForeground2:#d6d6d6;
+    --colorNeutralForeground3:#adadad;
+    --colorBrandBackground:#8764b8; --colorBrandBackgroundHover:#9b7ec4;
+    --colorBrandBackgroundPressed:#744da9; --colorBrandForeground1:#c8aef0;
+    --colorBrandStroke1:#8764b8;
+    --colorPaletteGreenForeground1:#54b054; --colorPaletteRedForeground1:#f1707b;
+    --colorPaletteYellowForeground1:#fce100; --colorPaletteTealForeground2:#4fd2c2;
+    --shadow4:0 0 2px rgba(0,0,0,.36),0 2px 4px rgba(0,0,0,.42);
+    --shadow8:0 0 2px rgba(0,0,0,.36),0 4px 8px rgba(0,0,0,.42);
+    --shadow16:0 0 2px rgba(0,0,0,.36),0 8px 16px rgba(0,0,0,.42);
+    --borderRadiusMedium:4px; --borderRadiusLarge:6px; --borderRadiusXLarge:8px;
+    --fontFamilyBase:"Segoe UI","Segoe UI Web (West European)",system-ui,sans-serif;
+    --bg:var(--colorNeutralBackground3); --panel:var(--colorNeutralBackground2);
+    --panel2:var(--colorNeutralBackground1); --line:var(--colorNeutralStroke2);
+    --text:var(--colorNeutralForeground1); --muted:var(--colorNeutralForeground3);
+    --green:var(--colorPaletteGreenForeground1); --green-dim:#3f7a3f;
+    --cyan:var(--colorPaletteTealForeground2); --amber:#f7b731;
+    --sith:#ff2e3f; --sith-dim:#8f1220; --sith-bg:#12040a;
+  }
+  body{font-family:var(--fontFamilyBase);background:var(--colorNeutralBackground3)}
+  header{background:var(--colorNeutralBackground2);border-color:var(--colorNeutralStroke2);
+    border-radius:var(--borderRadiusXLarge);box-shadow:var(--shadow8)}
+  .ds-wrap{filter:drop-shadow(0 0 18px rgba(255,46,63,.28))}
+  h1 span{color:var(--colorBrandForeground1);text-shadow:0 0 18px rgba(135,100,184,.5)}
+  .live{border-color:var(--colorBrandStroke1);color:var(--colorBrandForeground1)}
+  .live i{background:var(--sith);box-shadow:0 0 10px var(--sith)}
+  .tab-btn{background:var(--colorNeutralBackground2);border-color:var(--colorNeutralStroke2);
+    border-radius:var(--borderRadiusMedium);display:inline-flex;align-items:center;gap:8px;
+    transition:background .1s,color .1s,border-color .1s}
+  .tab-btn:hover{background:var(--colorNeutralBackground1);color:var(--text);border-color:var(--colorNeutralStrokeAccessible)}
+  .tab-btn.active{color:#fff;border-color:var(--colorBrandStroke1);
+    background:var(--colorBrandBackground);box-shadow:var(--shadow4)}
+  .tab-btn.active:hover{background:var(--colorBrandBackgroundHover)}
+  .tab-btn:active{background:var(--colorBrandBackgroundPressed)}
+  .card{background:var(--colorNeutralBackground1);border-color:var(--colorNeutralStroke2);
+    border-radius:var(--borderRadiusXLarge);box-shadow:var(--shadow4)}
+  .card h2{align-items:center}
+  .bignum{color:var(--colorBrandForeground1);text-shadow:0 0 24px rgba(135,100,184,.4)}
+  .clear{color:var(--green);text-shadow:none}
+  .track{background:var(--colorNeutralBackground4)}
+  .fill{background:var(--colorBrandBackground)}
+  .bar-row .fill.cyan{background:#0e7a6d}
+  button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{
+    outline:2px solid var(--colorBrandForeground1);outline-offset:2px}
+  .mini-btn,.admin-btn,.modal-close{background:var(--colorNeutralBackground1);
+    border-color:var(--colorNeutralStrokeAccessible);border-radius:var(--borderRadiusMedium);
+    box-shadow:var(--shadow4);transition:background .1s}
+  .mini-btn:hover,.admin-btn:hover{background:#383838;color:#fff;border-color:var(--colorNeutralStrokeAccessible)}
+  .admin-btn.danger:hover{border-color:var(--sith);color:#ffb3b8}
+  .fing-controls input[type="search"],.fing-controls select,.cast-url input{
+    background:var(--colorNeutralBackground4);border-color:var(--colorNeutralStrokeAccessible);
+    border-radius:var(--borderRadiusMedium)}
+  .fing-controls input[type="search"]:focus,.fing-controls select:focus,.cast-url input:focus{
+    border-color:var(--colorBrandStroke1);box-shadow:0 0 0 1px var(--colorBrandStroke1)}
+  .cast-dev{border-radius:var(--borderRadiusLarge)}
+  .cast-dev:hover{border-color:var(--colorNeutralStrokeAccessible)}
+  .cast-dev.sel{border-color:var(--colorBrandStroke1);background:#2d2440;box-shadow:var(--shadow4)}
+  .vol-row input[type="range"]{accent-color:var(--colorBrandBackground)}
+  .ptt-btn{background:var(--colorNeutralBackground1);border-color:var(--colorNeutralStrokeAccessible);
+    border-radius:var(--borderRadiusXLarge);box-shadow:var(--shadow8)}
+  .ptt-btn:hover{border-color:var(--colorBrandStroke1);color:var(--colorBrandForeground1)}
+  .modal{background:var(--colorNeutralBackground1);border-color:var(--colorNeutralStroke2);
+    border-radius:var(--borderRadiusXLarge);box-shadow:var(--shadow16)}
+  .modal-head h2 b{color:var(--colorBrandForeground1)}
+  .modal tr.focus td{background:rgba(135,100,184,.22)}
+  footer{background:var(--colorNeutralBackground2);border-radius:var(--borderRadiusXLarge)}
+  footer a{color:var(--colorBrandForeground1)}
+  .admin-group,.cleanup-row{background:var(--colorNeutralBackground2);border-radius:var(--borderRadiusLarge)}
+  .ver-badge{border-radius:var(--borderRadiusMedium)}
+  .ver-badge.current{color:var(--green);border-color:#3f7a3f}
+  .ver-badge.pinned{color:var(--colorBrandForeground1);border-color:var(--colorBrandStroke1)}
+  .sec-upd-link,.ver-details summary{color:var(--colorBrandForeground1)}
+  .ds-icon{width:18px;height:18px;flex:0 0 auto;stroke:currentColor;fill:none;
+    stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:-3px}
+  .card h2 .ds-icon{color:var(--colorBrandForeground1);margin-right:2px}
+  .card h2 .h2-label{display:inline-flex;align-items:center;gap:8px;min-width:0}
+  #tab-reactor .card h2 .ds-icon,#tab-eye .card h2 .ds-icon{color:var(--sith)}
+  @media (max-width:700px){.tab-btn{padding:10px 14px}.ds-icon{width:16px;height:16px}}
+
+  /* Sith red: Reactor Core */
+  #tab-reactor .rc-term{background:var(--sith-bg);border-color:var(--sith-dim);
+    box-shadow:inset 0 0 60px rgba(255,46,63,.10),0 0 18px rgba(255,46,63,.18)}
+  #tab-reactor .rc-head{color:var(--sith);border-bottom-color:#4a0d16}
+  #tab-reactor .rc-head b{color:var(--amber)}
+  #tab-reactor .rc-log{color:#ffd7db;scrollbar-color:var(--sith-dim) var(--sith-bg)}
+  #tab-reactor .rc-line .rc-prompt{color:var(--sith)}
+  #tab-reactor .rc-line.user{color:#fff1f2}
+  #tab-reactor .rc-line.cmd{color:#ff9aa5}
+  #tab-reactor .rc-line.core{color:#ffd7db}
+  #tab-reactor .rc-line.core .rc-tag{color:var(--sith)}
+  #tab-reactor .rc-line.sys{color:#c46a74}
+  #tab-reactor .rc-cursor{background:var(--sith);box-shadow:0 0 8px var(--sith)}
+  #tab-reactor .rc-form input{background:#1c050a;border-color:var(--sith-dim);color:#fff1f2}
+  #tab-reactor .rc-form input:focus{border-color:var(--sith);box-shadow:0 0 12px rgba(255,46,63,.35)}
+  #tab-reactor .rc-form button{background:#3d0a10;border-color:var(--sith-dim);color:#ffb3b8}
+  #tab-reactor .rc-form button:hover{background:#57101a;color:#fff}
+  #tab-reactor .rc-cmd:hover{border-color:var(--sith-dim)}
+  #tab-reactor .rc-cmd code{color:var(--sith)}
+
+  /* Sith red: The Eye scanner */
+  #tab-eye .eye-stage{background:#0d0205;border-color:var(--sith-dim);
+    box-shadow:inset 0 0 80px rgba(255,46,63,.12),0 0 18px rgba(255,46,63,.18)}
+  #tab-eye .eye-zoom button{border-color:rgba(255,46,63,.6);color:var(--sith)}
+  #tab-eye .eye-zoom-level{color:var(--sith);border-color:rgba(255,46,63,.45)}
+  #tab-eye .eye-reticle{border-color:rgba(255,46,63,.6)}
+  #tab-eye .eye-reticle::before,#tab-eye .eye-reticle::after{background:rgba(255,46,63,.6)}
+  #tab-eye .eye-scan{background:linear-gradient(90deg,transparent,var(--sith),transparent);
+    box-shadow:0 0 14px var(--sith)}
+  #tab-eye .eye-idle{color:#ffd7db;background:radial-gradient(circle at 50% 45%,rgba(255,46,63,.12),transparent 60%)}
+  #tab-eye .eye-idle-title{color:var(--sith)}
+  #tab-eye .eye-idle p{color:#e8a7ae}
+  #tab-eye .eye-hud,#tab-eye .eye-vitals,#tab-eye .eye-vitals-bl{color:#ff8f9a;
+    border-color:rgba(255,46,63,.45)}
+  #tab-eye .eye-btn{background:#2a0d10;border-color:var(--sith-dim);color:#ffb3b8}
+  #tab-eye .eye-btn:hover{background:#3d0a10;color:#fff}
+  #tab-eye .eye-btn.primary{background:#57101a;box-shadow:0 0 14px rgba(255,46,63,.3);color:#fff}
+  #tab-eye .eye-panel{border-color:var(--sith-dim);
+    background:linear-gradient(135deg,rgba(255,46,63,.10),rgba(0,0,0,.25))}
+  #tab-eye .eye-panel.floating{background:rgba(24,4,9,.95)}
+  #tab-eye .eye-panel-head{color:var(--sith)}
+  #tab-eye .eye-panel-actions button{border-color:rgba(255,46,63,.6);color:#ffb3b8}
+  #tab-eye .eye-progress-track{border-color:rgba(255,46,63,.6)}
+  #tab-eye .eye-progress-fill{background:linear-gradient(90deg,#7a0e18,var(--sith),#ffb3b8);
+    box-shadow:0 0 12px rgba(255,46,63,.65)}
+  #tab-eye .eye-progress-meta{color:#ff8f9a}
+
+
+  /* pitchblack-override: Fluent structure, pitch-black surfaces, red buttons.
+     Starfield (.stars) intentionally untouched. */
+  :root{
+    --colorNeutralBackground1:#000000; --colorNeutralBackground2:#000000;
+    --colorNeutralBackground3:#000000; --colorNeutralBackground4:#000000;
+    --colorNeutralStroke1:#3a3a3a; --colorNeutralStroke2:#2a2a2a;
+    --colorNeutralStrokeAccessible:#8f1220;
+    --colorBrandBackground:#c8102e; --colorBrandBackgroundHover:#ff2e3f;
+    --colorBrandBackgroundPressed:#8f1220; --colorBrandForeground1:#ff8f9a;
+    --colorBrandStroke1:#c8102e;
+    --bg:#000000; --panel:#000000; --panel2:#000000; --line:#2a2a2a;
+  }
+  html,body{background:#000000}
+  header,.card,footer,.modal,.admin-group,.cleanup-row,.cast-dev,.rc-cmd,
+  .ver-card,.sec-upd-card,.flag,.alert-item{background:#000000}
+  header,.card{border-color:#2a2a2a;box-shadow:0 0 0 1px rgba(200,16,46,.08),var(--shadow4)}
+  h1 span{color:#ff2e3f;text-shadow:0 0 18px rgba(255,46,63,.55)}
+  .bignum{color:#ff2e3f;text-shadow:0 0 24px rgba(255,46,63,.4)}
+  .live{border-color:#8f1220;color:#ff8f9a;background:#000000}
+  .card h2 .ds-icon{color:#ff2e3f}
+  .track{background:#111111}
+  .fill{background:linear-gradient(90deg,#8f1220,#ff2e3f)}
+  .bar-row .fill.cyan{background:linear-gradient(90deg,#8f1220,#ff2e3f)}
+  .bar-row .fill.amber{background:linear-gradient(90deg,#7a5200,#ffb000)}
+  .kv{border-bottom-color:#1c1c1c}
+  td,th{border-bottom-color:#1c1c1c}
+  input,select,textarea{background:#000000!important;border-color:#3a3a3a;color:#ffffff}
+  input:focus,select:focus,textarea:focus{border-color:#ff2e3f!important;
+    box-shadow:0 0 0 1px #ff2e3f!important;outline:none}
+  button:focus-visible,a:focus-visible{outline:2px solid #ff2e3f;outline-offset:2px}
+  /* Every button: black/red at rest, red fill on hover, brighter when active. */
+  button{background:#000000;border:1px solid #8f1220;color:#ffb3b8;
+    transition:background .1s,color .1s,border-color .1s}
+  button:hover{background:#c8102e;border-color:#ff2e3f;color:#ffffff}
+  button:active{background:#ff2e3f;border-color:#ff2e3f;color:#ffffff}
+  button:disabled{opacity:.45;cursor:wait}
+  .tab-btn{background:#000000;border-color:#2a2a2a;color:#d6d6d6}
+  .tab-btn:hover{background:#c8102e;border-color:#ff2e3f;color:#ffffff}
+  .tab-btn.active{background:#c8102e;border-color:#ff2e3f;color:#ffffff;
+    box-shadow:0 0 14px rgba(255,46,63,.35)}
+  .tab-btn.active:hover{background:#ff2e3f}
+  .mini-btn,.admin-btn,.modal-close,.cleanup-master,.ptt-btn,.cast-dev.sel{
+    background:#000000;border-color:#8f1220;color:#ffb3b8}
+  .mini-btn:hover,.admin-btn:hover,.modal-close:hover,.cleanup-master:hover,
+  .ptt-btn:hover{background:#c8102e;border-color:#ff2e3f;color:#ffffff}
+  .admin-btn.danger,.cleanup-master{border-color:#ff2e3f;color:#ffffff;background:#57101a}
+  .admin-btn.danger:hover,.cleanup-master:hover{background:#ff2e3f}
+  .cast-dev.sel{background:#1c050a;border-color:#ff2e3f;box-shadow:0 0 12px rgba(255,46,63,.25)}
+  .vol-row input[type="range"]{accent-color:#ff2e3f}
+  .modal tr.focus td{background:rgba(200,16,46,.22)}
+  footer a,.sec-upd-link,.ver-details summary{color:#ff8f9a}
+  .ver-badge.pinned{color:#ff8f9a;border-color:#8f1220}
+  /* DNS health panel filling the Where Queries Go card */
+  .dns-health{margin-top:16px;border-top:1px solid #2a2a2a;padding-top:14px}
+  .dns-health h3{font-size:11px;letter-spacing:.22em;color:#adadad;
+    text-transform:uppercase;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+  .dns-health h3 .ds-icon{color:#ff2e3f}
+  .dns-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .dns-stat{background:#000000;border:1px solid #2a2a2a;border-radius:6px;padding:10px 12px}
+  .dns-stat .v{font-family:ui-monospace,Consolas,monospace;font-size:22px;color:#ffffff}
+  .dns-stat .v.red{color:#ff2e3f}.dns-stat .v.amber{color:#ffb000}
+  .dns-stat .k{font-size:10px;letter-spacing:.16em;color:#adadad;
+    text-transform:uppercase;margin-top:3px}
+  .dns-spark{margin-top:12px;background:#000000;border:1px solid #2a2a2a;
+    border-radius:6px;padding:10px 12px}
+  .dns-spark .lbl{display:flex;justify-content:space-between;font-size:11px;
+    letter-spacing:.14em;color:#adadad;text-transform:uppercase;margin-bottom:6px}
+  .dns-spark svg{display:block;width:100%;height:44px}
+  .dns-note{color:#8a8f98;font-size:12px;margin-top:10px}
+  @media (max-width:700px){.dns-grid{grid-template-columns:1fr 1fr}
+    .dns-stat .v{font-size:18px}}
+
+
+  /* Black-metal Death Star header graphic (inline SVG, same footprint). */
+  .ds-wrap{filter:drop-shadow(0 0 20px rgba(255,20,40,.34))}
+  .ds-beam-main{animation:dsBeamPulse 2.8s ease-in-out infinite}
+  .ds-beam-core{animation:dsBeamCore 2.8s ease-in-out infinite}
+  .ds-dish-core{animation:dsDishCore 2.8s ease-in-out infinite;transform-origin:82px 40px}
+  @keyframes dsBeamPulse{0%,100%{opacity:.72}50%{opacity:1}}
+  @keyframes dsBeamCore{0%,100%{opacity:.82}50%{opacity:1}}
+  @keyframes dsDishCore{0%,100%{opacity:.86}50%{opacity:1}}
+  @media (prefers-reduced-motion:reduce){.ds-beam-main,.ds-beam-core,.ds-dish-core{animation:none}}
+
+  /* Overview density pass: cards size to content, paired panels share rows. */
+  #tab-overview .grid{align-items:start}
+  #tab-overview .card{padding:16px}
+  #tab-overview .bar-row{margin:8px 0}
+  .s5{grid-column:span 5}.s7{grid-column:span 7}
+  @media (max-width:980px){.s5,.s7{grid-column:span 12}}
+  .overview-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:16px;border-top:1px solid #2a2a2a;padding-top:14px}
+  .overview-mini{border:1px solid #2a2a2a;border-radius:6px;padding:10px 12px;background:#000}
+  .overview-mini .v{font-family:ui-monospace,Consolas,monospace;font-size:21px;color:#fff}
+  .overview-mini .k{font-size:10px;letter-spacing:.15em;color:#adadad;text-transform:uppercase;margin-top:3px}
+  .card-foot{margin-top:12px;border-top:1px solid #2a2a2a;padding-top:10px;color:#adadad;font-size:12.5px;line-height:1.5}
+  .card-foot b{color:#fff;font-family:ui-monospace,Consolas,monospace}
+  .clear-sub{color:#adadad;font-size:13px;line-height:1.55;margin-top:10px}
+  .clear-sub b{color:#fff;font-family:ui-monospace,Consolas,monospace}
+  .qtype-wrap{display:grid;grid-template-columns:170px 1fr;gap:18px;align-items:center}
+  .qtype-donut{width:170px;height:170px;display:block;margin:auto}
+  .qtype-center{font-family:ui-monospace,Consolas,monospace;fill:#fff;font-size:19px;font-weight:700}
+  .qtype-center-sub{fill:#adadad;font-size:8.5px;letter-spacing:.14em;text-transform:uppercase}
+  .qtype-legend{min-width:0}
+  .qtype-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto auto;gap:9px;align-items:center;padding:7px 0;border-bottom:1px solid #1c1c1c;font-size:13px}
+  .qtype-row:last-child{border-bottom:0}
+  .qtype-swatch{width:10px;height:10px;border-radius:2px}
+  .qtype-row .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .qtype-row b{font-family:ui-monospace,Consolas,monospace}
+  .qtype-row .share{color:#adadad;min-width:48px;text-align:right}
+  .fleet-table th:last-child,.fleet-table td:last-child{text-align:right}
+  .fleet-table th:nth-child(2),.fleet-table td:nth-child(2){text-align:center}
+  #cleanup-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #cleanup-list .cleanup-row{margin:0;align-items:flex-start}
+  .cleanup-row small{line-height:1.45;overflow-wrap:anywhere;white-space:normal}
+  .cleanup-row .grow b{overflow-wrap:anywhere}
+  .admin-groups{align-items:start}
+  .admin-group{min-height:0}
+  @media (max-width:980px){#cleanup-list{grid-template-columns:1fr}}
+  @media (max-width:700px){
+    .overview-strip{grid-template-columns:repeat(3,1fr);gap:7px}
+    .overview-mini{padding:8px}.overview-mini .v{font-size:16px}.overview-mini .k{font-size:8.5px;letter-spacing:.08em}
+    .qtype-wrap{grid-template-columns:132px 1fr;gap:12px}.qtype-donut{width:132px;height:132px}
+    .qtype-row{grid-template-columns:10px minmax(0,1fr) auto;gap:7px}.qtype-row .share{display:none}
+    .fleet-table td,.fleet-table th{padding:8px 3px;font-size:12.5px}
+  }
+  @media (max-width:430px){.qtype-wrap{grid-template-columns:1fr}.qtype-row .share{display:block}}
 </style>
 </head>
 <body><script>
@@ -404,29 +699,146 @@ if(r.status===401&&String(url).startsWith('/api/')){location.href='/login';}
 return r;};})();
 </script>
 
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><symbol id="ds-overview" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 13l4-4"/><path d="M5 20h14"/></symbol><symbol id="ds-devices" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="10" rx="2"/><rect x="17" y="10" width="4" height="9" rx="1"/><path d="M7 19h6"/></symbol><symbol id="ds-cast" viewBox="0 0 24 24"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 6a14 14 0 0 1 14 14"/><circle cx="5" cy="19" r="1.4" fill="currentColor"/><path d="M13 4h7v7"/></symbol><symbol id="ds-traffic" viewBox="0 0 24 24"><path d="M4 17l5-6 4 3 7-8"/><path d="M15 6h5v5"/></symbol><symbol id="ds-security" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></symbol><symbol id="ds-versions" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></symbol><symbol id="ds-reactor" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8" stroke-dasharray="4 3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol><symbol id="ds-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol><symbol id="ds-dns" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></symbol><symbol id="ds-vitals" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></symbol><symbol id="ds-internet" viewBox="0 0 24 24"><path d="M5 19a10 10 0 0 1 14 0M8 15.5a6 6 0 0 1 8 0"/><circle cx="12" cy="19" r="1.4" fill="currentColor"/><path d="M2.5 15a14 14 0 0 1 19 0"/></symbol><symbol id="ds-services" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><circle cx="8" cy="7.5" r="1" fill="currentColor"/><circle cx="8" cy="16.5" r="1" fill="currentColor"/></symbol><symbol id="ds-alerts" viewBox="0 0 24 24"><path d="M12 4L2.5 20h19z"/><path d="M12 10v4"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></symbol><symbol id="ds-blocked" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.5 5.5l13 13"/></symbol><symbol id="ds-queried" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></symbol><symbol id="ds-clients" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.5 2.7-5.5 6-5.5s6 2 6 5.5"/><path d="M16 5a3.5 3.5 0 0 1 0 6.5M18 14.7c1.8.8 3 2.5 3 5.3"/></symbol><symbol id="ds-fleet" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="10" cy="18" r="2.5"/><path d="M8.2 7l7.3.7M7.2 8.2l1.8 7.3M16.4 10.2l-4.2 5.6"/></symbol><symbol id="ds-cleanup" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/></symbol><symbol id="ds-command" viewBox="0 0 24 24"><path d="M4 5l6 6-6 6M12 19h8"/></symbol><symbol id="ds-playing" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/></symbol><symbol id="ds-playback" viewBox="0 0 24 24"><path d="M6 5v14M18 5v14M10 8l6 4-6 4z"/></symbol><symbol id="ds-url" viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7L12.5 19"/></symbol><symbol id="ds-playlist" viewBox="0 0 24 24"><path d="M4 6h12M4 11h12M4 16h7"/><path d="M16 14l6 3-6 3z"/></symbol><symbol id="ds-ptt" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol><symbol id="ds-interface" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 11v.1M11 11v.1M7 14h6"/></symbol><symbol id="ds-talkers" viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-8"/></symbol><symbol id="ds-flows" viewBox="0 0 24 24"><path d="M4 7h13M14 4l3 3-3 3M20 17H7M10 14l-3 3 3 3"/></symbol><symbol id="ds-suricata" viewBox="0 0 24 24"><path d="M12 3v3M8 5l2 2M16 5l-2 2"/><ellipse cx="12" cy="14" rx="6" ry="7"/><path d="M12 8v13M6.5 11H3M17.5 11H21M7 18l-3 2M17 18l3 2"/></symbol><symbol id="ds-scan" viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/><path d="M4 12h16"/></symbol><symbol id="ds-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.2" fill="currentColor"/></symbol><symbol id="ds-system" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></symbol><symbol id="ds-package" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></symbol><symbol id="ds-docker" viewBox="0 0 24 24"><path d="M3 15h18l-2 4H7z"/><path d="M6 15v-3h4v3M11 15V9h4v6M16 15v-3h3v3"/></symbol><symbol id="ds-deathstar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><circle cx="16" cy="8.5" r="2.6"/><circle cx="16" cy="8.5" r=".7" fill="currentColor"/></symbol></defs></svg>
 <div class="stars" id="stars"></div>
 <div class="wrap">
   <header>
     <div class="ds-wrap">
-      <svg class="ds" viewBox="0 0 120 120" aria-hidden="true">
+      <svg class="ds" viewBox="0 0 120 120" role="img" aria-label="Black metal Death Star firing a red laser">
         <defs>
-          <radialGradient id="sphere" cx="38%" cy="30%" r="78%">
-            <stop offset="0%" stop-color="#a7adb8"/><stop offset="45%" stop-color="#5b606b"/>
-            <stop offset="100%" stop-color="#141519"/>
+          <radialGradient id="dsSphere" cx="34%" cy="26%" r="82%">
+            <stop offset="0%" stop-color="#565d68"/><stop offset="24%" stop-color="#2b2f36"/>
+            <stop offset="58%" stop-color="#101216"/><stop offset="86%" stop-color="#030304"/>
+            <stop offset="100%" stop-color="#000000"/>
           </radialGradient>
-          <radialGradient id="dish" cx="50%" cy="42%" r="68%">
-            <stop offset="0%" stop-color="#3a3f47"/><stop offset="70%" stop-color="#141519"/>
-            <stop offset="100%" stop-color="#000"/>
+          <radialGradient id="dsDish" cx="50%" cy="50%" r="55%">
+            <stop offset="0%" stop-color="#2a0509"/><stop offset="28%" stop-color="#09090b"/>
+            <stop offset="68%" stop-color="#1d2026"/><stop offset="100%" stop-color="#454b55"/>
           </radialGradient>
+          <radialGradient id="dsCoreGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#ffffff"/><stop offset="22%" stop-color="#ffd7da"/>
+            <stop offset="48%" stop-color="#ff2e3f"/><stop offset="100%" stop-color="#ff2e3f" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="dsBeamGrad" x1="82" y1="40" x2="120" y2="2" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#ffffff"/><stop offset="18%" stop-color="#ffb3b8"/>
+            <stop offset="45%" stop-color="#ff2e3f"/><stop offset="100%" stop-color="#c8102e"/>
+          </linearGradient>
+          <clipPath id="dsClip"><circle cx="58" cy="62" r="54"/></clipPath>
+          <filter id="dsBlur6" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="5"/></filter>
+          <filter id="dsBlur2" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="1.8"/></filter>
+          <filter id="dsSoft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3"/></filter>
         </defs>
-        <circle cx="60" cy="60" r="56" fill="url(#sphere)" stroke="#000" stroke-width="1.5"/>
-        <rect x="4" y="57" width="112" height="6" fill="#0e0f12" opacity=".9"/>
-        <rect x="4" y="57" width="112" height="1.2" fill="#43484f" opacity=".8"/>
-        <path d="M16 24 A56 56 0 0 1 58 5" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="2"/>
-        <circle cx="80" cy="42" r="15" fill="url(#dish)" stroke="#2a2d33"/>
-        <circle cx="80" cy="42" r="5" fill="#08090b"/>
-        <line class="beam" x1="80" y1="42" x2="118" y2="4" stroke="#8dff5e" stroke-width="1.6"/>
-        <circle class="beam-dot" cx="118" cy="4" r="2.6" fill="#c8ffa8"/>
+
+        <!-- Outer red atmosphere / firing glow -->
+        <circle cx="58" cy="62" r="55" fill="none" stroke="#ff2e3f" stroke-opacity=".16" stroke-width="5" filter="url(#dsBlur6)"/>
+        <path d="M82 40 L120 2" stroke="#c8102e" stroke-width="13" stroke-linecap="round" opacity=".24" filter="url(#dsBlur6)"/>
+
+        <!-- Black-metal sphere -->
+        <circle cx="58" cy="62" r="54" fill="url(#dsSphere)"/>
+        <g clip-path="url(#dsClip)">
+          <!-- broad metal sheen and shadow -->
+          <ellipse cx="38" cy="31" rx="42" ry="24" fill="#ffffff" opacity=".10" filter="url(#dsSoft)" transform="rotate(-24 38 31)"/>
+          <ellipse cx="88" cy="94" rx="48" ry="34" fill="#000000" opacity=".58" filter="url(#dsSoft)"/>
+          <path d="M8 94 A54 54 0 0 0 104 104" fill="none" stroke="#ff2e3f" stroke-opacity=".30" stroke-width="7" filter="url(#dsBlur6)"/>
+
+          <!-- panel texture: latitude seams -->
+          <g fill="none" stroke="#050607" stroke-width="1.15" opacity=".78">
+            <path d="M5 38 Q58 27 111 38"/><path d="M4 49 Q58 40 112 49"/>
+            <path d="M4 76 Q58 86 112 76"/><path d="M9 91 Q58 101 107 91"/>
+            <path d="M20 104 Q58 111 96 104"/>
+          </g>
+          <g fill="none" stroke="#59616d" stroke-width=".65" opacity=".42">
+            <path d="M5 39.2 Q58 28.2 111 39.2"/><path d="M4 50.2 Q58 41.2 112 50.2"/>
+            <path d="M4 77.2 Q58 87.2 112 77.2"/><path d="M9 92.2 Q58 102.2 107 92.2"/>
+          </g>
+          <!-- panel texture: longitude seams -->
+          <g fill="none" stroke="#050607" stroke-width="1.05" opacity=".72">
+            <path d="M30 12 Q18 62 30 112"/><path d="M46 8.5 Q39 62 46 115.5"/>
+            <path d="M62 8 Q61 62 62 116"/><path d="M78 11 Q84 62 78 113"/>
+            <path d="M94 20 Q106 62 94 104"/>
+          </g>
+          <g fill="none" stroke="#4b525d" stroke-width=".55" opacity=".36">
+            <path d="M31.2 12 Q19.2 62 31.2 112"/><path d="M47.2 8.5 Q40.2 62 47.2 115.5"/>
+            <path d="M79.2 11 Q85.2 62 79.2 113"/><path d="M95.2 20 Q107.2 62 95.2 104"/>
+          </g>
+          <!-- machined panel blocks -->
+          <g fill="#ffffff" opacity=".045">
+            <path d="M13 42 L39 36 L40 48 L10 53 Z"/><path d="M48 32 L72 30 L73 43 L47 45 Z"/>
+            <path d="M16 79 L43 84 L42 96 L20 92 Z"/><path d="M66 82 L96 77 L101 91 L70 98 Z"/>
+            <path d="M36 98 L61 101 L60 112 L40 110 Z"/>
+          </g>
+          <g fill="#000000" opacity=".28">
+            <path d="M39 36 L58 33 L58 46 L40 48 Z"/><path d="M73 43 L91 46 L88 56 L72 55 Z"/>
+            <path d="M43 84 L64 86 L64 99 L42 96 Z"/><path d="M10 65 L34 62 L34 76 L12 79 Z"/>
+          </g>
+          <!-- tiny lit ports / surface detail -->
+          <g fill="#cfd6df" opacity=".52">
+            <circle cx="24" cy="45" r=".8"/><circle cx="35" cy="42" r=".7"/><circle cx="52" cy="37" r=".8"/>
+            <circle cx="19" cy="84" r=".8"/><circle cx="31" cy="88" r=".7"/><circle cx="51" cy="92" r=".8"/>
+            <circle cx="72" cy="90" r=".7"/><circle cx="88" cy="84" r=".8"/><circle cx="45" cy="106" r=".7"/>
+            <rect x="25" y="69" width="5" height="1.2"/><rect x="68" y="69" width="6" height="1.2"/>
+            <rect x="38" y="52" width="4" height="1"/><rect x="91" y="66" width="4" height="1"/>
+          </g>
+          <g fill="#ff5a67" opacity=".72">
+            <circle cx="29" cy="96" r=".8"/><circle cx="83" cy="96" r=".8"/><circle cx="98" cy="57" r=".7"/>
+          </g>
+
+          <!-- equatorial trench -->
+          <rect x="3" y="58.5" width="110" height="7" fill="#020203"/>
+          <rect x="3" y="58.5" width="110" height="1.15" fill="#69717d" opacity=".72"/>
+          <rect x="3" y="64.35" width="110" height="1.15" fill="#000000"/>
+          <g stroke="#2d323a" stroke-width="1" opacity=".85">
+            <path d="M14 59v6M25 59v6M36 59v6M47 59v6M58 59v6M69 59v6M80 59v6M91 59v6M102 59v6"/>
+          </g>
+          <g fill="#aeb6c2" opacity=".55">
+            <rect x="18" y="61.4" width="3" height="1"/><rect x="40" y="61.4" width="3" height="1"/>
+            <rect x="62" y="61.4" width="3" height="1"/><rect x="84" y="61.4" width="3" height="1"/>
+          </g>
+        </g>
+
+        <!-- rim light -->
+        <circle cx="58" cy="62" r="54" fill="none" stroke="#050607" stroke-width="1.6"/>
+        <path d="M17 27 A54 54 0 0 1 57 8.3" fill="none" stroke="#ffffff" stroke-opacity=".34" stroke-width="1.7" stroke-linecap="round"/>
+        <path d="M22 103 A54 54 0 0 0 101 96" fill="none" stroke="#ff2e3f" stroke-opacity=".58" stroke-width="1.8" stroke-linecap="round"/>
+
+        <!-- superlaser dish -->
+        <circle cx="82" cy="40" r="17" fill="#050607" opacity=".72" filter="url(#dsBlur2)"/>
+        <circle cx="82" cy="40" r="16" fill="url(#dsDish)" stroke="#59616d" stroke-width="1.15"/>
+        <circle cx="82" cy="40" r="12.6" fill="none" stroke="#050607" stroke-width="1.4" opacity=".85"/>
+        <circle cx="82" cy="40" r="12.6" fill="none" stroke="#454c57" stroke-width=".55" opacity=".65"/>
+        <circle cx="82" cy="40" r="8.8" fill="#070708" stroke="#30363f" stroke-width="1"/>
+        <g stroke="#454c57" stroke-width=".75" opacity=".72">
+          <path d="M82 24.5v6M82 49.5v6M66.5 40h6M91.5 40h6M71 29l4.2 4.2M88.8 46.8L93 51M93 29l-4.2 4.2M75.2 46.8L71 51"/>
+        </g>
+        <path d="M69.5 31.5 A14.5 14.5 0 0 1 83 25.6" fill="none" stroke="#ffffff" stroke-opacity=".38" stroke-width="1.2" stroke-linecap="round"/>
+        <circle cx="82" cy="40" r="5.2" fill="#160207" stroke="#8f1220" stroke-width="1"/>
+
+        <!-- converging tributary beams -->
+        <g stroke="#ff2e3f" stroke-linecap="round" opacity=".82" filter="url(#dsBlur2)">
+          <path d="M70 30 L82 40" stroke-width="1.15"/><path d="M94 30 L82 40" stroke-width="1.15"/>
+          <path d="M69 50 L82 40" stroke-width="1.05"/><path d="M95 50 L82 40" stroke-width="1.05"/>
+          <path d="M82 25 L82 40" stroke-width="1"/>
+        </g>
+
+        <!-- main red laser beam to the corner, layered for glow -->
+        <g class="ds-beam-main" stroke-linecap="round">
+          <path d="M82 40 L120 2" stroke="#8f1220" stroke-width="10" opacity=".34" filter="url(#dsBlur6)"/>
+          <path d="M82 40 L120 2" stroke="#ff2e3f" stroke-width="5.2" opacity=".58" filter="url(#dsBlur2)"/>
+          <path d="M82 40 L120 2" stroke="url(#dsBeamGrad)" stroke-width="2.7"/>
+        </g>
+        <path class="ds-beam-core" d="M82 40 L120 2" stroke="#ffffff" stroke-width="1.05" stroke-linecap="round"/>
+        <path d="M91 31 L120 2" stroke="#ffd7da" stroke-width=".55" stroke-linecap="round" opacity=".75"/>
+
+        <!-- dish core flare and sparks -->
+        <circle class="ds-dish-core" cx="82" cy="40" r="11" fill="url(#dsCoreGlow)"/>
+        <circle cx="82" cy="40" r="2.35" fill="#ffffff"/>
+        <g stroke="#ffb3b8" stroke-linecap="round" opacity=".9">
+          <path d="M82 31v-4M82 49v4M73 40h-4M91 40h4M75.5 33.5l-3-3M88.5 46.5l3 3M88.5 33.5l3-3M75.5 46.5l-3 3" stroke-width=".8"/>
+        </g>
+        <g fill="#ffb3b8">
+          <circle cx="98" cy="24" r="1"/><circle cx="106" cy="16" r=".75"/><circle cx="113" cy="9" r=".6"/>
+          <circle cx="93" cy="34" r=".65" opacity=".8"/><circle cx="104" cy="23" r=".55" opacity=".7"/>
+        </g>
       </svg>
     </div>
     <div>
@@ -443,14 +855,14 @@ return r;};})();
   <div class="banner" id="banner">LINK TO DEATHSTAR-CORE LOST &mdash; RETRYING</div>
 
   <nav class="tabs">
-    <button class="tab-btn active" data-tab="overview" onclick="showTab('overview')">Overview</button>
-    <button class="tab-btn" id="fing-tab-btn" data-tab="fing" onclick="showTab('fing')">Fing Devices</button>
-    <button class="tab-btn" id="cast-tab-btn" data-tab="cast" onclick="showTab('cast')">Cast</button>
-    <button class="tab-btn" id="traffic-tab-btn" data-tab="traffic" onclick="showTab('traffic')">Traffic</button>
-    <button class="tab-btn" id="security-tab-btn" data-tab="security" onclick="showTab('security')">Security</button>
-    <button class="tab-btn" id="versions-tab-btn" data-tab="versions" onclick="showTab('versions')">Versions</button>
-    <button class="tab-btn" id="reactor-tab-btn" data-tab="reactor" onclick="showTab('reactor')">Reactor Core</button>
-    <button class="tab-btn" id="eye-tab-btn" data-tab="eye" onclick="showTab('eye')">The Eye</button>
+    <button class="tab-btn active" data-tab="overview" onclick="showTab('overview')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-overview"/></svg>Overview</button>
+    <button class="tab-btn" id="fing-tab-btn" data-tab="fing" onclick="showTab('fing')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-devices"/></svg>Fing Devices</button>
+    <button class="tab-btn" id="cast-tab-btn" data-tab="cast" onclick="showTab('cast')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-cast"/></svg>Cast</button>
+    <button class="tab-btn" id="traffic-tab-btn" data-tab="traffic" onclick="showTab('traffic')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-traffic"/></svg>Traffic</button>
+    <button class="tab-btn" id="security-tab-btn" data-tab="security" onclick="showTab('security')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-security"/></svg>Security</button>
+    <button class="tab-btn" id="versions-tab-btn" data-tab="versions" onclick="showTab('versions')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-versions"/></svg>Versions</button>
+    <button class="tab-btn" id="reactor-tab-btn" data-tab="reactor" onclick="showTab('reactor')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-reactor"/></svg>Reactor Core</button>
+    <button class="tab-btn" id="eye-tab-btn" data-tab="eye" onclick="showTab('eye')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-eye"/></svg>The Eye</button>
   </nav>
 
   <div id="tab-overview">
@@ -464,6 +876,11 @@ return r;};})();
         <div class="stat"><div class="v" id="clients">&mdash;</div><div class="k">Clients</div></div>
         <div class="stat"><div class="v" id="domains-blocked">&mdash;</div><div class="k">Domains on blocklist</div></div>
         <div class="stat"><div class="v cyan" id="q-10m">&mdash;</div><div class="k">Queries last 10 min</div></div>
+      </div>
+      <div class="overview-strip">
+        <div class="overview-mini"><div class="v" id="ph-rate">&mdash;</div><div class="k">Queries / min</div></div>
+        <div class="overview-mini"><div class="v" id="ph-ads-10m">&mdash;</div><div class="k">Ads blocked / 10m</div></div>
+        <div class="overview-mini"><div class="v" id="ph-cache-share">&mdash;</div><div class="k">Cache share</div></div>
       </div>
     </section>
 
@@ -519,16 +936,31 @@ return r;};})();
     <section class="card s6">
       <h2 data-detail="destinations">Where Queries Go</h2>
       <div id="destinations"></div>
+      <div class="dns-health" id="dns-health">
+        <h3>DNS Health</h3>
+        <div class="dns-grid">
+          <div class="dns-stat"><div class="v red" id="dns-cache-hit">&mdash;</div><div class="k">Cache hit share</div></div>
+          <div class="dns-stat"><div class="v" id="dns-upstream">&mdash;</div><div class="k">Forwarded upstream</div></div>
+          <div class="dns-stat"><div class="v amber" id="dns-blocked-share">&mdash;</div><div class="k">Blocked share</div></div>
+          <div class="dns-stat"><div class="v" id="dns-rate">&mdash;</div><div class="k">Queries / min (10m avg)</div></div>
+        </div>
+        <div class="dns-spark">
+          <div class="lbl"><span>Query rate trend</span><b id="dns-spark-note">building&hellip;</b></div>
+          <svg id="dns-spark" viewBox="0 0 300 44" preserveAspectRatio="none" aria-hidden="true"><g stroke="#2a2a2a" stroke-width="1"><path d="M0 11H300M0 22H300M0 33H300"/></g><polygon id="dns-spark-area" fill="rgba(255,46,63,.18)" points=""/><polyline id="dns-spark-line" fill="none" stroke="#ff2e3f" stroke-width="2" points=""/></svg>
+        </div>
+        <div class="dns-note" id="dns-health-note">Shares are of the destinations Pi-hole reports today.</div>
+      </div>
     </section>
 
-    <section class="card s6">
+    <section class="card s5">
       <h2 data-detail="qtypes">Query Types</h2>
       <div id="qtypes"></div>
     </section>
 
-    <section class="card s12">
+    <section class="card s7">
       <h2 data-detail="fleet">Tailnet Fleet</h2>
-      <table>
+      <div class="card-foot" id="fleet-summary" style="margin:0 0 10px;border:0;padding:0">loading fleet&hellip;</div>
+      <table class="fleet-table">
         <thead><tr><th>Peer</th><th>Tailnet IP</th><th>Status</th></tr></thead>
         <tbody id="fleet"></tbody>
       </table>
@@ -562,17 +994,17 @@ return r;};})();
           <button class="admin-btn" data-action="restart_nodeexp" data-label="Restart Node exporter">Restart Node exporter</button>
           <button class="admin-btn" data-action="restart_ping" data-label="Restart Ping exporter">Restart Ping exporter</button>
           <button class="admin-btn" data-action="restart_speedtest" data-label="Restart Speedtest exporter">Restart Speedtest exporter</button>
+        </div>
+        <div class="admin-group">
+          <h3>Monitoring stack cont.</h3>
           <button class="admin-btn" data-action="restart_pihole-exporter" data-label="Restart Pi-hole exporter">Restart Pi-hole exporter</button>
           <button class="admin-btn" data-action="restart_fing" data-label="Restart Fing agent">Restart Fing agent</button>
           <button class="admin-btn danger" data-action="stack_restart" data-label="Restart all monitoring" data-confirm="Restart the whole monitoring stack (Grafana, Prometheus, exporters, Fing agent)? Pi-hole DNS keeps running.">Restart all monitoring<small>whole stack except Pi-hole DNS</small></button>
         </div>
         <div class="admin-group">
-          <h3>Bridge</h3>
+          <h3>Bridge &amp; system</h3>
           <button class="admin-btn" data-action="bridge_restart" data-label="Restart Bridge">Restart Bridge<small>this page reconnects on its own</small></button>
           <button class="admin-btn" data-action="bridge_log_clear" data-label="Clear Bridge log">Clear Bridge log<small>empties app.log</small></button>
-        </div>
-        <div class="admin-group">
-          <h3>System</h3>
           <button class="admin-btn danger" data-action="pi_reboot" data-label="Reboot Pi" data-confirm="Reboot deathstar-core? Everything on the Pi (Pi-hole, monitoring, this Bridge) goes down until it comes back up.">Reboot Pi<small>needs a one-time sudoers rule &mdash; see the result if it fails</small></button>
         </div>
       </div>
@@ -729,7 +1161,7 @@ return r;};})();
       <section class="card s12">
         <h2>Security updates waiting <b id="security-updates-count">LOADING</b></h2>
         <div id="security-updates"><div class="kv"><span>checking release notes&hellip;</span><b>&mdash;</b></div></div>
-        <div class="fing-note">When a pinned container image has a newer release, its release notes are checked for security advisories. High priority means advisories or a stated security release, or the local model on the Pi read a severe issue in the notes and quoted its evidence (marked model-upgraded; it can only raise a flag, never lower one). Unknown means the notes could not be fetched, never a guess. This flags only &mdash; nothing is pulled or restarted from here. Details on the Versions tab.</div>
+        <div class="fing-note">Container images (running, local builds, and the nightly nmap cron image) are CVE-scanned daily with Syft+Grype; fixable critical/high findings, known-exploited (KEV) matches, upstream drift, re-pushed tags, stale pinned images, browser security checks, and a stale scan itself all show here. Unknown means it could not be proven either way &mdash; never an all-clear. When a pinned container image has a newer release, its release notes are also checked for security advisories. High priority means advisories or a stated security release, or the local model on the Pi read a severe issue in the notes and quoted its evidence (marked model-upgraded; it can only raise a flag, never lower one). Unknown means the notes could not be fetched, never a guess. This flags only &mdash; nothing is pulled or restarted from here. Details on the Versions tab.</div>
       </section>
       <section class="card s12">
         <h2>Alerts &mdash; Alertmanager <b id="security-alert-count">LOADING</b></h2>
@@ -775,6 +1207,11 @@ return r;};})();
         <h2>Containers &amp; images <b id="versions-container-count">&mdash;</b></h2>
         <div id="versions-containers"></div>
         <div class="fing-note">A pinned tag only counts as out of date when the registry lists a higher tag with exactly the same shape &mdash; release candidates, slim and nightly variants don't count. &ldquo;Tag re-pushed&rdquo; means the same version was rebuilt, not that a new version exists. Digest-pinned and locally built images say so instead of guessing.</div>
+      </section>
+      <section class="card s12">
+        <h2>Local, cron &amp; scanned images <b id="versions-local-count">&mdash;</b></h2>
+        <div id="versions-local"></div>
+        <div class="fing-note">Every running, locally built, base, rollback and cron image (including the ephemeral nightly nmap image) with its upstream drift state and last Syft+Grype CVE scan. A scan older than 48 hours reads UNKNOWN, not all-clear. Manifest: <span style="font-family:ui-monospace,Consolas,monospace">local_images_manifest.json</span>; scan summary: <span style="font-family:ui-monospace,Consolas,monospace">image_scan_summary.json</span>.</div>
       </section>
       <section class="card s6">
         <h2>Docker engine</h2>
@@ -969,6 +1406,29 @@ function bars(el, items, labelFn, valFn, cls, detailId){
       "</span><b>" + fmt(v) + "</b></div><div class='track'><div class='fill " + cls +
       "' style='width:" + w + "%'></div></div></div>";
   }).join("");
+}
+
+function barFoot(el, items, valFn, noun){
+  const box=$(el); if(!box || !items || !items.length) return;
+  const vals=items.map(valFn).filter(v=>isFinite(v));
+  const total=vals.reduce((a,b)=>a+b,0), top=Math.max.apply(null,vals.concat([0]));
+  const share=total>0 ? fmt1(top/total*100)+"%" : "—";
+  box.insertAdjacentHTML("beforeend","<div class='card-foot'><b>"+fmt(total)+"</b> "+noun+" across <b>"+items.length+"</b> shown · top entry <b>"+share+"</b></div>");
+}
+function renderQtypes(items){
+  const box=$("qtypes");
+  const rows=(items||[]).filter(it=>it.value>0).slice().sort((a,b)=>b.value-a.value);
+  if(!rows.length){box.innerHTML="<div class='kv'><span>no data yet</span><b>—</b></div>";return;}
+  const total=rows.reduce((a,it)=>a+it.value,0);
+  const colors=["#ff2e3f","#ffb000","#35e08a","#39d5c0","#c8aef0","#ff8f9a","#8a8f98","#f1707b"];
+  const C=2*Math.PI*42; let offset=0;
+  const segs=rows.map((it,i)=>{
+    const frac=it.value/total, len=Math.max(0,frac*C-1.5);
+    const seg="<circle cx='60' cy='60' r='42' fill='none' stroke='"+colors[i%colors.length]+"' stroke-width='17' stroke-dasharray='"+len.toFixed(2)+" "+(C-len).toFixed(2)+"' stroke-dashoffset='"+(-offset/100*C).toFixed(2)+"' transform='rotate(-90 60 60)'><title>"+esc(it.labels.type)+": "+fmt(it.value)+"</title></circle>";
+    offset+=frac*100; return seg;
+  }).join("");
+  const legend=rows.map((it,i)=>"<div class='qtype-row clickable' data-detail='qtypes' data-key='"+esc(it.labels.type)+"' title='Click for details'><span class='qtype-swatch' style='background:"+colors[i%colors.length]+"'></span><span class='name'>"+esc(it.labels.type)+"</span><b>"+fmt(it.value)+"</b><span class='share'>"+fmt1(it.value/total*100)+"%</span></div>").join("");
+  box.innerHTML="<div class='qtype-wrap'><svg class='qtype-donut' viewBox='0 0 120 120' role='img' aria-label='Query types donut chart'>"+segs+"<text class='qtype-center' x='60' y='59' text-anchor='middle'>"+fmt(total)+"</text><text class='qtype-center-sub' x='60' y='73' text-anchor='middle'>queries</text></svg><div class='qtype-legend'>"+legend+"</div></div>";
 }
 /* Escape quotes too: esc() output is interpolated into single-quoted
    attributes (data-key='...', data-mac='...', src='...') all over the
@@ -1468,6 +1928,54 @@ function closeDetail(){
   detail.spec = null; detail.rows = []; detail.focus = null;
 }
 
+
+/* DNS health panel: every number derives from /api/stats fields already
+   on the page (destinations, queries_10m, ads_10m). The sparkline is the
+   query rate sampled once per tick in this browser session only. */
+const dnsRateHistory = [];
+function renderDnsHealth(d){
+  const dests = d.destinations || [];
+  let cache = 0, blocked = 0, upstream = 0;
+  dests.forEach(it => {
+    const name = String(it.labels.destination_name || it.labels.destination || "").toLowerCase();
+    if(name === "cache") cache += it.value;
+    else if(name === "blocklist") blocked += it.value;
+    else upstream += it.value;
+  });
+  const total = cache + blocked + upstream;
+  const share = v => total > 0 ? fmt1(v / total * 100) + "%" : "\u2014";
+  $("dns-cache-hit").textContent = share(cache);
+  $("dns-upstream").textContent = total > 0 ? share(upstream) : "\u2014";
+  $("dns-blocked-share").textContent = share(blocked);
+  const rate = (d.queries_10m === null || d.queries_10m === undefined) ? null : d.queries_10m / 10;
+  $("dns-rate").textContent = rate === null ? "\u2014" : fmt(Math.round(rate));
+  if(rate !== null && isFinite(rate)){
+    dnsRateHistory.push(rate);
+    if(dnsRateHistory.length > 60) dnsRateHistory.shift();
+    const max = Math.max.apply(null, dnsRateHistory.concat([1]));
+    const min = Math.min.apply(null, dnsRateHistory.concat([max]));
+    const pad = Math.max(2, (max - min) * 0.18);
+    const lo = Math.max(0, min - pad), hi = max + pad, span = Math.max(1, hi - lo);
+    const xy = dnsRateHistory.map((v, i) => {
+      const x = dnsRateHistory.length === 1 ? 150 : i / (dnsRateHistory.length - 1) * 300;
+      const y = 40 - (v - lo) / span * 36;
+      return [x, y];
+    });
+    const pts = xy.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+    $("dns-spark-line").setAttribute("points", pts);
+    $("dns-spark-area").setAttribute("points", xy.length ? "0,44 " + pts + " 300,44" : "");
+    $("dns-spark-note").textContent = dnsRateHistory.length < 2
+      ? "building\u2026 · now " + fmt(Math.round(rate)) + "/min"
+      : "now " + fmt(Math.round(rate)) + "/min \u00b7 range " + fmt(Math.round(min)) + "\u2013" + fmt(Math.round(max)) + " \u00b7 last " + Math.round(dnsRateHistory.length * 5 / 60 * 10) / 10 + " min";
+  }
+  const ads10 = (d.ads_10m === null || d.ads_10m === undefined) ? null : d.ads_10m;
+  $("dns-health-note").textContent =
+    "Shares of " + fmt(total) + " reported destinations today \u00b7 " +
+    fmt(upstream) + " forwarded upstream \u00b7 " +
+    (ads10 === null ? "ads last 10m \u2014" : fmt(ads10) + " ads blocked in last 10m") +
+    " \u00b7 blocking " + (d.pihole_status === 1 ? "enabled" : d.pihole_status === 0 ? "disabled" : "unknown") + ".";
+}
+
 async function tick(){
   try{
     const r = await fetch("/api/stats", {cache:"no-store"});
@@ -1484,6 +1992,11 @@ async function tick(){
     $("clients").textContent = fmt(d.clients);
     $("domains-blocked").textContent = fmt(d.domains_blocked);
     $("q-10m").textContent = fmt(d.queries_10m);
+    $("ph-rate").textContent = d.queries_10m == null ? "\u2014" : fmt(Math.round(d.queries_10m / 10));
+    $("ph-ads-10m").textContent = fmt(d.ads_10m);
+    { const dests=d.destinations||[]; let cache=0,total=0;
+      dests.forEach(it=>{ total+=it.value; if(String(it.labels.destination_name||it.labels.destination||"").toLowerCase()==="cache") cache+=it.value; });
+      $("ph-cache-share").textContent = total>0 ? fmt1(cache/total*100)+"%" : "\u2014"; }
     $("ph-status").textContent = d.pihole_status === 1 ? "ENABLED" : (d.pihole_status === 0 ? "DISABLED" : "\u2014");
 
     const temp = d.temp_c;
@@ -1525,23 +2038,33 @@ async function tick(){
       "<div class='kv clickable' data-detail='services' data-key='" + esc(j) + "' title='Click for details'><span><span class='dot " + (byJob[j] ? "g" : "r") + "'></span>" + esc(SERVICE_NAMES[j] || j) +
       "</span><b>" + (byJob[j] ? "UP" : "DOWN") + "</b></div>").join("") ||
       "<div class='kv'><span>services</span><b>\u2014</b></div>";
+    { const jobs=Object.keys(byJob), up=jobs.filter(j=>byJob[j]).length;
+      if(jobs.length) $("services").insertAdjacentHTML("beforeend","<div class='card-foot'><b>"+up+" / "+jobs.length+"</b> service groups up"+(up===jobs.length?" · all reporting":" · <b>"+(jobs.length-up)+"</b> down")+"</div>"); }
 
     const al = d.alerts || [];
     $("alerts").innerHTML = al.length
       ? al.map(a => "<div class='alert-item' data-detail='alerts' data-key='" + esc(a.name) + "' title='Click for details'><b>" + esc(a.name) + "</b> &mdash; " + esc(a.state) +
           (a.summary ? "<br>" + esc(a.summary) : "") + "</div>").join("")
-      : "<div class='clear'>ALL CLEAR</div>";
+      : "<div class='clear'>ALL CLEAR</div><div class='clear-sub'><b>0</b> alerts firing · <b>" +
+        Object.keys(byJob).filter(j=>byJob[j]).length + " / " + Object.keys(byJob).length + "</b> service groups up · <b>" +
+        (d.probes||[]).filter(p=>p.value===1).length + " / " + (d.probes||[]).length + "</b> internet probes reachable</div>";
 
     bars("top-blocked", d.top_blocked, it => it.labels.domain, it => it.value, "red", "blocked");
+    barFoot("top-blocked", d.top_blocked, it => it.value, "blocked queries");
     bars("top-queried", d.top_queried, it => it.labels.domain, it => it.value, "cyan", "queried");
+    barFoot("top-queried", d.top_queried, it => it.value, "queries");
     bars("top-clients", d.top_clients, it => it.labels.source_name || it.labels.source, it => it.value, "cyan", "clients");
+    barFoot("top-clients", d.top_clients, it => it.value, "queries");
     bars("destinations", d.destinations, it => it.labels.destination_name || it.labels.destination, it => it.value, "amber", "destinations");
-    bars("qtypes", (d.query_types || []).filter(it => it.value > 0), it => it.labels.type, it => it.value, "cyan", "qtypes");
+    renderDnsHealth(d);
+    renderQtypes(d.query_types || []);
 
     $("fleet").innerHTML = (d.peers || []).map(p =>
       "<tr data-detail='fleet' data-key='" + esc(p.name) + "' title='Click for details'><td><b>" + esc(p.name) + "</b></td><td><b>" + esc(p.ip) + "</b></td><td><span class='dot " +
       (p.online ? "g" : "r") + "'></span>" + esc(p.status || (p.online ? "active" : "offline")) + "</td></tr>").join("") ||
       "<tr><td colspan='3'>no peer data</td></tr>";
+    { const peers=d.peers||[], online=peers.filter(p=>p.online).length;
+      $("fleet-summary").innerHTML = peers.length ? "<b>"+online+" / "+peers.length+"</b> peers online · <b>"+(peers.length-online)+"</b> offline" : "no peer data"; }
 
     renderFing(d.fing);
 
@@ -2250,6 +2773,8 @@ function verBadge(u){
   const labels = {current:"UP TO DATE", update:"UPDATE", repushed:"TAG RE-PUSHED",
     pinned:"DIGEST-PINNED", local:"LOCAL BUILD", error:"COULDN'T CHECK", unknown:"NOT CHECKED"};
   const high = (u.state === "update" || u.state === "repushed") && u.priority === "high";
+  if(u.state === "repushed" && u.priority === "unknown")
+    detail += (detail ? " · " : "") + (u.priority_detail || "priority unknown");
   let label = high ? "SECURITY UPDATE" : (labels[u.state] || esc(u.state));
   let detail = u.detail || "";
   if(u.state === "update" || u.state === "repushed"){
@@ -2270,36 +2795,91 @@ function verBadge(u){
       "\" target=\"_blank\" rel=\"noopener\">Release notes</a></div>";
   return html;
 }
-function renderSecurityUpdates(containers){
+function renderSecurityUpdates(containers, d){
+  const items = (d && d.security_updates) || [];
+  const high = items.filter(i => i.priority === "high");
+  const unknown = items.filter(i => i.priority === "unknown");
   const ups = (containers || []).filter(c => c.update &&
     (c.update.state === "update" || c.update.state === "repushed"));
-  const high = ups.filter(c => c.update.priority === "high");
-  const unknown = ups.filter(c => c.update.priority === "unknown");
   $("security-updates-count").textContent = high.length ?
-    high.length + " HIGH PRIORITY" : "NONE HIGH";
+    high.length + " HIGH PRIORITY" :
+    (unknown.length ? unknown.length + " UNKNOWN — CHECK" : "NONE HIGH");
+  const shortName = i => {
+    let n = String(i.name || i.image || "Unknown");
+    n = n.replace(/^internet-monitoring-/, "").replace(/-1$/, "");
+    const names = {grafana:"Grafana", ntfy:"ntfy", prometheus:"Prometheus",
+      ping:"Blackbox exporter", nodeexp:"Node exporter", alertmanager:"Alertmanager",
+      speedtest:"Speedtest exporter", pihole:"Pi-hole", "pihole-exporter":"Pi-hole exporter",
+      FingAgent:"Fing Agent", "instrumentisto/nmap:latest":"Nmap (nightly scan)"};
+    return names[n] || n.replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+  };
+  const examples = i => {
+    const detail = String(i.detail || "");
+    const tail = detail.includes("e.g.") ? detail.split("e.g.").pop() : "";
+    const seen = new Set(), out = [];
+    tail.split(",").map(x => x.trim()).filter(Boolean).forEach(x => {
+      const m = x.match(/^((?:CVE|GHSA|GO)-[A-Za-z0-9-]+)\s+(.+)$/);
+      const id = m ? m[1] : x;
+      if(seen.has(id)) return;
+      seen.add(id);
+      out.push({id:id, fix:m ? m[2] : ""});
+    });
+    (i.kev_ids || []).forEach(id => {
+      if(!seen.has(id)){ seen.add(id); out.unshift({id:id, fix:"known exploited"}); }
+    });
+    return out.slice(0, 4);
+  };
+  const row = i => {
+    const link = (i.release_url && /^https:\/\/github\.com\//.test(i.release_url)) ?
+      " <a class='sec-upd-link' href=\"" + escAttr(i.release_url) +
+      "\" target=\"_blank\" rel=\"noopener\">Release notes</a>" : "";
+    const sum = i.model_summary ? "<div class='sec-detail'>" + esc(i.model_summary) + "</div>" : "";
+    const ev = i.evidence ? "<div class='sec-detail'>&ldquo;" + esc(i.evidence) +
+      "&rdquo;" + (i.model_upgraded ? " (model-upgraded)" : "") + "</div>" : "";
+    const isCve = i.kind === "cve";
+    const badge = i.priority === "high" ?
+      "<span class='ver-badge security'>" + (isCve ? "FIXABLE CVEs" : "SECURITY UPDATE") + "</span>" :
+      "<span class='ver-badge unknown'>UNKNOWN — CHECK</span>";
+    const kev = (i.kev || 0) > 0 ?
+      "<span class='ver-badge sec-kev'>KEV · KNOWN EXPLOITED</span>" : "";
+    const version = (i.current || i.latest) ?
+      "<div class='sec-image'>" + esc(i.current || "") +
+      (i.latest ? " &rarr; " + esc(i.latest) : "") + "</div>" : "";
+    const counts = isCve ?
+      "<div class='sec-counts'>" +
+        "<div class='sec-count" + ((i.fixable_critical || 0) ? "" : " zero") + "'><b>" +
+          esc(i.fixable_critical || 0) + "</b><span>Fixable critical</span></div>" +
+        "<div class='sec-count" + ((i.fixable_high || 0) ? "" : " zero") + "'><b>" +
+          esc(i.fixable_high || 0) + "</b><span>Fixable high</span></div>" +
+        ((i.kev || 0) ? "<div class='sec-count'><b>" + esc(i.kev) +
+          "</b><span>Known exploited</span></div>" : "") +
+      "</div>" : "";
+    const ex = examples(i);
+    const chips = ex.length ? "<div class='sec-examples'>" + ex.map(e =>
+      "<span class='sec-example'><b>" + esc(e.id) + "</b>" +
+      (e.fix ? " " + esc(e.fix.replace(/->/g, "→")) : "") + "</span>").join("") + "</div>" : "";
+    // CVE counts/examples are shown structurally above; don't repeat the raw
+    // detail sentence. Other kinds keep their full detail text.
+    const detail = isCve ? "" :
+      "<div class='sec-detail'>" + esc(i.detail || "") + link + "</div>";
+    const releaseLink = isCve && link ? "<div class='sec-detail'>" + link + "</div>" : "";
+    return "<article class='sec-item" + (i.priority === "unknown" ? " unknown" : "") + "'>" +
+      "<div class='sec-item-head'><div><div class='sec-name'>" + esc(shortName(i)) + "</div>" +
+      (i.image ? "<div class='sec-image'>" + esc(i.image) + "</div>" : "") + version +
+      "</div><div class='sec-badges'>" + kev + badge + "</div></div>" +
+      counts + chips + detail + releaseLink + sum + ev + "</article>";
+  };
   let html = "";
-  if(high.length){
-    html += high.map(c => {
-      const u = c.update;
-      const link = (u.release_url && /^https:\/\/github\.com\//.test(u.release_url)) ?
-        " · <a class='sec-upd-link' href=\"" + escAttr(u.release_url) +
-        "\" target=\"_blank\" rel=\"noopener\">Release notes</a>" : "";
-      const sum = u.model_summary ? "<div class='ver-detail'>" + esc(u.model_summary) + "</div>" : "";
-      const ev = u.model_evidence ? "<div class='ver-detail'>&ldquo;" + esc(u.model_evidence) +
-        "&rdquo;" + (u.model_upgraded ? " (model-upgraded)" : "") + "</div>" : "";
-      return "<div class='kv'><span>" + esc(c.name) + " " + esc(u.tag || "") +
-        " &rarr; " + esc(u.latest || "newer") + "</span><b>" +
-        "<span class='ver-badge security'>SECURITY UPDATE</span> " +
-        esc(u.priority_detail || "") + link + sum + ev + "</b></div>";
-    }).join("");
-  } else {
-    html += "<div class='kv'><span>no high-priority security updates waiting</span><b>OK</b></div>";
-  }
-  const rest = ups.length - high.length;
-  if(rest)
-    html += "<div class='kv'><span>other updates waiting</span><b>" + rest +
-      (unknown.length ? " (" + unknown.length + " priority unknown)" : "") +
-      " — see Versions tab</b></div>";
+  const shown = high.concat(unknown);
+  if(shown.length) html += "<div class='sec-grid'>" + shown.map(row).join("") + "</div>";
+  else html += "<div class='kv'><span>no high-priority security items; image scan is current</span><b>OK</b></div>";
+  const scan = (d && d.image_scan) || {};
+  const rest = ups.length - ups.filter(c => c.update.priority === "high").length;
+  html += "<div class='sec-foot'><div>Last image CVE scan <b>" +
+    (scan.generated_at ? agoStr(scan.generated_at) + (scan.stale ? " — STALE, state unknown" : "") : "never — state unknown") +
+    "</b></div>" +
+    (rest ? "<div>Other updates waiting <b>" + rest + " — see Versions tab</b></div>" : "") +
+    "</div>";
   $("security-updates").innerHTML = html;
 }
 function kvRow(k, v){ return "<div class='kv'><span>" + esc(k) + "</span><b>" + (v === null || v === undefined || v === "" ? "—" : esc(v)) + "</b></div>"; }
@@ -2324,22 +2904,69 @@ async function fetchVersions(){
     $("versions-refresh").disabled = false;
   }
 }
+function scanCell(sc){
+  if(!sc) return "<span class='ver-badge unknown'>NOT SCANNED</span>";
+  if(sc.error) return "<span class='ver-badge unknown'>SCAN FAILED</span><div class='ver-detail'>" + esc(sc.error) + "</div>";
+  const bad = (sc.fixable_critical || 0) + (sc.fixable_high || 0);
+  const badge = sc.stale ? "<span class='ver-badge unknown'>STALE — UNKNOWN</span>" :
+    (bad ? "<span class='ver-badge security'>" + bad + " FIXABLE HIGH+</span>" :
+           "<span class='ver-badge current'>NO FIXABLE HIGH+</span>");
+  return badge + "<div class='ver-detail'>critical " + (sc.fixable_critical || 0) +
+    " · high " + (sc.fixable_high || 0) + " · KEV " + (sc.kev || 0) +
+    (sc.scanned_at ? " · " + agoStr(sc.scanned_at) : "") + "</div>";
+}
+function renderLocalImages(d){
+  const entries = (d.local_images || []).filter(e => e.role !== "unused");
+  const unused = (d.local_images || []).filter(e => e.role === "unused").length;
+  $("versions-local-count").textContent = entries.length + " TRACKED" +
+    (unused ? " · " + unused + " UNUSED ON DISK" : "");
+  if(!entries.length){
+    $("versions-local").innerHTML = "<div class='kv'><span>no local-image manifest yet — monitoring state unknown</span><b>UNKNOWN</b></div>";
+    return;
+  }
+  $("versions-local").innerHTML =
+    "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Image</th><th>Role</th><th>Age</th><th>Upstream</th><th>CVE scan</th></tr></thead><tbody>" +
+    entries.map(e => {
+      const up = e.upstream || {};
+      const upBadge = up.state === "current" ? "current" :
+        (up.state === "drift" || up.state === "repushed-unknown" ? "update" : "unknown");
+      return "<tr><td class='ver-name'>" + esc(e.name || e.ref) +
+        "<div class='ver-detail'>" + esc(e.ref || "") + "</div>" +
+        (e.source ? "<div class='ver-detail'>" + esc(e.source) + "</div>" : "") +
+        (e.rollback ? "<div class='ver-detail'>rollback: " + esc(e.rollback) + "</div>" : "") + "</td>" +
+        "<td data-label='Role'>" + esc(e.role) + (e.kind ? "<div class='ver-detail'>" + esc(e.kind) + "</div>" : "") + "</td>" +
+        "<td data-label='Age'>" + (e.age_days === null || e.age_days === undefined ? "—" : e.age_days + "d") + "</td>" +
+        "<td data-label='Upstream'><span class='ver-badge " + upBadge + "'>" + esc((up.state || "unknown").toUpperCase()) + "</span>" +
+        (up.detail ? "<div class='ver-detail'>" + esc(up.detail) + "</div>" : "") + "</td>" +
+        "<td data-label='CVE scan'>" + scanCell(e.scan) + "</td></tr>";
+    }).join("") + "</tbody></table></div>";
+}
 function renderVersions(j){
   const d = j.data, sys = d.system || {}, apt = d.apt || {}, dk = d.docker || {};
   const containers = d.containers || [], host = d.host || [];
   const imageUpdates = containers.filter(c => c.update && (c.update.state === "update" || c.update.state === "repushed")).length;
   const eepromUpdate = sys.eeprom && sys.eeprom.status && !/up to date/i.test(sys.eeprom.status) ? 1 : 0;
   const total = (apt.count || 0) + imageUpdates + eepromUpdate;
-  const highCount = containers.filter(c => c.update && c.update.priority === "high" &&
-    (c.update.state === "update" || c.update.state === "repushed")).length;
+  const secItems = d.security_updates || [];
+  const highCount = secItems.filter(i => i.priority === "high").length;
+  const unknownCount = secItems.filter(i => i.priority === "unknown").length;
+  const imgScan = d.image_scan || {};
+  const scanTotals = imgScan.totals_running_cron || {};
   $("versions-summary").textContent = highCount ?
-    highCount + " SECURITY UPDATE" + (highCount === 1 ? "" : "S") :
-    (total ? total + " UPDATE" + (total === 1 ? "" : "S") + " AVAILABLE" : "ALL CURRENT");
+    highCount + " SECURITY ITEM" + (highCount === 1 ? "" : "S") :
+    (unknownCount ? unknownCount + " UNKNOWN — CHECK" :
+    (total ? total + " UPDATE" + (total === 1 ? "" : "S") + " AVAILABLE" : "ALL CURRENT"));
   $("versions-tab-btn").textContent = total ? "Versions (" + total + ")" : "Versions";
   $("versions-head").innerHTML =
     kvRow("Checked", agoStr(d.checked_at) + " · " + new Date(d.checked_at*1000).toLocaleString("en-US")) +
     kvRow("OS packages waiting", (apt.count || 0) + (apt.security_count ? " (" + apt.security_count + " security)" : "")) +
     kvRow("Container images with something newer", imageUpdates) +
+    kvRow("Image CVE scan", imgScan.generated_at ?
+      agoStr(imgScan.generated_at) + (imgScan.stale ? " — STALE (unknown, not all-clear)" : "") +
+      " · fixable critical " + (scanTotals.fixable_critical || 0) +
+      ", high " + (scanTotals.fixable_high || 0) +
+      ", KEV " + (scanTotals.kev || 0) : "never — unknown, not all-clear") +
+    kvRow("Security items (high / unknown)", highCount + " / " + unknownCount) +
     kvRow("Reboot required", apt.reboot_required ? "yes" : "no");
 
   const ee = sys.eeprom || {};
@@ -2363,26 +2990,28 @@ function renderVersions(j){
   if((apt.pending || []).length){
     ah += "<details class='ver-details'><summary>Show the " + apt.pending.length + " waiting package" + (apt.pending.length === 1 ? "" : "s") + "</summary>" +
       "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Package</th><th>Installed</th><th>Candidate</th><th>Suite</th></tr></thead><tbody>" +
-      apt.pending.map(p => "<tr><td class='ver-name'>" + esc(p.name) + (p.security ? " <span class='ver-badge update'>SECURITY</span>" : "") + "</td><td data-label='Installed'>" + esc(p.installed) + "</td><td data-label='Candidate'>" + esc(p.candidate) + "</td><td data-label='Suite'>" + esc(p.suites) + "</td></tr>").join("") +
+      apt.pending.map(p => "<tr><td class='ver-name'>" + esc(p.name) + (p.security_check_required ? " <span class='ver-badge unknown'>SECURITY-CHECK</span>" : (p.security ? " <span class='ver-badge update'>SECURITY</span>" : "")) + "</td><td data-label='Installed'>" + esc(p.installed) + "</td><td data-label='Candidate'>" + esc(p.candidate) + "</td><td data-label='Suite'>" + esc(p.suites) + "</td></tr>").join("") +
       "</tbody></table></div></details>";
   } else {
     ah += "<div class='kv'><span>nothing waiting in the current apt lists</span><b>OK</b></div>";
   }
   $("versions-apt").innerHTML = ah;
 
-  renderSecurityUpdates(containers);
+  renderSecurityUpdates(containers, d);
   $("versions-container-count").textContent = containers.length + " CONTAINERS";
   $("versions-containers").innerHTML =
-    "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Software</th><th>Image</th><th>App reports</th><th>Image built</th><th>Update status</th></tr></thead><tbody>" +
+    "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Software</th><th>Image</th><th>App reports</th><th>Image built</th><th>CVE scan</th><th>Update status</th></tr></thead><tbody>" +
     containers.map(c => {
       const img = (c.image || "").replace(/@sha256:[0-9a-f]+/, m => "@" + m.slice(1, 20) + "…");
       return "<tr><td class='ver-name'>" + esc(c.name) + "<div class='ver-detail'>" + esc(c.container) + " · " + esc(c.status || "") + (c.health ? " · " + esc(c.health) : "") + "</div></td>" +
         "<td data-label='Image'>" + esc(img) + "</td>" +
         "<td data-label='App reports'>" + esc(c.app_version || c.label_version || "—") + "</td>" +
         "<td data-label='Image built'>" + dayStr(c.created) + "</td>" +
+        "<td data-label='CVE scan'>" + scanCell(c.scan) + "</td>" +
         "<td class='ver-status'>" + verBadge(c.update) + "</td></tr>";
     }).join("") + "</tbody></table></div>";
 
+  renderLocalImages(d);
   $("versions-docker").innerHTML =
     kvRow("Engine", dk.engine) + kvRow("Client", dk.client) +
     kvRow("Compose", dk.compose ? "v" + dk.compose : null) +
@@ -2802,12 +3431,12 @@ async function eyeShare(){
   const extra=panelText?340:120;
   const c=document.createElement("canvas"); c.width=W; c.height=H+extra;
   const ctx=c.getContext("2d");
-  ctx.fillStyle="#010403"; ctx.fillRect(0,0,c.width,c.height);
+  ctx.fillStyle="#0d0205"; ctx.fillRect(0,0,c.width,c.height);
   ctx.drawImage(v,src.x,src.y,src.w,src.h,0,0,W,H);
   // Boxes/labels (detections normalized to visible zoomed view)
   eyeDets.forEach((d,i)=>{
     const x=d.x*W,y=d.y*H,w=d.w*W,h=d.h*H;
-    const col=i===eyeSelected?"#ffb000":"#35e08a";
+    const col=i===eyeSelected?"#ffb000":"#ff2e3f";
     ctx.strokeStyle=col; ctx.lineWidth=4; ctx.strokeRect(x,y,w,h);
     const label=d.label.toUpperCase()+" "+Math.round(d.confidence*100)+"%";
     ctx.font="700 30px ui-monospace,monospace";
@@ -2816,9 +3445,9 @@ async function eyeShare(){
     ctx.fillStyle="rgba(0,0,0,.75)"; ctx.fillRect(lx,ly,tw,38);
     ctx.fillStyle=col; ctx.fillText(label,lx+10,ly+28);
   });
-  ctx.font="700 28px ui-monospace,monospace"; ctx.fillStyle="#35e08a";
+  ctx.font="700 28px ui-monospace,monospace"; ctx.fillStyle="#ff2e3f";
   ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillRect(0,0,W,104);
-  ctx.fillStyle="#35e08a";
+  ctx.fillStyle="#ff2e3f";
   ctx.fillText(($("eye-hud").textContent||"THE EYE").slice(0,58),18,40);
   ctx.fillText((($("eye-vitals").innerText||"").replace(/\n/g,"  ")).slice(0,64),18,80);
   ctx.fillText("ZOOM "+eyeZoom.toFixed(1)+"\u00d7",W-210,40);
@@ -2861,7 +3490,7 @@ function eyeDraw(){
     const p=eyeMapBox(d,m), q=p.visible;
     d._px=q; d._rawPx=p;
     if(q.w<3 || q.h<3) return;
-    const sel = eyeSelected===i, col = sel ? "#ffb000" : "#35e08a";
+    const sel = eyeSelected===i, col = sel ? "#ffb000" : "#ff2e3f";
     const L=Math.max(8,Math.min(26,q.w/3,q.h/3));
     ctx.strokeStyle=col; ctx.shadowColor=col; ctx.shadowBlur=8;
     // Full visible rectangle (clipped at viewport edges), so a box
@@ -3091,6 +3720,34 @@ window.addEventListener("pagehide",()=>{
 });
 if(location.hash==="#eye") showTab("eye");
 
+</script>
+
+<script>
+// Death Star icon pack: prepend a sprite icon to each card heading by keyword.
+(function(){
+  const map=[[/pi-hole|unbound|where queries|query types/i,'dns'],[/vitals/i,'vitals'],
+    [/internet/i,'internet'],[/services/i,'services'],[/alert/i,'alerts'],
+    [/blocked/i,'blocked'],[/queried/i,'queried'],[/clients/i,'clients'],
+    [/fleet/i,'fleet'],[/cleanup/i,'cleanup'],[/imperial command|command language/i,'command'],
+    [/fing devices/i,'devices'],[/fing admin/i,'lock'],[/cast devices/i,'cast'],
+    [/now playing/i,'playing'],[/playback/i,'playback'],[/play a url/i,'url'],
+    [/playlists/i,'playlist'],[/push to talk/i,'ptt'],[/worth a look/i,'security'],
+    [/interface/i,'interface'],[/top talkers/i,'talkers'],[/live flows/i,'flows'],
+    [/protocols/i,'flows'],[/security updates/i,'security'],[/suricata/i,'suricata'],
+    [/nightly/i,'scan'],[/software versions|operating system|host software/i,'versions'],
+    [/^system$/i,'system'],[/containers/i,'docker'],[/images on disk/i,'package'],
+    [/every installed package/i,'package'],[/reactor core/i,'reactor'],[/the eye/i,'eye']];
+  document.querySelectorAll('.card h2').forEach(h=>{
+    if(h.querySelector('.ds-icon'))return;
+    const label=(h.childNodes[0]&&h.childNodes[0].textContent||h.textContent).trim();
+    const hit=map.find(([re])=>re.test(label)); if(!hit)return;
+    const span=document.createElement('span'); span.className='h2-label';
+    span.innerHTML='<svg class="ds-icon" aria-hidden="true"><use href="#ds-'+hit[1]+'"/></svg>';
+    // Move leading text node into the label span; keep trailing <b> status as-is.
+    if(h.childNodes[0]&&h.childNodes[0].nodeType===3) span.appendChild(h.childNodes[0]);
+    h.insertBefore(span,h.firstChild);
+  });
+})();
 </script>
 </body>
 </html>

@@ -103,6 +103,7 @@ bridge/*
 !bridge/cleanup.py
 !bridge/eye.py
 !bridge/eye_cleanup.py
+!bridge/image_monitor.py
 !bridge/index.html
 !bridge/local_config.example.json
 !bridge/model_idle.py
@@ -111,3 +112,8 @@ bridge/*
 !bridge/versions_tab.py
 # The real local config holds the owner's LAN addresses and Cast device UUID: never commit it
 bridge/local_config.json
+
+# Image monitoring state (bridge/image_monitor.py): generated on the Pi, never committed
+local_images_manifest.json
+image_scan_summary.json
+image-scan/

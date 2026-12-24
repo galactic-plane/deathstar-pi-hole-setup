@@ -37,6 +37,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CACHE_FILE = HERE / "versions_cache.json"
+MANIFEST_FILE = HERE / "local_images_manifest.json"
+SCAN_FILE = HERE / "image_scan_summary.json"
+SCAN_STALE_SECONDS = 48 * 3600  # daily scan; older = unknown, not OK
+# Browser packages ship from the Raspberry Pi suite, which is not
+# named *-security, so apt alone would read a browser security
+# update as routine. Any pending browser update is a security
+# check until Mozilla/Chromium advisories say otherwise.
+BROWSER_PACKAGES = {"firefox", "firefox-esr", "chromium",
+                    "chromium-browser", "rpi-firefox-mods",
+                    "rpi-chromium-mods"}
 CACHE_SECONDS = 6 * 3600
 _LOCK = threading.Lock()
 _STATE = {"data": None, "checking": False, "error": None}
@@ -87,9 +97,15 @@ def _apt_pending():
         if not m:
             continue
         name, suites, candidate, arch, installed = m.groups()
+        browser = name in BROWSER_PACKAGES
         pending.append({"name": name, "installed": installed.strip(),
                         "candidate": candidate, "suites": suites, "arch": arch,
-                        "security": "security" in suites})
+                        "security": ("security" in suites) or browser,
+                        "security_check_required": browser,
+                        "security_note": ("browser update from a suite not "
+                                          "named *-security; check Mozilla/"
+                                          "Chromium advisories" if browser
+                                          else None)})
     lists = [p for p in Path("/var/lib/apt/lists").glob("*_InRelease")]
     newest = max((_mtime(str(p)) or 0) for p in lists) if lists else None
     stamp = _mtime("/var/lib/apt/periodic/update-stamp")
@@ -236,7 +252,7 @@ def _ghcr(repo, tag):
         return tags, r.headers.get("Docker-Content-Digest")
 
 
-def _check_image(ref, local_digest, has_registry_digest):
+def _check_image(ref, local_digest, has_registry_digest, created=None):
     """Return an honest update verdict for one image reference."""
     pinned_digest = None
     if "@" in ref:
@@ -288,11 +304,23 @@ def _check_image(ref, local_digest, has_registry_digest):
             # The most common shape is the project's release shape.
             best_shape = max(shapes.values(), key=len)
             newer = max(best_shape)[1]
-        out.update(state="pinned",
-                   detail="digest-pinned on purpose; %s%s" % (
+        age_days = None
+        if created:
+            try:
+                from datetime import datetime
+                age_days = int((time.time() - datetime.fromisoformat(
+                    created.replace("Z", "+00:00")).timestamp()) / 86400)
+            except Exception:
+                age_days = None
+        stale = age_days is not None and age_days > 90
+        out.update(state="pinned", age_days=age_days, stale_pinned=stale,
+                   detail="digest-pinned on purpose; %s%s%s" % (
                        "registry tag hasn't moved" if remote_digest == mine
                        else "registry %s has moved" % tag,
-                       "; highest release tag %s" % newer if newer else ""))
+                       "; highest release tag %s" % newer if newer else "",
+                       ("; WARNING pinned image is %d days old (>90) -- "
+                        "pinned does not mean current, check upstream/EOL"
+                        % age_days) if stale else ""))
         return out
     if tag == "latest":
         out.update(state="current" if remote_digest == mine else "update",
@@ -555,15 +583,34 @@ def _release_priority(repo, current_tag, target_tag):
     tgt = _tag_version(target_tag) if target_tag else None
     # Paginate: one page (formerly 30) can miss intermediate releases
     # between current and target, and a security fix in one of those
-    # would read as a false "normal". Coverage is proven only when a
-    # release at/below current has been seen, the target itself was
-    # found (current unknown), or the list ran out. If the page cap
-    # or a fetch failure stops us first, the history is incomplete:
-    # "high" found in what we read still stands, but "normal" must
-    # be reported as unknown, never guessed.
+    # would read as a false "normal". The list is creation-ordered,
+    # NOT version-ordered, so seeing the target and a release at or
+    # below current on page 1 proves nothing: a backport can put the
+    # boundary release up front while an intermediate security
+    # release created earlier sits on page 2. Coverage is proven
+    # only by exhausting the list (short/empty page) with the target
+    # seen and current known. If the page cap or a fetch failure
+    # stops us first, the history is incomplete: "high" found in
+    # what we read still stands, but "normal" must be reported as
+    # unknown, never guessed.
     per_page, max_pages = 100, 10
     picked, covered = [], False
-    target_seen = boundary_seen = exhausted = False
+    target_seen = exhausted = False
+    incomplete_reason = ("release-notes history incomplete (too many "
+                         "releases or a fetch failed); priority "
+                         "cannot be confirmed")
+    if tgt is None:
+        # Floating tag ("latest"): how many releases this update
+        # spans is unknown, so the newest release alone can prove
+        # "high" but never "normal".
+        incomplete_reason = ("current version is a floating tag, so "
+                             "how many releases this update spans is "
+                             "unknown; priority cannot be confirmed "
+                             "from the newest release alone")
+    elif cur is None:
+        incomplete_reason = ("current version unknown, so intermediate "
+                             "releases cannot be bounded; priority "
+                             "cannot be confirmed")
     for page in range(1, max_pages + 1):
         try:
             releases, _h = _http_json(
@@ -585,8 +632,6 @@ def _release_priority(repo, current_tag, target_tag):
             v = _tag_version(r.get("tag_name"))
             if v is None:
                 continue
-            if cur is not None and v <= cur:
-                boundary_seen = True
             if tgt is not None and v == tgt and not r.get("draft") \
                     and not r.get("prerelease"):
                 target_seen = True
@@ -601,22 +646,21 @@ def _release_priority(repo, current_tag, target_tag):
             if tgt is None:
                 break
         if tgt is None and picked:
-            covered = True   # latest-tracking: newest release only
-            break
-        # Do not stop at the first older-than-current release: the
-        # list is creation-ordered, so a backport can put an old
-        # version ahead of intermediate releases not yet seen, and
-        # the target itself may appear later. Coverage needs the
-        # target seen AND the current boundary seen (or the list
-        # exhausted, handled below).
-        if target_seen and (boundary_seen or cur is None):
-            covered = True
-            break
+            break   # latest-tracking: newest release only, never
+                    # enough to prove "normal" (see above)
+        # No early stop on target/boundary sightings: creation order
+        # means intermediate releases may still be on later pages.
+        # Page until the list is exhausted or the cap is hit.
         if len(releases) < per_page:
             exhausted = True
             break
-    if exhausted and (tgt is None or target_seen):
+    if exhausted and tgt is not None and target_seen \
+            and cur is not None:
         covered = True
+    elif exhausted and tgt is not None and not target_seen:
+        incomplete_reason = ("target release notes not found in the "
+                             "full release list; priority cannot be "
+                             "confirmed")
     incomplete = not covered
     if not picked:
         return {"priority": "unknown",
@@ -661,8 +705,7 @@ def _release_priority(repo, current_tag, target_tag):
         bits.append("security release")
     detail = ", ".join(bits) or "no security signals in notes"
     if incomplete and out["priority"] == "unknown":
-        detail = ("release-notes history incomplete (too many releases "
-                  "or a fetch failed); priority cannot be confirmed")
+        detail = incomplete_reason
     elif out.get("model_upgraded"):
         detail = "model-upgraded: severe issue in notes, no advisory ID"
     elif out.get("model_status") == "unavailable":
@@ -737,6 +780,16 @@ def _containers():
     except ValueError:
         pass
     apps = _app_versions()
+    # Fing: the running image has no RepoTags/RepoDigests (it reads as
+    # "local"), but its layers exactly match fing/fing-agent:latest on
+    # disk. Identity by layer/digest match, never assumed local.
+    fing_tagged = None
+    try:
+        got = json.loads(_run(["docker", "image", "inspect",
+                               "fing/fing-agent:latest"], timeout=30) or "[]")
+        fing_tagged = got[0] if got else None
+    except ValueError:
+        pass
     rows = []
     for c in cs:
         name = c["Name"].lstrip("/")
@@ -757,11 +810,32 @@ def _containers():
             "app_version": apps.get(short) or apps.get(name),
             "_digest": digests[0].split("@", 1)[1] if digests and "@" in digests[0] else None,
             "_has_digest": bool(digests),
+            "_created": im.get("Created"),
+            "identity": None,
         })
+        if name == "FingAgent" and fing_tagged and \
+                (im.get("RootFS") or {}).get("Layers") == \
+                (fing_tagged.get("RootFS") or {}).get("Layers"):
+            td = fing_tagged.get("RepoDigests") or []
+            rows[-1]["identity"] = ("layers exactly match "
+                                    "fing/fing-agent:latest on disk")
+            if td and "@" in td[0]:
+                rows[-1]["_digest"] = td[0].split("@", 1)[1]
+                rows[-1]["_has_digest"] = True
     # Registry checks in parallel; each is independent and may fail alone.
     def verdict(row):
-        v = _check_image(row["image"], row["_digest"], row["_has_digest"])
-        if v.get("state") in ("update", "repushed"):
+        v = _check_image(row["image"], row["_digest"], row["_has_digest"],
+                         created=row.get("_created"))
+        if row.get("identity"):
+            v["detail"] = (row["identity"] + "; " + (v.get("detail") or ""))
+        if v.get("state") == "repushed":
+            # Same tag, new digest: what changed is unknown until a
+            # human inspects it. Never read a repush as "normal".
+            v.update(priority="unknown", model_status="not-run",
+                     priority_detail="same tag re-pushed upstream; inspect "
+                                     "the changelog/digest before pulling -- "
+                                     "priority unknown, not normal")
+        elif v.get("state") == "update":
             repo = v.get("repo") or ""
             if repo.startswith("library/"):
                 repo = repo[len("library/"):]
@@ -772,7 +846,7 @@ def _containers():
         verdicts = list(ex.map(verdict, rows))
     for r, v in zip(rows, verdicts):
         r["update"] = v
-        r.pop("_digest"), r.pop("_has_digest")
+        r.pop("_digest"), r.pop("_has_digest"), r.pop("_created", None)
     rows.sort(key=lambda r: r["name"].lower())
     used = {c["Image"] for c in cs}
     others = []
@@ -786,6 +860,166 @@ def _containers():
                        "created": d.get("CreatedAt"), "size": d.get("Size"),
                        "id": d.get("ID")})
     return rows, others
+
+
+
+# ---------------- local-image monitoring (manifest + CVE scan) ----------------
+# Written by ~/image-scan/image_monitor.py (daily upstream+Grype rescan,
+# weekly fresh Syft SBOM). Read fresh on every payload so a stale
+# versions cache can never present an old scan as an all-clear.
+
+def _load_json_file(path):
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _monitoring():
+    manifest = _load_json_file(MANIFEST_FILE)
+    scan = _load_json_file(SCAN_FILE)
+    now = time.time()
+    scan_age = (now - scan["generated_at"]) if scan and scan.get("generated_at") else None
+    return {"manifest": manifest, "scan": scan, "scan_age_seconds": scan_age,
+            "scan_stale": scan_age is None or scan_age > SCAN_STALE_SECONDS}
+
+
+def _security_items(containers, apt, mon):
+    """Everything the Security tab + daily audit must not miss.
+
+    priority high = proven security item; unknown = could not be
+    proven either way (repush, stale/missing scan, drift, browser
+    point release). Unknown is never folded into an all-clear.
+    """
+    items = []
+    for c in containers:
+        u = c.get("update") or {}
+        if u.get("state") in ("update", "repushed") and u.get("priority") in ("high", "unknown"):
+            items.append({
+                "kind": "repushed" if u["state"] == "repushed" else "release",
+                "name": c["name"], "image": c["image"],
+                "current": u.get("tag"), "latest": u.get("latest"),
+                "priority": u["priority"],
+                "advisory_count": u.get("advisory_count"),
+                "max_cvss": u.get("max_cvss"),
+                "detail": u.get("priority_detail"),
+                "model_summary": u.get("model_summary"),
+                "summary": u.get("model_summary"),
+                "evidence": u.get("model_evidence"),
+                "model_upgraded": u.get("model_upgraded"),
+                "model_status": u.get("model_status"),
+                "release_url": u.get("release_url")})
+        if u.get("stale_pinned"):
+            items.append({"kind": "stale-pinned", "name": c["name"],
+                          "image": c["image"], "priority": "unknown",
+                          "detail": u.get("detail")})
+    scan = mon.get("scan") or {}
+    if mon["scan_stale"]:
+        items.append({"kind": "scan-stale", "name": "Image CVE scan",
+                      "priority": "unknown",
+                      "detail": ("no image scan on record" if not scan else
+                                 "last image scan is %.1f days old; CVE state "
+                                 "is unknown, not all-clear"
+                                 % ((mon["scan_age_seconds"] or 0) / 86400))})
+    for im in scan.get("images") or []:
+        if im.get("role") not in ("running", "cron"):
+            continue
+        if im.get("error"):
+            items.append({"kind": "scan-error", "name": im.get("name"),
+                          "image": im.get("ref"), "priority": "unknown",
+                          "detail": "CVE scan failed: %s" % im["error"]})
+        elif im.get("fixable_critical") or im.get("fixable_high"):
+            top = ", ".join("%s %s->%s" % (t.get("id"), t.get("package"),
+                                           t.get("fixed_in"))
+                            for t in (im.get("top") or [])[:4])
+            items.append({
+                "kind": "cve", "name": im.get("name"), "image": im.get("ref"),
+                "priority": "high",
+                "fixable_critical": im.get("fixable_critical"),
+                "fixable_high": im.get("fixable_high"),
+                "kev": im.get("kev"), "kev_ids": im.get("kev_ids"),
+                "scanned_at": im.get("scanned_at"),
+                "detail": "%d fixable critical, %d fixable high%s%s" % (
+                    im.get("fixable_critical") or 0,
+                    im.get("fixable_high") or 0,
+                    ("; %d known-exploited (KEV)" % im["kev"]) if im.get("kev") else "",
+                    ("; e.g. " + top) if top else "")})
+    manifest = mon.get("manifest") or {}
+    for e in manifest.get("entries") or []:
+        if e.get("role") not in ("running", "cron"):
+            continue
+        up = e.get("upstream") or {}
+        if up.get("state") in ("drift", "repushed-unknown"):
+            items.append({"kind": "upstream-drift", "name": e.get("name"),
+                          "image": e.get("ref"), "priority": "unknown",
+                          "detail": up.get("detail")})
+        for w in e.get("warnings") or []:
+            if "days old" in w and not any(
+                    i["kind"] == "stale-pinned" and i.get("image") == e.get("ref")
+                    for i in items):
+                items.append({"kind": "stale-image", "name": e.get("name"),
+                              "image": e.get("ref"), "priority": "unknown",
+                              "detail": w})
+    for b in manifest.get("host_browsers") or []:
+        if b.get("state") == "security-check-required":
+            items.append({"kind": "host-browser", "name": b.get("package"),
+                          "priority": "unknown", "detail": b.get("detail"),
+                          "current": b.get("installed"),
+                          "latest": b.get("upstream_latest")})
+    for pend in (apt or {}).get("pending") or []:
+        if pend.get("security_check_required"):
+            items.append({"kind": "host-browser", "name": pend["name"],
+                          "priority": "unknown",
+                          "current": pend.get("installed"),
+                          "latest": pend.get("candidate"),
+                          "detail": pend.get("security_note")})
+    return items
+
+
+def _overlay_monitoring(data):
+    """Attach fresh manifest/scan + recomputed security items to a payload."""
+    if not isinstance(data, dict):
+        return data
+    mon = _monitoring()
+    manifest, scan = mon["manifest"] or {}, mon["scan"] or {}
+    entries = []
+    for e in manifest.get("entries") or []:
+        e = {k: v for k, v in e.items() if k != "layers"}
+        entries.append(e)
+    scan_by_key = {im.get("key"): im for im in scan.get("images") or []}
+    scan_by_ref = {}
+    for im in scan.get("images") or []:
+        if im.get("role") in ("running", "cron"):
+            scan_by_ref.setdefault(im.get("ref"), im)
+    for e in entries:
+        im = scan_by_key.get(e.get("key"))
+        if im:
+            e["scan"] = {k: im.get(k) for k in (
+                "scanned_at", "fixable_critical", "fixable_high",
+                "fixable_medium", "total_matches", "kev", "error")}
+            e["scan"]["stale"] = mon["scan_stale"]
+    for c in data.get("containers") or []:
+        im = scan_by_ref.get(c.get("image"))
+        if im is None:  # Fing/speedtest refs differ in form; match by name
+            im = next((x for x in scan.get("images") or []
+                       if x.get("name") == c.get("container")), None)
+        if im:
+            c["scan"] = {k: im.get(k) for k in (
+                "scanned_at", "fixable_critical", "fixable_high",
+                "fixable_medium", "total_matches", "kev", "error")}
+            c["scan"]["stale"] = mon["scan_stale"]
+    data["local_images"] = entries
+    data["host_browsers"] = manifest.get("host_browsers") or []
+    data["image_scan"] = {
+        "generated_at": scan.get("generated_at"),
+        "age_seconds": mon["scan_age_seconds"], "stale": mon["scan_stale"],
+        "tools": scan.get("tools"), "grype_db_updated": scan.get("grype_db_updated"),
+        "totals_running_cron": scan.get("totals_running_cron"),
+        "manifest_generated_at": manifest.get("generated_at")}
+    data["security_updates"] = _security_items(
+        data.get("containers") or [], data.get("apt") or {}, mon)
+    return data
 
 
 # ---------------- collect + cache ----------------
@@ -839,24 +1073,7 @@ def _collect():
             "package_count": len(pkgs),
         },
         "apt": apt, "docker": docker, "containers": containers, "images": images,
-        "security_updates": [
-            {"name": c["name"], "image": c["image"],
-             "current": c["update"].get("tag"),
-             "latest": c["update"].get("latest"),
-             "priority": c["update"].get("priority"),
-             "advisory_count": c["update"].get("advisory_count"),
-             "max_cvss": c["update"].get("max_cvss"),
-             "detail": c["update"].get("priority_detail"),
-             "model_summary": c["update"].get("model_summary"),
-             # Legacy alias: older consumers read "summary".
-             "summary": c["update"].get("model_summary"),
-             "evidence": c["update"].get("model_evidence"),
-             "model_upgraded": c["update"].get("model_upgraded"),
-             "model_status": c["update"].get("model_status"),
-             "release_url": c["update"].get("release_url")}
-            for c in containers
-            if c["update"].get("state") in ("update", "repushed")
-            and c["update"].get("priority") == "high"],
+        "security_updates": [],
         "host": _host_rows(pkgs, apt["pending"]), "packages": pkgs,
         "suricata_rules": rules_mtime,
     }
@@ -871,7 +1088,7 @@ def _load_cache():
 
 def _refresh_worker():
     try:
-        data = _collect()
+        data = _overlay_monitoring(_collect())
         tmp = CACHE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(CACHE_FILE)
@@ -902,5 +1119,10 @@ def versions_payload():
     stale = (not data) or (time.time() - data.get("checked_at", 0) > CACHE_SECONDS)
     if stale and not checking:
         checking = start_refresh() or checking
+    if data:
+        # Fresh manifest/scan overlay on a copy: the cached containers
+        # may be hours old, the CVE scan state must not be.
+        import copy
+        data = _overlay_monitoring(copy.deepcopy(data))
     return {"ok": True, "checking": checking, "error": error,
             "cache_seconds": CACHE_SECONDS, "data": data}

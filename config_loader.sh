@@ -379,6 +379,7 @@ get_validation_files() {
                 echo "bridge/cleanup.py"
                 echo "bridge/eye.py"
                 echo "bridge/eye_cleanup.py"
+                echo "bridge/image_monitor.py"
                 echo "bridge/model_idle.py"
                 echo "bridge/reactor.py"
                 echo "bridge/restart.sh"

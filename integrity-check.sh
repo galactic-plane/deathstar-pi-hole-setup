@@ -1479,8 +1479,9 @@ check_no_secret_files() {
             flagged+=" ${file}"
             continue
         fi
-        # NOPASSWD: is a sudoers tag (bridge/app.py shows the rule for its reboot button), not a password
-        hit=$(sed -e 's/NOPASSWD://g' -- "${file}" | grep -IE -e "${secret_re}" | grep -Eiv -e "${placeholder_re}" || true)
+        # NOPASSWD: is a sudoers tag (bridge/app.py shows the rule for its reboot button), not a password,
+        # and an anchored regular expression (_ANNOUNCE_TOKEN_RE) is the shape of a token, not one
+        hit=$(sed -e 's/NOPASSWD://g' -e 's/_RE = re\.compile(r"\^\[[^"]*\$")//g' -- "${file}" | grep -IE -e "${secret_re}" | grep -Eiv -e "${placeholder_re}" || true)
         if [[ -n "${hit}" ]]; then
             flagged+=" ${file}"
         fi
