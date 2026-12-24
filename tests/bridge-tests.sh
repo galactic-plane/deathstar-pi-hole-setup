@@ -149,37 +149,6 @@ out = v._release_priority("pihole/pihole", "v3.0.0", "v3.2.0")
 check("the page cap leaves the history unproven: unknown, never normal", out["priority"], "unknown")
 v.model_idle.touch = real_touch
 
-# The monitoring the Security tab and the audit read: what cannot be proven is unknown
-kinds = lambda items: sorted("%s:%s" % (i["kind"], i["priority"]) for i in items)
-check("no scan on record is unknown, not all-clear",
-      kinds(v._security_items([], {}, {"manifest": None, "scan": None, "scan_stale": True,
-                                        "scan_age_seconds": None})), ["scan-stale:unknown"])
-repushed = [{"name": "suricata", "image": "jasonish/suricata:8.0.9",
-             "update": {"state": "repushed", "priority": "unknown"}}]
-check("a same-tag repush is unknown, to be inspected",
-      kinds(v._security_items(repushed, {}, {"manifest": None, "scan": {"images": []}, "scan_stale": False,
-                                             "scan_age_seconds": 1})), ["repushed:unknown"])
-real_run = v._run
-v._run = lambda cmd, timeout=20: "firefox/stable 162.0-1 arm64 [upgradable from: 161.0-1]"
-real_apt = real_apt_pending()["pending"]
-v._run = real_run
-check("a browser update from a suite not named -security is a security check",
-      [(p["name"], p["security"], p["security_check_required"]) for p in real_apt], [("firefox", True, True)])
-
-# image_monitor.py: same-tag repush and browser verdicts
-monitor.hub_digest = lambda repo, tag: ("sha256:" + "b" * 64, None)
-entry = {"key": "running|x", "repo": "jasonish/suricata", "tag": "8.0.9", "kind": "upstream",
-         "repo_digests": ["jasonish/suricata@sha256:" + "a" * 64], "pinned_digest": None,
-         "image_id": "sha256:" + "c" * 64, "age_days": 1, "warnings": []}
-prev = {"entries": [{"key": "running|x", "upstream": {"remote_digest": "sha256:" + "a" * 64}}]}
-monitor.check_upstream([entry], prev)
-check("the monitor marks a repush as such", entry["upstream"]["state"], "repushed-unknown")
-dpkg = subprocess.CompletedProcess([], 0, "install ok installed\t162.0-1", "")
-monitor.run = lambda cmd, timeout=600: dpkg if cmd[-1] == "firefox" else subprocess.CompletedProcess([], 1, "", "")
-monitor.http_json = lambda url, timeout=15: {"LATEST_FIREFOX_VERSION": "162.0.2"}
-check("Firefox behind Mozilla needs a security check",
-      [b["state"] for b in monitor.host_browsers()], ["security-check-required"])
-
 # Each announcement gets its own file and URL: a later one can never replace the audio a speaker
 # has not fetched yet, and the lock still serializes transcode and play
 app.ANNOUNCE_FILE = here / "announce.mp3"
@@ -228,13 +197,44 @@ two.start()
 one.join(30)
 two.join(30)
 check("both announcements are answered", sorted(answers, key=str), [True, True])
-check("one announcement is prepared at a time", max(overlap), 1)
+check("one announcement is prepared at a time", max(overlap, default=0), 1)
 check("each has its own token", len(set(tokens)), 2)
 check("after the second, the first URL still serves the first audio",
       [fetch("?t=" + t) for t in tokens], [(200, b"first"), (200, b"second")])
 check("the bare URL still serves the shared file", fetch(""), (200, b"legacy"))
 check("a malformed token is refused", [fetch(q)[0] for q in ("?t=../app.py", "?t=" + "g" * 32)], [404, 404])
 server.shutdown()
+
+# The monitoring the Security tab and the audit read: what cannot be proven is unknown
+kinds = lambda items: sorted("%s:%s" % (i["kind"], i["priority"]) for i in items)
+check("no scan on record is unknown, not all-clear",
+      kinds(v._security_items([], {}, {"manifest": None, "scan": None, "scan_stale": True,
+                                        "scan_age_seconds": None})), ["scan-stale:unknown"])
+repushed = [{"name": "suricata", "image": "jasonish/suricata:8.0.9",
+             "update": {"state": "repushed", "priority": "unknown"}}]
+check("a same-tag repush is unknown, to be inspected",
+      kinds(v._security_items(repushed, {}, {"manifest": None, "scan": {"images": []}, "scan_stale": False,
+                                             "scan_age_seconds": 1})), ["repushed:unknown"])
+real_run = v._run
+v._run = lambda cmd, timeout=20: "firefox/stable 162.0-1 arm64 [upgradable from: 161.0-1]"
+real_apt = real_apt_pending()["pending"]
+v._run = real_run
+check("a browser update from a suite not named -security is a security check",
+      [(p["name"], p["security"], p["security_check_required"]) for p in real_apt], [("firefox", True, True)])
+
+# image_monitor.py: same-tag repush and browser verdicts
+monitor.hub_digest = lambda repo, tag: ("sha256:" + "b" * 64, None)
+entry = {"key": "running|x", "repo": "jasonish/suricata", "tag": "8.0.9", "kind": "upstream",
+         "repo_digests": ["jasonish/suricata@sha256:" + "a" * 64], "pinned_digest": None,
+         "image_id": "sha256:" + "c" * 64, "age_days": 1, "warnings": []}
+prev = {"entries": [{"key": "running|x", "upstream": {"remote_digest": "sha256:" + "a" * 64}}]}
+monitor.check_upstream([entry], prev)
+check("the monitor marks a repush as such", entry["upstream"]["state"], "repushed-unknown")
+dpkg = subprocess.CompletedProcess([], 0, "install ok installed\t162.0-1", "")
+monitor.run = lambda cmd, timeout=600: dpkg if cmd[-1] == "firefox" else subprocess.CompletedProcess([], 1, "", "")
+monitor.http_json = lambda url, timeout=15: {"LATEST_FIREFOX_VERSION": "162.0.2"}
+check("Firefox behind Mozilla needs a security check",
+      [b["state"] for b in monitor.host_browsers()], ["security-check-required"])
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0
