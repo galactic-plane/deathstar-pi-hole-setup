@@ -95,7 +95,8 @@ UNBOUND_MVANCE_CONF_FILE="~/internet-monitoring/unbound/unbound.conf"
 SURICATA_EVE="/var/log/suricata/eve.json"
 SURICATA_RULES="/var/lib/suricata/rules/suricata.rules"
 # The logs the rotation script handles. A log that grows past SURICATA_LOG_WARN_MB
-# (MiB) is not being rotated: stats.log reached 1.7 GB on the live Pi that way.
+# (MiB) is not being rotated: stats.log reached 1.7 GB on the live Pi that way. With
+# rotation every 6 hours eve.json peaks near 400 MiB, so 1024 means rotations were missed.
 SURICATA_LOG_DIR="/var/log/suricata"
 SURICATA_LOGS="eve.json fast.log suricata.log stats.log"
 SURICATA_LOG_WARN_MB=1024
@@ -1616,7 +1617,7 @@ check_suricata_log_sizes() {
         mib=$((size / 1048576))
         if ((mib > SURICATA_LOG_WARN_MB)); then
             warn "Suricata's ${file##*/} is ${mib} MiB - nothing is rotating it"
-            fix "Rotate now with ~/internet-monitoring/suricata/rotate-suricata-logs.sh and schedule it daily (docs/pi/README.md, Suricata upkeep); a script of your own must list ${file##*/}"
+            fix "Rotate now with ~/internet-monitoring/suricata/rotate-suricata-logs.sh and schedule it every 6 hours (docs/pi/README.md, Suricata upkeep); a script of your own must list ${file##*/}"
             big=true
         fi
         if ((size > biggest)); then
@@ -1672,10 +1673,10 @@ check_suricata() {
     fi
     read -r total high medium low <<<"${summary}"
     if [[ "${high}" =~ ^[0-9]+$ && "${high}" -gt 0 ]]; then
-        warn "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+        warn "Suricata's current log holds ${total} alerts from the last 24 hours: ${high} high, ${medium} medium, ${low} low"
         fix "docker exec ${C_NAME} tail -n 200 ${SURICATA_EVE} (look for \"severity\":1)"
     else
-        pass "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+        pass "Suricata's current log holds ${total} alerts from the last 24 hours: ${high} high, ${medium} medium, ${low} low"
     fi
 }
 
@@ -1920,6 +1921,8 @@ check_bridge_login() {
     local location_re='^(https://[^/?#]*)?(/[^?#]*)'
     local enrolled_re='"enrolled"[[:space:]]*:[[:space:]]*(true|false)'
     local can_enroll_re='"can_enroll"[[:space:]]*:[[:space:]]*(true|false)'
+    # The Bridge says enrolled and closed when it cannot read its passkey store, too
+    local store_bad_re='"credential_store_ok"[[:space:]]*:[[:space:]]*false'
     local -a probe=(-k -H "Host: ${BRIDGE_HOST}")
     base="https://${addr}:${BRIDGE_HTTPS_PORT}"
 
@@ -1949,7 +1952,10 @@ check_bridge_login() {
     if [[ "${body}" =~ ${can_enroll_re} ]]; then
         can_enroll="${BASH_REMATCH[1]}"
     fi
-    if [[ "${enrolled}" == "true" && "${can_enroll}" == "false" ]]; then
+    if [[ "${body}" =~ ${store_bad_re} ]]; then
+        fail "The Bridge cannot read its passkey store, so nobody can sign in or enroll (enrollment stays closed)"
+        fix "On the Pi, restore ${BRIDGE_DIR}/auth_credentials.json from your backup (the Bridge never overwrites a store it cannot read)"
+    elif [[ "${enrolled}" == "true" && "${can_enroll}" == "false" ]]; then
         pass "The Bridge has a passkey enrolled and enrollment is closed (${BRIDGE_AUTH_STATUS_PATH} via ${addr})"
     elif [[ -z "${enrolled}" || -z "${can_enroll}" ]]; then
         warn "Could not read the Bridge's login state from ${BRIDGE_AUTH_STATUS_PATH} via ${addr} - a closed enrollment was not confirmed"
@@ -1957,6 +1963,35 @@ check_bridge_login() {
     else
         warn "The Bridge's login is not in its expected state (${BRIDGE_AUTH_STATUS_PATH} via ${addr}: enrolled ${enrolled}, can_enroll ${can_enroll}, expected true and false)"
         fix "curl -sk -H 'Host: ${BRIDGE_HOST}' ${base}${BRIDGE_AUTH_STATUS_PATH} (enrollment should be closed once a passkey is enrolled)"
+    fi
+}
+
+#===============================================================================
+# Cleanup (the Overview tab)
+#===============================================================================
+# Read from disk only. /api/cleanup is never requested: localhost is trusted by the Bridge,
+# and this audit changes nothing.
+check_bridge_cleanup() {
+    local module=false route=false card=false rotate="suricata-log-rotate.sh"
+    [[ -f "${BRIDGE_DIR}/cleanup.py" ]] && module=true
+    grep -q '"/api/cleanup"' "${BRIDGE_DIR}/app.py" 2>/dev/null && route=true
+    grep -q 'id="cleanup"' "${BRIDGE_DIR}/index.html" 2>/dev/null && card=true
+    case "${module} ${route} ${card}" in
+        "true true true") pass "The Bridge has Cleanup (cleanup.py, /api/cleanup and its card)" ;;
+        "false false false")
+            absent "The Bridge's Cleanup"
+            return 0
+            ;;
+        *)
+            warn "The Bridge's Cleanup is incomplete (cleanup.py: ${module}, /api/cleanup in app.py: ${route}, card in index.html: ${card})"
+            fix "Restore app.py, index.html and cleanup.py together from the repository's bridge/ folder or your backup"
+            ;;
+    esac
+    # Its Suricata button deletes the compressed logs, then runs the live Pi's own script
+    if [[ -d "${HOME}/internet-monitoring/suricata" && ! -f "${NETSCAN_DIR}/${rotate}" ]] &&
+        grep -q "${rotate}" "${BRIDGE_DIR}/cleanup.py" 2>/dev/null; then
+        warn "Cleanup's Suricata button runs ${NETSCAN_DIR}/${rotate}, which is not here: it would delete the compressed logs and then fail"
+        fix "Do not use that button (or CLEAN EVERYTHING) until ${NETSCAN_DIR}/${rotate} exists (docs/pi/README.md, Cleanup)"
     fi
 }
 
@@ -2069,6 +2104,8 @@ check_bridge() {
             fix "chmod 600 ${BRIDGE_DIR}/ca/ca.key"
         fi
     fi
+
+    check_bridge_cleanup
 
     if have ufw && have sudo; then
         ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
@@ -2237,8 +2274,92 @@ check_local_ai() {
     check_idle_watchdog
 }
 
+# A torrc line that makes Tor a relay ("ORPort 0" switches it off)
+TOR_RELAY_RE='^[[:space:]]*\+?((ORPort|DirPort)[[:space:]]+([^0[:space:]#]|0[^[:space:]#])|ExitRelay[[:space:]]+1)'
+# Tor's own limit on nested %include
+TOR_INCLUDE_MAX_DEPTH=31
+# Filled by tor_scan_file: the relay lines found, what could not be read, the files already read
+TOR_RELAY=""
+TOR_UNREAD=()
+declare -gA TOR_SEEN=()
+
+# Reads a torrc and everything it %includes: a file, the non-hidden files of a directory (not its
+# subdirectories) or the matches of a * / ? pattern, as Tor does. $3 lists the files that led here
+tor_scan_file() {
+    local file="$1" depth="$2" chain="$3" shown="${1#"${AUDIT_ROOT}"}" target lines
+    if [[ "${chain}" == *"|${file}|"* ]]; then
+        TOR_UNREAD+=("${shown} includes itself")
+        return 0
+    fi
+    [[ -z "${TOR_SEEN[${file}]:-}" ]] || return 0
+    TOR_SEEN[${file}]=1
+    if [[ ! -f "${file}" || ! -r "${file}" ]]; then
+        TOR_UNREAD+=("${shown} cannot be read")
+        return 0
+    fi
+    lines=$(grep -iE "${TOR_RELAY_RE}" "${file}") || true
+    TOR_RELAY+="${lines}"
+    while IFS= read -r target; do
+        target="${target%$'\r'}"
+        if [[ "${target}" == \"* ]]; then
+            target="${target#\"}"
+            target="${target%%\"*}"
+        else
+            target="${target%%#*}"
+            target="${target%"${target##*[![:space:]]}"}"
+        fi
+        if [[ "${target}" != /* ]]; then
+            TOR_UNREAD+=("${shown} has a relative %include (${target})")
+        elif ((depth >= TOR_INCLUDE_MAX_DEPTH)); then
+            TOR_UNREAD+=("${shown} has %include nested deeper than Tor allows")
+        else
+            tor_scan_include "${target}" "$((depth + 1))" "${chain}|${file}|"
+        fi
+    done < <(sed -nE 's/^[[:space:]]*%include[[:space:]]+//Ip' "${file}" || true)
+}
+
+# Whether each directory the pattern passes through can be searched, and listed where the
+# next part holds a * or ? (an unreadable one would otherwise look like "no match")
+tor_dirs_readable() {
+    local parent="${1%/*}" name="${1##*/}" dir
+    [[ -n "${parent}" && "${parent}" != "$1" ]] || return 0
+    tor_dirs_readable "${parent}" || return 1
+    while IFS= read -r dir; do
+        [[ -d "${dir}" ]] || continue
+        [[ -x "${dir}" ]] || return 1
+        [[ "${name}" != *[*?]* || -r "${dir}" ]] || return 1
+    done < <(compgen -G "${parent}" || true)
+    return 0
+}
+
+tor_scan_include() {
+    local target="$1" depth="$2" chain="$3" pattern="${AUDIT_ROOT}$1" match entry
+    local -a matches=()
+    if ! tor_dirs_readable "${pattern}"; then
+        TOR_UNREAD+=("${target} is in a directory that cannot be read")
+        return 0
+    fi
+    mapfile -t matches < <(compgen -G "${pattern}" | LC_ALL=C sort || true)
+    if ((${#matches[@]} == 0)); then
+        # A pattern may match nothing; a plain path that is missing stops Tor from starting
+        [[ "${target}" == *[*?]* ]] || TOR_UNREAD+=("${target} is missing")
+        return 0
+    fi
+    for match in "${matches[@]}"; do
+        if [[ ! -d "${match}" ]]; then
+            tor_scan_file "${match}" "${depth}" "${chain}"
+        elif [[ ! -r "${match}" || ! -x "${match}" ]]; then
+            TOR_UNREAD+=("${match#"${AUDIT_ROOT}"} cannot be read")
+        else
+            while IFS= read -r -d '' entry; do
+                tor_scan_file "${entry}" "${depth}" "${chain}"
+            done < <(find "${match%/}" -mindepth 1 -maxdepth 1 ! -name '.*' -xtype f -print0 | LC_ALL=C sort -z || true)
+        fi
+    done
+}
+
 check_tor() {
-    local enabled addrs addr scope="" file relay="" active
+    local enabled addrs addr scope="" active unread
     section "Tor proxy (optional)"
     enabled=$(unit_enablement tor.service)
     addrs=$(listen_addrs "${TOR_SOCKS_PORT}")
@@ -2285,16 +2406,17 @@ check_tor() {
         note "Could not read /etc/tor/torrc, so the client-only setup was not checked"
         return 0
     fi
-    for file in "${AUDIT_ROOT}/etc/tor/torrc" "${AUDIT_ROOT}"/etc/tor/torrc.d/*; do
-        if [[ -r "${file}" ]]; then
-            relay+=$(grep -iE '^[[:space:]]*((ORPort|DirPort)[[:space:]]+([^0[:space:]#]|0[^[:space:]#])|ExitRelay[[:space:]]+1)' "${file}" || true)
-        fi
-    done
-    if [[ -z "${relay}" ]]; then
-        pass "Tor is client-only: torrc configures no relay (no ORPort, DirPort or ExitRelay)"
+    TOR_RELAY="" TOR_UNREAD=() TOR_SEEN=()
+    tor_scan_file "${AUDIT_ROOT}/etc/tor/torrc" 0 ""
+    if [[ -n "${TOR_RELAY}" ]]; then
+        fail "Tor is configured as a relay (ORPort, DirPort or ExitRelay in torrc or a file it includes); it should be client-only"
+        fix "Remove those lines (sudo grep -rniE 'ORPort|DirPort|ExitRelay' /etc/tor), then: sudo systemctl restart tor"
+    elif ((${#TOR_UNREAD[@]} > 0)); then
+        unread=$(printf '%s; ' "${TOR_UNREAD[@]}")
+        warn "Tor's client-only setup is not verified: ${unread%; }"
+        fix "Look at what torrc includes: sudo grep -rniE '%include|ORPort|DirPort|ExitRelay' /etc/tor"
     else
-        fail "Tor is configured as a relay (ORPort, DirPort or ExitRelay in torrc); it should be client-only"
-        fix "Remove those lines from /etc/tor/torrc, then: sudo systemctl restart tor"
+        pass "Tor is client-only: torrc and what it includes configure no relay (no ORPort, DirPort or ExitRelay)"
     fi
 }
 

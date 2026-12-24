@@ -1119,38 +1119,52 @@ unlock_safe_autoremove() {
 }
 
 remove_docker_non_interactive() {
+    print_status "🗑️ Removing Docker completely..."
+    local before=${#REMOVAL_INCOMPLETE[@]} dir packages package
+    local -a purge=()
+
+    # An earlier run may have purged the docker command and still left packages or
+    # directories, so nothing below depends on finding the command
     if command -v docker >/dev/null 2>&1; then
-        print_status "🗑️ Removing Docker completely..."
-        local before=${#REMOVAL_INCOMPLETE[@]} dir packages
-        
+        purge=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+    else
+        packages=$(dpkg -l 2>/dev/null) || packages=""
+        for package in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; do
+            if grep -qE "^ii[[:space:]]+${package//./\\.}(:[a-z0-9]+)?[[:space:]]" <<<"${packages}"; then
+                purge+=("${package}")
+            fi
+        done
+    fi
+
+    if [[ ${#purge[@]} -gt 0 ]]; then
         # Stop Docker service
         sudo systemctl stop docker
         sudo systemctl disable docker
-        
+
         # Remove Docker packages
-        sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ||
+        sudo apt-get purge -y "${purge[@]}" ||
             mark_incomplete infrastructure "Docker: apt-get could not purge its packages"
         unlock_safe_autoremove sudo apt-get autoremove -y
-        
-        # Remove Docker directories
-        for dir in /var/lib/docker /var/lib/containerd /etc/docker; do
-            sudo rm -rf "${dir}" || mark_incomplete infrastructure "Docker: ${dir} could not be removed"
-        done
+    fi
 
-        # A distribution package (docker.io) is not among the names purged above
-        packages=$(dpkg -l 2>/dev/null) || packages=""
-        if grep -qE '^ii[[:space:]]+(docker\.io|docker-ce|containerd\.io)(:[a-z0-9]+)?[[:space:]]' <<<"${packages}"; then
-            mark_incomplete infrastructure "Docker: a Docker package is still installed (dpkg -l 'docker*' 'containerd*')"
-        fi
+    # Remove Docker directories
+    for dir in /var/lib/docker /var/lib/containerd /etc/docker; do
+        sudo rm -rf "${dir}" || mark_incomplete infrastructure "Docker: ${dir} could not be removed"
+    done
 
-        # apt-get just took docker off the PATH; bash still remembers where it was
-        hash -r
+    # A distribution package (docker.io) is not among the names purged above
+    packages=$(dpkg -l 2>/dev/null) || packages=""
+    if grep -qE '^ii[[:space:]]+(docker\.io|docker-ce|containerd\.io)(:[a-z0-9]+)?[[:space:]]' <<<"${packages}"; then
+        mark_incomplete infrastructure "Docker: a Docker package is still installed (dpkg -l 'docker*' 'containerd*')"
+    fi
 
-        if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
-            print_success "✅ Docker completely removed"
-        else
-            print_warning "⚠️ Docker was not completely removed"
-        fi
+    # apt-get just took docker off the PATH; bash still remembers where it was
+    hash -r
+
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
+        print_success "✅ Docker completely removed"
+    else
+        print_warning "⚠️ Docker was not completely removed"
     fi
 }
 
@@ -2133,7 +2147,7 @@ remove_padd() {
     if command -v docker >/dev/null 2>&1 && docker ps -q --filter "name=^pihole$" 2>/dev/null | grep -q .; then
         print_status "📊 Removing PADD from Pi-hole container..."
         # PADD is typically just a script, removing it by deleting downloaded files
-        if docker exec pihole bash -c "rm -f /usr/local/bin/padd.sh /root/padd.sh 2>/dev/null || true" 2>/dev/null; then
+        if docker exec pihole bash -c "rm -f /usr/local/bin/padd.sh /root/padd.sh" 2>/dev/null; then
             print_success "✅ PADD removed from Pi-hole container"
         else
             print_warning "⚠️ Could not remove PADD from the Pi-hole container"
@@ -2142,6 +2156,9 @@ remove_padd() {
     elif command -v docker >/dev/null 2>&1 && ! docker ps >/dev/null 2>&1; then
         print_warning "⚠️ Docker is not reachable - PADD in the Pi-hole container was not checked"
         mark_incomplete system "PADD: Docker is not reachable, so the Pi-hole container was not checked"
+    elif command -v docker >/dev/null 2>&1 && docker ps -aq --filter "name=^pihole$" 2>/dev/null | grep -q .; then
+        print_warning "⚠️ The Pi-hole container is stopped - PADD in it was not removed"
+        mark_incomplete system "PADD: the Pi-hole container is stopped (docker start pihole, then run ./remove.sh again)"
     fi
     
     # Remove PADD alias from bashrc if it exists (covering all Pi models)

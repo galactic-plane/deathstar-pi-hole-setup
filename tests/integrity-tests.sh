@@ -388,6 +388,16 @@ t_has "a literal password on a line with the tag still fails" "${IN_OUT}" "FAILS
 IN_DIR="${T_TMP}"
 
 #-------------------------------------------------------------------------------
+t_section "Every Bridge script is checked, with jq or without it"
+#-------------------------------------------------------------------------------
+
+bridge_files=$(cd "${T_ROOT}" && find bridge -maxdepth 1 \( -name '*.py' -o -name '*.sh' \) | LC_ALL=C sort)
+listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^bridge/' | LC_ALL=C sort)
+fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)
+t_eq "config.json lists every Bridge script" "${listed}" "${bridge_files}"
+t_eq "the fallback without jq lists the same" "${fallback}" "${listed}"
+
+#-------------------------------------------------------------------------------
 t_section "The README's pinned-image table follows the version list"
 #-------------------------------------------------------------------------------
 

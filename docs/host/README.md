@@ -312,7 +312,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
 | Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
-| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the unlock guard of an encrypted root, and this script itself |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the Bridge's Cleanup, the unlock guard of an encrypted root, and this script itself |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |

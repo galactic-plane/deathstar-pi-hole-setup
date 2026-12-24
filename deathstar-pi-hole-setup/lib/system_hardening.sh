@@ -16,7 +16,7 @@
 #                                      for port 3000 (ntopng is localhost only)
 #                                      is removed
 #              Suricata upkeep         two cron jobs (rules 04:00, log rotation
-#                                      04:30) and the rotation script; an
+#                                      every 6 hours) and the rotation script; an
 #                                      existing setup of the user's wins
 #              ModemManager            disabled (no modem), diagnostic tools
 #                                      installed (EEPROM stays check-only)
@@ -1386,7 +1386,7 @@ ds_sys_suricata_fix_rotation() {
     if ! _dsy_overwrite "${tmp}" "${script}"; then
         rm -f "${tmp}"
         # A write that dies part-way leaves a cut-off script that cron would
-        # run at 04:30, so it is put back from the backup
+        # run at its next scheduled time, so it is put back from the backup
         if cmp -s "${backup}" "${script}"; then
             rm -f "${backup}"
             _dsh_warn "Could not write ${script} (is it read-only?), so it was left as it was"
@@ -1420,13 +1420,35 @@ _dsy_suricata_cron_rules() {
 _dsy_suricata_cron_rotation() {
     local dir="$1"
     printf '%s\n' "# deathstar-pi-hole-setup: Suricata log rotation (lib/system_hardening.sh)"
-    printf '%s\n' "30 4 * * * '${dir}/suricata/rotate-suricata-logs.sh' >/dev/null"
+    printf '%s\n' "30 */6 * * * '${dir}/suricata/rotate-suricata-logs.sh' >/dev/null"
+}
+
+# Prints the crontab with setup's earlier daily rotation job moved to every 6 hours: only the
+# marker followed by the exact line setup wrote, so a line changed by hand is left alone.
+# Fails when there is none.
+_dsy_suricata_move_daily_rotation() {
+    local dir="$1" entry marker job old i found=1
+    local -a lines=()
+    entry="$(_dsy_suricata_cron_rotation "${dir}")"
+    marker="${entry%%$'\n'*}"
+    job="${entry#*$'\n'}"
+    old="30 4 * * * '${dir}/suricata/rotate-suricata-logs.sh' >/dev/null"
+    mapfile -t lines <<<"${DSY_CRONTAB_TEXT}"
+    for ((i = 1; i < ${#lines[@]}; i++)); do
+        if [[ "${lines[i - 1]}" == "${marker}" && "${lines[i]}" == "${old}" ]]; then
+            lines[i]="${job}"
+            found=0
+        fi
+    done
+    [[ "${found}" -eq 0 ]] || return 1
+    printf '%s\n' "${lines[@]}"
 }
 
 # SHA-256 of rotation scripts this repo shipped before. A copy that is byte for byte one of them was never edited,
 # so the current script replaces it (after a backup); any other copy is the owner's and is kept.
 DS_ROTATION_SUPERSEDED=(
     "cb1759724e48dfba8a6bb427b48edc05a018aae3ad6909ea5b3cb961889e8dd1" # exited 0 after a failed rename
+    "383328a4aa9ab82d56982450c9a79874a5815f31519f80ab35868fe7dff9fca8" # daily, kept 7 archives
 )
 
 _dsy_refresh_shipped_rotation() {
@@ -1472,7 +1494,7 @@ _dsy_install_rotation_script() {
         fi
         _dsy_refresh_shipped_rotation "${dst}"
         if ! cmp -s "${src}" "${dst}"; then
-            _dsh_info "Kept your existing ${dst} (it differs from the copy in ${src})"
+            _dsh_info "Kept your existing ${dst} (it differs from the copy in ${src}); the job runs it every 6 hours, so it should keep 28 archives for a week"
         fi
         if [[ ! -x "${dst}" ]]; then
             if ! chmod u+x "${dst}"; then
@@ -1493,13 +1515,14 @@ _dsy_install_rotation_script() {
 # Function: ds_sys_suricata_upkeep
 # Install the two cron jobs that keep Suricata healthy, only when missing:
 #   04:00  suricata-update, then reload the rules
-#   04:30  rotate eve.json, fast.log, suricata.log and stats.log
+#   */6 h  rotate eve.json, fast.log, suricata.log and stats.log (at :30)
 # A job the user already has - in any form that matches - wins, nothing is
 # duplicated, and a user's rotation script that forgets stats.log gets it added.
+# Setup's own earlier daily rotation job is moved to every 6 hours.
 # Returns 0, or 1 when something needs attention (it is in DS_SYS_PROBLEMS).
 #-------------------------------------------------------------------------------
 ds_sys_suricata_upkeep() {
-    local dir existing script backup new="" rc=0
+    local dir existing original moved="" script backup new="" rc=0
     dir="$(ds_monitoring_dir)"
     if ! ds_sys_suricata_present; then
         _dsh_info "Suricata is not part of this install - no cron jobs for it"
@@ -1524,6 +1547,20 @@ ds_sys_suricata_upkeep() {
         _dsh_fix "Look at what 'crontab -l' says, then re-run ./update.sh (or add the Suricata jobs yourself with 'crontab -e')"
         _dsy_problem "Suricata upkeep: could not read the crontab, so nothing was changed"
         return 1
+    fi
+    original="${DSY_CRONTAB_TEXT}"
+
+    # Setup's earlier job ran daily. It moves to every 6 hours only with the shipped script, which keeps
+    # 28 archives: an edited one may keep 7, less than two days at that pace
+    if moved="$(_dsy_suricata_move_daily_rotation "${dir}")"; then
+        script="${dir}/suricata/rotate-suricata-logs.sh"
+        _dsy_refresh_shipped_rotation "${script}"
+        if cmp -s "$(_dsy_assets_dir)/suricata/rotate-suricata-logs.sh" "${script}"; then
+            DSY_CRONTAB_TEXT="${moved}"
+        else
+            moved=""
+            _dsh_info "Your ${script} differs from the shipped one, so its job stays daily at 04:30. For every 6 hours, have it keep 28 archives and set the job to '30 */6 * * *' (crontab -e)"
+        fi
     fi
 
     if _dsy_scheduled "${DS_SURICATA_RULES_PATTERN}"; then
@@ -1558,15 +1595,25 @@ ds_sys_suricata_upkeep() {
         fi
     fi
 
-    if [[ -n "${new}" ]]; then
+    if [[ -n "${new}" || -n "${moved}" ]]; then
         existing="${DSY_CRONTAB_TEXT}"
         backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)"
-        if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${existing}" >"${backup}") && \
+        if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${original}" >"${backup}") && \
            { [[ -z "${existing}" ]] && printf '%s' "${new}" || printf '%s\n%s' "${existing}" "${new}"; } | crontab - ; then
-            _dsh_ok "Installed the Suricata cron job(s) (crontab saved as ${backup}): ${new//$'\n'/ | }"
+            if [[ -n "${moved}" ]]; then
+                _dsh_ok "Moved setup's Suricata log rotation job to every 6 hours (crontab saved as ${backup})"
+            fi
+            if [[ -n "${new}" ]]; then
+                _dsh_ok "Installed the Suricata cron job(s) (crontab saved as ${backup}): ${new//$'\n'/ | }"
+            fi
         else
-            _dsh_warn "Could not install the Suricata cron jobs"
-            _dsh_fix "Add these lines with 'crontab -e': ${new//$'\n'/ | }"
+            _dsh_warn "Could not write the Suricata cron jobs"
+            if [[ -n "${moved}" ]]; then
+                _dsh_fix "Set the schedule of the rotate-suricata-logs.sh job to '30 */6 * * *' with 'crontab -e'"
+            fi
+            if [[ -n "${new}" ]]; then
+                _dsh_fix "Add these lines with 'crontab -e': ${new//$'\n'/ | }"
+            fi
             _dsy_problem "Suricata upkeep: could not write the crontab"
             rc=1
         fi

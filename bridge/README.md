@@ -1,6 +1,6 @@
 # Death Star Bridge source
 
-The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. These files are a byte-for-byte copy of what ran there on 2026-12-23. **No script in this repository installs or deploys them**, and `push_to_pi.sh` does not copy this folder.
+The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. These files are a byte-for-byte copy of what ran there on 2026-12-24. **No script in this repository installs or deploys them**, and `push_to_pi.sh` does not copy this folder.
 
 | File | What it is |
 |------|------------|
@@ -9,11 +9,20 @@ The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. T
 | `versions_tab.py` | Versions tab and the release-notes security classifier |
 | `reactor.py` | Reactor Core |
 | `eye.py` | The Eye |
+| `cleanup.py` | Cleanup on the Overview tab: a fixed list of things it can clear |
 | `model_idle.py` | Model idle tracking and unload |
 | `eye_cleanup.py` | The idle watchdog run by cron |
 | `restart.sh` | Restarts the Bridge |
 | `cast-volume.sh` | Sets the Office speaker's volume, run from cron |
 | `local_config.example.json` | Placeholders for `local_config.json` |
+
+## Cleanup
+
+`cleanup.py` answers `GET /api/cleanup` (sizes) and `POST /api/cleanup` (clear one category, or `all`; `"dry_run": true` changes nothing). It only runs its own fixed commands: request text never reaches a shell. Both calls use the same sign-in rules as every other API. Some categories need `sudo -n`, and some delete more than their button says: read [Cleanup](../docs/pi/README.md#cleanup) before using them. `tests/cleanup-tests.sh` covers it.
+
+## Deploying a change
+
+There is no installer. Deploying is a reviewed copy of the changed files by hand, after a dated backup of each, followed by a restart: [the steps](../docs/pi/README.md#the-death-star-bridge-source-bridge).
 
 ## Local configuration
 

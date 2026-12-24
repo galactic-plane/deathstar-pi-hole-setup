@@ -4,7 +4,7 @@
 # Project: Death Star Pi-hole Setup
 # Description: Tests of the Suricata upkeep in lib/system_hardening.sh: the two
 #              cron jobs (suricata-update plus rule reload at 04:00, log rotation
-#              at 04:30), the rotation script shipped in the repo, and the rule
+#              every 6 hours), the rotation script shipped in the repo, and the rule
 #              that an existing setup of the user's wins (the live Pi keeps its
 #              scripts in ~/netscan) and only gets stats.log added to its
 #              rotation list.
@@ -104,7 +104,7 @@ t_eq "and records no problem" "${#DS_SYS_PROBLEMS[@]}" 0
 t_ok "the rules job runs at 04:00" grep -qE \
     "^0 4 \* \* \* cd '${MON}' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules" \
     "${FAKE_STATE}/crontab"
-t_ok "the rotation job runs at 04:30" grep -qxF "30 4 * * * '${MON}/suricata/rotate-suricata-logs.sh' >/dev/null" "${FAKE_STATE}/crontab"
+t_ok "the rotation job runs every 6 hours" grep -qxF "30 */6 * * * '${MON}/suricata/rotate-suricata-logs.sh' >/dev/null" "${FAKE_STATE}/crontab"
 t_ok "the rotation script is installed" test -f "${MON}/suricata/rotate-suricata-logs.sh"
 t_ok "and executable" test -x "${MON}/suricata/rotate-suricata-logs.sh"
 t_ok "and the shipped one" cmp -s "${MON}/suricata/rotate-suricata-logs.sh" "${SHIPPED_ROTATION}"
@@ -191,7 +191,7 @@ t_ok "stats.log is added to the script's list" grep -q 'suricata.log stats.log; 
 t_ok "the user's script was backed up first" files_like "${ROT}.bak.*"
 t_ok "it is made executable" test -x "${ROT}"
 t_ok "it still parses" bash -n "${ROT}"
-t_ok "the rotation job is added for it" grep -qxF "30 4 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
+t_ok "the rotation job is added for it" grep -qxF "30 */6 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
 t_ok "the change is reported" grep -q 'Made .* executable' "${T_TMP}/out"
 rm -f "${ROT}".bak.*
 cp "${ROT}" "${T_TMP}/rot.after"
@@ -618,7 +618,7 @@ chmod 755 "${T_TMP}/bin/suricatasc"
 TODAY="$(date +%Y%m%d)"
 ROT_LOGS=(eve.json fast.log suricata.log stats.log)
 
-# rotate_env: the four logs written today, each with eight older archives
+# rotate_env: the four logs written today, each with thirty older archives
 rotate_env() {
     local log day
     rm -rf "${ROT_DIR}"
@@ -626,7 +626,7 @@ rotate_env() {
     : >"${ROT_DIR}/project/docker-compose.yml"
     for log in "${ROT_LOGS[@]}"; do
         echo "${log} today" >"${ROT_DIR}/log/${log}"
-        for day in 01 02 03 04 05 06 07 08; do
+        for day in {01..30}; do
             : >"${ROT_DIR}/log/${log}.202001${day}.gz"
         done
     done
@@ -644,10 +644,10 @@ rotate
 t_eq "a rotation succeeds" "${ROT_RC}" 0
 for log in "${ROT_LOGS[@]}"; do
     t_eq "${log}: compressed under today's date, with what it held" "$(gzip -dc "${ROT_DIR}/log/${log}.${TODAY}.gz")" "${log} today"
-    t_eq "${log}: seven archives are kept" "$(archives "${log}")" 7
+    t_eq "${log}: 28 archives are kept, a week at four a day" "$(archives "${log}")" 28
 done
-t_not "the oldest archives go" test -e "${ROT_DIR}/log/eve.json.20200102.gz"
-t_ok "the newer ones stay" test -e "${ROT_DIR}/log/eve.json.20200103.gz"
+t_not "the oldest archives go" test -e "${ROT_DIR}/log/eve.json.20200103.gz"
+t_ok "the newer ones stay" test -e "${ROT_DIR}/log/eve.json.20200104.gz"
 t_ok "a file that is not a dated archive is not touched" test -e "${ROT_DIR}/log/eve.json.keep.gz"
 
 echo "eve.json again" >"${ROT_DIR}/log/eve.json"
@@ -662,7 +662,18 @@ rotate
 t_eq "Suricata does not confirm the reopen: the run fails" "${ROT_RC}" 1
 t_eq "the log is back under its name" "$(cat "${ROT_DIR}/log/eve.json")" "eve.json today"
 t_not "nothing is compressed" test -e "${ROT_DIR}/log/eve.json.${TODAY}.gz"
-t_eq "and no archive is removed" "$(archives eve.json)" 8
+t_eq "and no archive is removed" "$(archives eve.json)" 30
+
+# Several rotations a day: the date-only name is that day's first, so it is its oldest
+rotate_env
+rm -f "${ROT_DIR}"/log/*.gz
+: >"${ROT_DIR}/log/eve.json.20200101.gz"
+: >"${ROT_DIR}/log/eve.json.20200101-063000.gz"
+: >"${ROT_DIR}/log/eve.json.20200101-123000.gz"
+DS_SURICATA_KEEP=2 rotate
+t_ok "the newest of an earlier day is kept" test -e "${ROT_DIR}/log/eve.json.20200101-123000.gz"
+t_not "the day's first rotation goes before the later ones" test -e "${ROT_DIR}/log/eve.json.20200101.gz"
+t_not "as does the second" test -e "${ROT_DIR}/log/eve.json.20200101-063000.gz"
 
 rotate_env
 export ROT_PRELUDE='gzip() { case "$*" in *eve.json*) return 1 ;; esac; command gzip "$@"; }'
@@ -715,6 +726,61 @@ new_env
 install -m 755 "${T_TMP}/edited.sh" "${ROT}"
 ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
 t_ok "an edited copy is the owner's and is kept" cmp -s "${ROT}" "${T_TMP}/edited.sh"
+DS_ROTATION_SUPERSEDED=("${shipped_before[@]}")
+
+#===============================================================================
+t_section "setup's earlier daily rotation job moves to every 6 hours"
+#===============================================================================
+# daily_crontab: the user's line, then the job as setup wrote it before
+daily_crontab() {
+    ROT="${MON}/suricata/rotate-suricata-logs.sh"
+    printf '%s\n' '17 3 * * * /usr/bin/something' \
+        "# deathstar-pi-hole-setup: Suricata log rotation (lib/system_hardening.sh)" \
+        "30 4 * * * '${ROT}' >/dev/null" >"${FAKE_STATE}/crontab"
+}
+DS_ROTATION_SUPERSEDED=("$(sha256sum "${old}" | cut -d' ' -f1)")
+
+new_env
+daily_crontab
+install -m 755 "${old}" "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_eq "it succeeds" "$?" 0
+t_ok "the unedited earlier script is replaced" cmp -s "${ROT}" "${SHIPPED_ROTATION}"
+t_ok "the job now runs every 6 hours" grep -qxF "30 */6 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
+t_eq "the daily line is gone" "$(count_in_crontab '30 4 ')" 0
+t_ok "the user's line is kept" grep -qxF '17 3 * * * /usr/bin/something' "${FAKE_STATE}/crontab"
+t_eq "the missing rules job is added in the same write" "$(count_in_crontab suricata-update)" 1
+t_eq "one write" "$(cron_writes)" 1
+t_ok "the backup holds the crontab as it was" grep -qF "30 4 * * * '${ROT}'" "${DS_BACKUP_DIR}"/crontab.*
+: >"${FAKE_STATE}/calls.log"
+ds_sys_suricata_upkeep >/dev/null 2>&1
+t_eq "a second run writes nothing" "$(cron_writes)" 0
+
+new_env
+daily_crontab
+{
+    cat "${old}"
+    echo "# my change"
+} >"${ROT}"
+chmod 755 "${ROT}"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_ok "an edited script keeps its daily job" grep -qxF "30 4 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
+t_ok "and is told why" grep -q 'stays daily at 04:30' "${T_TMP}/out"
+
+new_env
+daily_crontab
+sed -i 's/^30 4 /45 2 /' "${FAKE_STATE}/crontab"
+cp "${SHIPPED_ROTATION}" "${ROT}"
+ds_sys_suricata_upkeep >/dev/null 2>&1
+t_ok "a schedule changed by hand is left alone" grep -qxF "45 2 * * * '${ROT}' >/dev/null" "${FAKE_STATE}/crontab"
+
+new_env
+daily_crontab
+cp "${SHIPPED_ROTATION}" "${ROT}"
+: >"${FAKE_STATE}/crontab.writefail"
+ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
+t_eq "a crontab that cannot be written: needs attention" "$?" 1
+t_ok "and says how to move the job by hand" grep -qF "'30 */6 * * *'" "${T_TMP}/out"
 DS_ROTATION_SUPERSEDED=("${shipped_before[@]}")
 
 t_finish

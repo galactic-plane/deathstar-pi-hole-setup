@@ -1383,7 +1383,127 @@ state crontab "17 3 * * * /usr/bin/something"
 run check_netscan
 t_has "an unscheduled scan warns" "${OUT}" "[WARN] No cron job runs netscan/nightly-scan.sh"
 t_has "and no results warn" "${OUT}" "[WARN] No scan results in ${NETSCAN_DIR}/scans"
+
+# Tor reads what torrc %includes, so a relay line there counts and what cannot be read is not passed
+TORD="${DS_AUDIT_ROOT}/etc/tor"
+# tor_includes <line of torrc>: the live layer with that line added to torrc
+tor_includes() {
+    optional_live
+    put "${TORD}/torrc" "SocksPort 127.0.0.1:9050
+$1"
+}
+relay_found() {
+    run check_tor
+    t_has "$1: the relay is found" "${OUT}" "[FAIL] Tor is configured as a relay"
+}
+client_only() {
+    run check_tor
+    t_has "$1: client-only" "${OUT}" "[PASS] Tor is client-only"
+    t_lacks "$1: nothing unread" "${OUT}" "not verified"
+}
+unverified() {
+    run check_tor
+    t_has "$1: not verified" "${OUT}" "[WARN] Tor's client-only setup is not verified: "
+    t_has "$1: says why" "${OUT}" "$2"
+    t_lacks "$1: never passed" "${OUT}" "[PASS] Tor is client-only"
+}
+
+tor_includes "%include /etc/tor/relay.conf"
+put "${TORD}/relay.conf" "ORPort 9001"
+relay_found "an included file"
+tor_includes '%Include "/etc/tor/relay.conf" # mine'
+put "${TORD}/relay.conf" "+ORPort 9001"
+relay_found "a quoted path"
+tor_includes "%include /etc/tor/one.conf"
+put "${TORD}/one.conf" "%include /etc/tor/two.conf"
+put "${TORD}/two.conf" "ExitRelay 1"
+relay_found "a nested include"
+tor_includes "%include /etc/tor/torrc.d/*.conf"
+put "${TORD}/torrc.d/relay.conf" "DirPort 9030"
+relay_found "a pattern"
+tor_includes "%include /etc/tor/conf.d/"
+put "${TORD}/conf.d/relay" "ORPort 9001"
+relay_found "a directory"
+tor_includes "%include /etc/tor/conf.d"
+put "${TORD}/conf.d/.hidden" "ORPort 9001"
+put "${TORD}/conf.d/sub/relay" "ORPort 9001"
+client_only "dotfiles and subdirectories Tor skips"
+tor_includes "%include /etc/tor/torrc.d/*.conf"
+put "${TORD}/torrc.d/relay.disabled" "ORPort 9001"
+client_only "a file the pattern does not match"
+tor_includes "#%include /etc/tor/relay.conf"
+put "${TORD}/relay.conf" "ORPort 9001"
+client_only "a commented-out include"
+tor_includes "%include /etc/tor/nothing.d/*.conf"
+client_only "a pattern that matches nothing"
+
+tor_includes "%include /etc/tor/gone.conf"
+unverified "a missing file" "/etc/tor/gone.conf is missing"
+tor_includes "%include relay.conf"
+unverified "a relative path" "relative %include (relay.conf)"
+tor_includes "%include /etc/tor/loop.conf"
+put "${TORD}/loop.conf" "%include /etc/tor/loop.conf"
+unverified "a file that includes itself" "/etc/tor/loop.conf includes itself"
+if [[ "${EUID}" -eq 0 ]]; then
+    t_skip "unreadable Tor includes" "root reads everything"
+else
+    tor_includes "%include /etc/tor/secret.conf"
+    put "${TORD}/secret.conf" "ORPort 9001"
+    chmod 000 "${TORD}/secret.conf"
+    unverified "an unreadable file" "/etc/tor/secret.conf cannot be read"
+    tor_includes "%include /etc/tor/private/*.conf"
+    put "${TORD}/private/relay.conf" "ORPort 9001"
+    chmod 000 "${TORD}/private"
+    unverified "an unreadable directory behind a pattern" "/etc/tor/private/*.conf is in a directory that cannot be read"
+    chmod 755 "${TORD}/private"
+fi
 eval "${OPTIONAL_FNS}"
+
+#===============================================================================
+t_section "the Bridge's Cleanup"
+#===============================================================================
+cleanup_bridge() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    NETSCAN_DIR="${HOME}/netscan"
+    put "${BRIDGE_DIR}/app.py" 'if self.path == "/api/cleanup":'
+    put "${BRIDGE_DIR}/index.html" '<section class="card s12" id="cleanup">'
+    put "${BRIDGE_DIR}/cleanup.py" 'SURICATA_ROTATE = HOME / "netscan" / "suricata-log-rotate.sh"'
+}
+
+cleanup_bridge
+run check_bridge_cleanup
+t_has "a complete Cleanup passes" "${OUT}" "[PASS] The Bridge has Cleanup"
+counts "a complete Cleanup" 1 0 0
+
+reset
+put "${BRIDGE_DIR}/app.py" "# an older Bridge"
+run check_bridge_cleanup
+t_has "a Bridge without Cleanup is only noted" "${OUT}" "[INFO] The Bridge's Cleanup not found"
+counts "a Bridge without Cleanup" 0 0 0
+
+cleanup_bridge
+rm -f "${BRIDGE_DIR}/cleanup.py"
+run check_bridge_cleanup
+t_has "a missing module warns" "${OUT}" "[WARN] The Bridge's Cleanup is incomplete (cleanup.py: false"
+
+cleanup_bridge
+mkdir -p "${HOME}/internet-monitoring/suricata"
+run check_bridge_cleanup
+t_has "the Suricata button without its script warns" "${OUT}" "[WARN] Cleanup's Suricata button runs ${NETSCAN_DIR}/suricata-log-rotate.sh, which is not here"
+put "${NETSCAN_DIR}/suricata-log-rotate.sh" "#!/bin/sh"
+run check_bridge_cleanup
+t_lacks "with the script there it does not" "${OUT}" "[WARN]"
+
+# An unreadable passkey store answers like an enrolled, closed Bridge
+(
+    http_redirect() { echo "302 /login"; }
+    http_body() { echo '{"enrolled": true, "authenticated": false, "can_enroll": false, "credential_store_ok": false}'; }
+    run check_bridge_login 192.0.2.1
+    printf '%s' "${OUT}"
+) >"${T_TMP}/store"
+t_has "an unreadable passkey store fails" "$(<"${T_TMP}/store")" "[FAIL] The Bridge cannot read its passkey store"
+t_lacks "and is not passed" "$(<"${T_TMP}/store")" "[PASS] The Bridge has a passkey enrolled"
 
 #===============================================================================
 t_section "disk encryption: an encrypted root as it should be"

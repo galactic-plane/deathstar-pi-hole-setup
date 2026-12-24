@@ -1037,4 +1037,105 @@ chmod +x "${DOCKER_BIN}/docker"
     echo "rc=$? left=${#REMOVAL_INCOMPLETE[@]}"
 ) >"${T_TMP}/docker-gone" 2>&1
 t_eq "a removed Docker is seen as gone, not as unreachable" "$(<"${T_TMP}/docker-gone")" "rc=0 left=0"
+
+#===============================================================================
+t_section "a retry after the docker command is gone still checks Docker's leftovers"
+#===============================================================================
+NO_CLI_BIN="${T_TMP}/no-docker-bin"
+mkdir -p "${NO_CLI_BIN}"
+ln -sf "$(command -v grep)" "${NO_CLI_BIN}/grep"
+
+# retry_docker <installed package or ""> <sudo pattern that fails or "">: prints what was left and run
+retry_docker() {
+    (
+        for fn in remove_docker_non_interactive unlock_safe_autoremove mark_incomplete; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        unset -f docker
+        # shellcheck disable=SC2030  # only this subshell loses the other commands
+        PATH="${NO_CLI_BIN}"
+        REMOVAL_INCOMPLETE=()
+        ds_unlock_is_encrypted() { return 1; }
+        print_status() { :; }
+        print_success() { echo "ok: $*"; }
+        print_warning() { echo "warn: $*"; }
+        dpkg() { [[ -z "${PKG}" ]] || printf 'ii  %s  1.0  arm64  test\n' "${PKG}"; }
+        sudo() {
+            echo "sudo $*"
+            # shellcheck disable=SC2053  # FAIL is a pattern
+            [[ -z "${FAIL}" || "$*" != ${FAIL} ]]
+        }
+        PKG="$1" FAIL="$2"
+        remove_docker_non_interactive
+        printf 'left=%s\n' "${REMOVAL_INCOMPLETE[@]}"
+    ) 2>&1
+}
+
+out="$(retry_docker "" 'rm -rf /var/lib/docker')"
+t_has "a directory that stays is reported" "${out}" "left=infrastructure|Docker: /var/lib/docker could not be removed"
+t_lacks "and success is not claimed" "${out}" "ok: "
+t_lacks "with no package installed nothing is purged" "${out}" "apt-get purge"
+out="$(retry_docker "" "")"
+t_has "the directories are removed" "${out}" "sudo rm -rf /var/lib/containerd"
+t_has "a clean retry is complete" "${out}" "ok: "
+out="$(retry_docker docker-ce "")"
+t_has "a package that is still installed is purged by name" "${out}" "sudo apt-get purge -y docker-ce"
+t_lacks "and only that one" "${out}" "containerd.io"
+
+#===============================================================================
+t_section "PADD in the Pi-hole container: a stopped container or a failing rm is incomplete"
+#===============================================================================
+FAIL_RM_BIN="${T_TMP}/fail-rm-bin"
+mkdir -p "${FAIL_RM_BIN}"
+printf '#!/bin/sh\nexit 1\n' >"${FAIL_RM_BIN}/rm"
+printf '#!/bin/sh\nexit 0\n' >"${FAIL_RM_BIN}/ok-rm"
+chmod +x "${FAIL_RM_BIN}/rm" "${FAIL_RM_BIN}/ok-rm"
+PADD_HOME="${T_TMP}/padd-home"
+mkdir -p "${PADD_HOME}"
+
+# padd <running|stopped|absent> <rm fails: yes|no>. "docker exec" runs the command with a stand-in
+# for rm that deletes nothing
+padd() {
+    (
+        for fn in remove_padd mark_incomplete; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        HOME="${PADD_HOME}" REMOVAL_INCOMPLETE=() STATE="$1" RM_FAILS="$2"
+        print_status() { :; }
+        print_success() { echo "ok: $*"; }
+        print_warning() { echo "warn: $*"; }
+        docker() {
+            case "$1 $2" in
+                "ps -q") [[ "${STATE}" != "running" ]] || echo abc123 ;;
+                "ps -aq") [[ "${STATE}" == "absent" ]] || echo abc123 ;;
+                "ps ") ;;
+                "exec pihole")
+                    shift 2
+                    if [[ "${RM_FAILS}" == "yes" ]]; then
+                        # shellcheck disable=SC2031  # the PATH here is the suite's own
+                        PATH="${FAIL_RM_BIN}:${PATH}" "$@"
+                    else
+                        "$1" "$2" "rm() { \"${FAIL_RM_BIN}/ok-rm\"; }; $3"
+                    fi
+                    ;;
+                *) return 1 ;;
+            esac
+        }
+        remove_padd
+        printf 'left=%s\n' "${REMOVAL_INCOMPLETE[@]}"
+    ) 2>&1
+}
+
+out="$(padd stopped no)"
+t_has "a stopped Pi-hole is reported" "${out}" "left=system|PADD: the Pi-hole container is stopped"
+out="$(padd running yes)"
+t_has "a failing rm in the container is reported" "${out}" "left=system|PADD: still in the Pi-hole container"
+t_lacks "and not as removed" "${out}" "PADD removed"
+out="$(padd running no)"
+t_has "a removal that works says so" "${out}" "ok: ✅ PADD removed from Pi-hole container"
+t_lacks "and leaves nothing" "${out}" "left=system"
+out="$(padd absent no)"
+t_lacks "no Pi-hole container, nothing left" "${out}" "left=system"
 t_finish

@@ -2158,7 +2158,7 @@ install_security_stack() {
         print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
     fi
 
-    # Suricata's upkeep: rule updates (04:00) and log rotation (04:30) as cron
+    # Suricata's upkeep: rule updates (04:00) and log rotation (every 6 hours) as cron
     # jobs, only when missing. A job the user already has wins and nothing is
     # duplicated (lib/system_hardening.sh).
     # shellcheck disable=SC2310  # a failure is reported, not fatal
