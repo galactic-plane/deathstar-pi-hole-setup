@@ -14,6 +14,8 @@
 # • Shows exact issue counts and examples for each script
 # • ShellCheck is only looked for, never installed (that would need sudo): when it is
 #   missing, the three ShellCheck categories say so, are skipped and end as a warning
+# • The Python file in the script lists (lib/rich_helper.py) is compiled by python3, as
+#   "bash -n" is run on the shell scripts (a warning when python3 does not run)
 #
 # 🚦 EXIT STATUS 🚦
 # 0   no check failed (warnings are listed in the report and do not fail the run)
@@ -329,11 +331,13 @@ print_check() {
     
     TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
     
-    # Extract script name if check name contains .sh
-    if [[ "${check_name}" =~ ([a-z_-]+\.sh) ]]; then
-        local script_name="${BASH_REMATCH[1]}"
-        track_script_status "$(basename "${script_name}")" "${status}"
-    fi
+    # A check that names a file with a row in the status table marks that row, whatever its extension
+    local script_name
+    for script_name in "${SCRIPTS[@]##*/}"; do
+        if [[ "${check_name}" =~ (^|[/[:space:]])"${script_name}"($|[:[:space:]]) ]]; then
+            track_script_status "${script_name}" "${status}"
+        fi
+    done
     
     # Use rich helper wrapper
     case "${status}" in
@@ -758,7 +762,24 @@ check_syntax() {
             print_check "${script} existence" "FAIL" "File not found"
         fi
     done < <(get_scripts_for_check "executable" || true)
-    
+
+    # The Python files in the list. compile() writes no __pycache__ next to them
+    local python_error
+    for script in "${SCRIPTS[@]}"; do
+        if [[ "${script}" != *.py ]]; then
+            continue
+        fi
+        if ! check_file_exists "${script}"; then
+            print_check "${script} existence" "FAIL" "File not found"
+        elif ! python3 -c '' >/dev/null 2>&1; then
+            print_check "${script} syntax" "WARN" "python3 does not run here, so it was not checked"
+        elif python_error=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "${script}" 2>&1); then
+            print_check "${script} syntax" "PASS"
+        else
+            print_check "${script} syntax" "FAIL" "${python_error##*$'\n'}"
+        fi
+    done
+
     end_category "Enhanced Syntax Validation"
 }
 

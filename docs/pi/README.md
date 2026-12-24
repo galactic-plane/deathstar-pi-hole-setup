@@ -86,7 +86,7 @@ Every step is tied to a state (see [Resumable Installation](#resumable-installat
    - AirGradient (y/N) and Starlink (y/N).
    - A summary and `Is this configuration correct? (Y/n)`.
 
-   The answers (without any password) are written to `~/.deathstar_config` (mode 600). If that file already exists it is loaded and nothing is asked again.
+   The answers (without any password) are written to `~/.deathstar_config` (mode 600). If that file already exists it is loaded and these questions are not asked again (a password that is not stored yet can still be asked for, such as Grafana's while the Ansible configuration has not been generated).
 
 #### Phase 5: Deployment
 
@@ -168,7 +168,7 @@ Defaults come from `lib/config.json` (read by `lib/config_loader.sh`): hostname 
 
 ### Purpose
 
-One run that checks the whole setup: installed tools, system configuration, containers, system health, network services, passwords and Tailscale, and the security stack. It ends with a verdict. It applies no fixes and changes no service or configuration: where something is wrong it prints a `FIX:` line with the command for you to run. It is **not** purely read-only, though: each time it runs the checks it first runs the Rich installer (`lib/rich_installer.sh`), which installs `python3` and `python3-pip` with `sudo apt` when they are missing (not on an encrypted root, where only `update.sh` and `setup.sh` install packages) and then installs or upgrades the Rich library with `pip3 install --break-system-packages --upgrade rich`. If that fails, the output is plain text.
+One run that checks the whole setup: installed tools, system configuration, containers, system health, network services, passwords and Tailscale, and the security stack. It ends with a verdict. It applies no fixes and changes no service or configuration: for many problems, in the network, security and log sections, it prints a `FIX:` line with the command for you to run (the status tables show the state only). It is **not** purely read-only, though: each time it runs the checks it first runs the Rich installer (`lib/rich_installer.sh`), which installs `python3` and `python3-pip` with `sudo apt` when they are missing (not on an encrypted root, where only `update.sh` and `setup.sh` install packages) and then installs or upgrades the Rich library with `pip3 install --break-system-packages --upgrade rich`. If that fails, the output is plain text.
 
 ### Usage
 
@@ -211,7 +211,7 @@ The last lines are one of:
 - `Death Star Pi Status: OPERATIONAL WITH WARNINGS (N issues)`
 - `Death Star Pi Status: CRITICAL ISSUES DETECTED (N critical, N total)`
 
-If Docker or Ansible is missing, or a required component is absent, it does not report `FULLY OPERATIONAL` and says what to run to finish the installation.
+If Docker or a required component is absent, it does not report `FULLY OPERATIONAL`; when Docker or Ansible is missing it also says what to run to finish the installation.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -270,7 +270,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Alertmanager | Healthy on `127.0.0.1:9093`; active alerts; Prometheus sends its alerts to it |
 | ntfy | Healthy, checked on the address Docker publishes it on (read from the container with `docker port`, not assumed to be loopback); a warning if it is published on all interfaces (it has no login) or on no address at all |
 | Fing agent | Container state (a missing container is a failure when the API key file exists, because the agent was set up here and is gone, and only a note when there is no key file); the local API on port 49090 answers; the API key file is not readable by others; device and online counts when the key can be read |
-| Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs, started by its full path (the crontab watchdog depends on that path); certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and, from the Pi's LAN address, returns 403 for the UI and 200 or 404 for `/cast-announce.mp3`; an unauthenticated HTTPS request redirects to the passkey login; `/auth/status` must report a passkey enrolled and enrollment closed; the CA key file has mode 600; UFW has an allow rule for port 8443 (comma-separated port lists are parsed, so a rule including 8443 is recognized). If firewall rules cannot be read with `sudo -n`, the audit reports that it could not check them rather than passing silently |
+| Death Star Bridge | Answers on HTTPS port 8443; exactly one Bridge process runs, started by its full path (the crontab watchdog depends on that path); certificate expiry (warns under 30 days, fails when expired); the plain HTTP port 8080 answers locally and, from the Pi's LAN address, returns 403 for the UI and 200 or 404 for `/cast-announce.mp3`; an unauthenticated HTTPS request redirects to the passkey login; `/auth/status` must report a passkey enrolled and enrollment closed; the CA key file has mode 600; UFW has an allow rule for port 8443 (only a rule for `8443` or `8443/tcp` by itself is recognised: one that lists it with other ports, such as `8443,8080/tcp`, is reported as missing). If firewall rules cannot be read with `sudo -n`, the audit reports that it could not check them rather than passing silently |
 
 **System hardening** (also with `--security`; `status.sh` shows these lines too):
 
@@ -458,7 +458,7 @@ On an **encrypted root** the second run is under the [unlock guard](#libboot_unl
 | `infrastructure` | `ansible` | Removes the Ansible virtual environment, collections and configuration, and the Ansible packages installed from the system |
 | `system_modifications` | `hostname` | Restores the original hostname (default `raspberrypi`) |
 | `system_modifications` | `rpi_connect` | Only if setup installed Connect (you opted in with `DS_ENABLE_RPI_CONNECT`): removes `rpi-connect-lite` and restores a `rpi-connect` that was there before. If you did not opt in, setup changed nothing and so does this item; a Connect you turned on yourself is yours to turn off (`rpi-connect off`). With no record of your answer (say, the state file is gone), it removes `rpi-connect-lite` whoever installed it. This child alone does not trigger the system-modifications step; enable the category or another actionable item along with it |
-| `system_modifications` | `pi5_optimizations` | Reverts the boot configuration and GPU memory changes (Pi 5 only), restoring the original pre-setup backups. Restores the previous boot target if it was recorded; otherwise leaves the current target alone. On an encrypted root setup's old `cmdline.txt` and `config.txt` are **not** put back (they predate the encryption); only setup's own settings are taken out, after copying each file to `*.pre-remove` |
+| `system_modifications` | `pi5_optimizations` | Reverts the boot configuration and GPU memory changes (Pi 5 only), restoring the original pre-setup backups. Restores the previous boot target if it was recorded; otherwise leaves the current target alone. On an encrypted root setup's old `cmdline.txt` and `config.txt` are **not** put back (they predate the encryption); only setup's own settings are taken out, after copying each file to `*.pre-remove`. It also removes the `padd` alias from `~/.bashrc` |
 | `system_modifications` | `padd` | Removes PADD from the Pi-hole container and the `padd` alias from `~/.bashrc` (`padd-simple` stays) |
 | `system_modifications` | `docker_group` | Removes your user from the `docker` group (log in again afterwards) |
 | `system_packages` | (category) | Removes `vim`, `htop`, `iotop`, `unzip`, `net-tools` and `dnsutils`; `git`, `curl`, `wget` and `python3-pip` are kept |
@@ -467,7 +467,7 @@ On an **encrypted root** the second run is under the [unlock guard](#libboot_unl
 
 **Parents and children.** Enabling `services` removes each whole service; its `containers`, `configuration` and `data` sub-items are not separate choices. Enabling `infrastructure` cleans up Docker resources, removes Ansible and the internet-pi repository, but deliberately excludes `docker` → `remove_completely`. To remove Docker, select the `docker` parent and the `remove_completely` child. The `docker` parent alone does nothing. A Docker child enabled alone is not enough either: the infrastructure step only starts when `infrastructure`, `docker`, `ansible` or `internet_pi_repo` is enabled. The system-modifications step starts for its category or one of `hostname`, `pi5_optimizations`, `padd` or `docker_group`; `rpi_connect` alone is not a trigger. The confirmation list identifies no-op selections instead of presenting them as actions.
 
-**Boot files.** `setup.sh` and `update.sh` copy `cmdline.txt` and `config.txt` to `<file>.backup.<timestamp>` before they change them. The oldest copy predates setup; a later one (from a run after `--reset`, or from an update) can hold the tuning. For each file, `remove.sh` restores the oldest copy it has not used before; after a successful restore it lists every copy then present in `<file>.restored-backups`, next to the file, and deletes the one it restored. A listed copy is never restored again, so a second removal cannot bring setup's tuning back. When neither file has a copy left to restore, it removes only setup's own settings (`gpu_mem=16` and the memory cgroup parameters), but leaves a file that an earlier removal restored exactly as it is: setup and update copy a file before they tune it, so neither has tuned that one since, and those settings in it are yours. A restore that fails lists and deletes nothing, so the next run tries again. The new list (the earlier names and the new ones) is staged in `<file>.restored-backups.<random>` next to the old one and renamed over it; if any step of that fails, the old list is unchanged and the restored copy is kept. A list that exists but cannot be read, or a `sudo` that fails while looking for it, is not taken for an empty one: nothing is restored into that file, it is not cleaned by hand either, and the run says the Pi 5 removal is incomplete. Fix what the message names and run `./remove.sh` again (it writes a fresh plan). On an encrypted root no copy is restored, and setup's settings are always removed.
+**Boot files.** `setup.sh` and `update.sh` copy `cmdline.txt` and `config.txt` to `<file>.backup.<timestamp>` before they change them. The oldest copy predates setup; a later one (from a run after `--reset`, or from an update) can hold the tuning. For each file, `remove.sh` restores the oldest copy it has not used before; after a successful restore it lists every copy then present in `<file>.restored-backups`, next to the file, and deletes the one it restored. A listed copy is never restored again, so a second removal cannot bring setup's tuning back. When neither file has a copy left to restore, it removes only setup's own settings (`gpu_mem=16` and the memory cgroup parameters), but leaves a file that an earlier removal restored exactly as it is: setup and update copy a file before they tune it, so neither has tuned that one since, and those settings in it are yours. A restore that fails lists and deletes nothing, so the next run tries again. The new list (the earlier names and the new ones) is staged in `<file>.restored-backups.<random>` next to the old one and renamed over it; if any step of that fails, the old list is unchanged and the restored copy is kept. A list that exists but cannot be read, or a `sudo` that fails while looking for it, is not taken for an empty one: nothing is restored into that file, it is not cleaned by hand either, the run says the Pi 5 removal is incomplete and `remove.sh` exits `1` when it ends (see Exit Codes below). Fix what the message names and run `./remove.sh` again (it writes a fresh plan). On an encrypted root no copy is restored, and setup's settings are always removed.
 
 ### The Security Stack Is Removed With the Monitoring Stack
 
@@ -491,6 +491,11 @@ The five security services run inside the monitoring stack, so removing `interne
 The exception is the two **Suricata cron jobs**, because they run from `~/internet-monitoring` and would fail every night once `remove.sh` has deleted it. When that directory is gone, `remove.sh` saves your crontab to `~/.deathstar-backups/crontab.<timestamp>` and removes exactly the lines `setup.sh` and `update.sh` added: a `# deathstar-pi-hole-setup: Suricata ...` comment followed by a job that runs from that directory. Every other line stays as it was, a job of your own that names `internet-monitoring` is reported, and a crontab it cannot read (cron not allowed for you, a locked spool) is left alone.
 
 The Docker cleanup is careful with the Fing agent. A running `FingAgent` is never touched by it. If it is stopped, the cleanup only removes unused images, volumes and build cache, so the stopped container, its image and its volumes survive. Only `remove_completely` takes it away, because it removes Docker.
+
+### Exit Codes
+
+- `0`: the run reached its end, or stopped where there was nothing to do: the first run wrote the plan, you declined the terms or the confirmation, or no item was enabled. It does not prove that everything selected is gone: read the warnings (containers that are still there, Docker not reachable, a boot-file copy that could not be restored, a directory or cron job left behind).
+- `1`: refused to run as root, a required library is missing, `lib/config.json` cannot be read, the plan is not valid (or `REMOVE_ALL` could not rewrite it), the unlock guard of an encrypted root stopped the run, or a list of used boot-file copies could not be read. In the last case the rest of the plan has been carried out and the plan file deleted; only the Pi 5 boot files are still to be done, so fix the cause and run `./remove.sh` again. A run that reboots may be ended by the reboot before you see its status.
 
 ---
 
@@ -931,7 +936,7 @@ Reads `lib/config.json` and exports its values as `DS_*` variables. It requires 
 
 `lib/config.json` also carries keys that nothing reads or uses: `hardware.pi5_optimizations` (the Pi 5 tuning is chosen by finding "Raspberry Pi 5" in `/proc/cpuinfo`, whatever that switch says), `repositories.internet_pi.local_path` (the loader uses `system.paths.internet_pi_dir`), `system.paths.home_dir` and the `_description`, `_version` and `_last_updated` notes. Changing them changes nothing.
 
-`config.json` is also read on your computer by `push_to_pi.sh` and `integrity-check.sh`, with a different file (the one in the repository root); see [../host/README.md](../host/README.md).
+`config.json` is also read on your computer by `push_to_pi.sh`, `connect_to_pi.sh` and `integrity-check.sh`, with a different file (the one in the repository root); see [../host/README.md](../host/README.md).
 
 ### lib/log_handler.sh
 

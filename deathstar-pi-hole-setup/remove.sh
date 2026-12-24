@@ -257,6 +257,8 @@ FING_CONTAINER="FingAgent"
 MONITORING_PROJECT="internet-monitoring"
 # Set by remove_monitoring_stack: removed, incomplete or unchecked
 MONITORING_REMOVAL_RESULT=""
+# Set by remove_pi5_optimizations when a list of used boot copies cannot be read: the run then exits 1
+PI5_REMOVAL_INCOMPLETE=false
 
 # Hardware detection (with better error handling)
 if [[ -f /proc/device-tree/model ]]; then
@@ -1736,6 +1738,7 @@ remove_pi5_optimizations() {
         
         if [[ "${cmdline_unknown}" == "true" || "${config_unknown}" == "true" ]]; then
             print_warning "⚠️ Pi 5 removal is incomplete: fix the list of used copies named above, then run the removal again"
+            PI5_REMOVAL_INCOMPLETE=true
         else
             print_success "✅ Pi 5 optimizations removed"
         fi
@@ -2158,6 +2161,9 @@ main() {
     
     echo -e "${GREEN}Death Star Pi removal plan executed successfully! ⭐${NC}"
     echo -e "${GREEN}Configuration file cleaned up - will be regenerated fresh next time. 🌟${NC}"
+
+    # Automation must be able to tell that part of the removal is still to be done
+    [[ "${PI5_REMOVAL_INCOMPLETE}" != "true" ]] || exit 1
 }
 
 # Run main function

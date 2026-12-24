@@ -515,6 +515,11 @@ full_removal() {
             esac
         }
         PI5_DETECTED=true REMOVE_ALL=true
+        if [[ -n "${RUN_MAIN:-}" ]]; then
+            generate_removal_config "${REMOVAL_CONFIG_FILE}"
+            main
+            exit
+        fi
         generate_removal_config "${T_TMP}/plan.json"
         PIHOLE_INSTALLED=true MONITORING_INSTALLED=true SHELLY_INSTALLED=true STARLINK_INSTALLED=true
         AIRGRADIENT_INSTALLED=true INTERNET_PI_INSTALLED=true
@@ -748,6 +753,31 @@ cp "${BOOT}/cmdline.txt" "${T_TMP}/cmdline.before"
 FAIL_SUDO='cat *cmdline.txt.restored-backups' REAL_BOOT_SEARCH=1 full_removal
 t_ok "only that file is held back: cmdline.txt is untouched" cmp -s "${T_TMP}/cmdline.before" "${BOOT}/cmdline.txt"
 t_eq "and config.txt is still restored" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+
+#===============================================================================
+t_section "the exit status says whether a list of used copies could not be read"
+#===============================================================================
+if command -v jq >/dev/null 2>&1; then
+    for name in cmdline.txt config.txt; do
+        retired
+        RUN_MAIN=1 FAIL_SUDO="cat *${name}.restored-backups" REAL_BOOT_SEARCH=1 full_removal
+        t_eq "unreadable ${name} list: the script exits 1" "${REMOVAL_RC}" 1
+        t_not "unreadable ${name} list: no copy is restored" grep -qE '^sudo cp [^ ]*\.backup\.' "${CALLS}"
+        t_has "unreadable ${name} list: with the same message" "$(<"${T_TMP}/removal.out")" \
+            "Pi 5 removal is incomplete: fix the list of used copies named above"
+        t_not "unreadable ${name} list: the plan is still cleaned up" test -e "${T_TMP}/rm-home/deathstar_removal_config.json"
+    done
+    retired
+    RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+    t_eq "a readable list: the script exits 0" "${REMOVAL_RC}" 0
+    t_has "after running to its end" "$(<"${T_TMP}/removal.out")" "Configuration file cleaned up"
+    reset_generations
+    RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+    t_eq "a first removal, with no list yet: exit 0" "${REMOVAL_RC}" 0
+    t_eq "and the copy is restored" "$(<"${BOOT}/config.txt")" "gpu_mem=64"
+else
+    t_skip "the exit status of an incomplete removal" "jq is missing"
+fi
 
 #===============================================================================
 t_section "the list of used copies is replaced whole or not at all"

@@ -363,7 +363,7 @@ get_validation_files() {
                 echo "push_to_pi.sh"
                 echo "drift_check.sh"
                 echo "integrity-check.sh"
-                echo "rich_helper.py"
+                echo "deathstar-pi-hole-setup/lib/rich_helper.py"
                 ;;
             "pi_scripts")
                 echo "deathstar-pi-hole-setup/setup.sh"
