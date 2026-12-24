@@ -237,7 +237,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 1. **Script structure validation**
    - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
-   - Syntax check (`bash -n`) of each `.sh` script in those lists
+   - Syntax check (`bash -n`) of each `.sh` script in those lists, and a compile check by `python3` of each `.py` file in them (today `lib/rich_helper.py`; it writes no `__pycache__`, and is a warning when `python3` does not run)
 
 2. **ShellCheck integration**
    - `shellcheck --check-sourced --enable=all --severity=style`, the options of the VS Code ShellCheck extension
@@ -293,7 +293,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
   - Installation, if you want it: `sudo apt install shellcheck`, `sudo dnf install ShellCheck` or `sudo pacman -S shellcheck`
 - **`unbound-checkconf`** (package `unbound`) to validate the shipped Unbound config when Docker cannot run the pinned image
 - **Docker with the Compose plugin** to render `docker-compose.security.yml`, and to run `unbound-checkconf` from the pinned `klutchell/unbound` image when that image is already present (the check never pulls it). A few unit tests that exercise Docker are skipped, with a warning, without it
-- **`python3`**: the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it (the Pi's own scripts use it for that merge too)
+- **`python3`**: compiles `lib/rich_helper.py` in the syntax check; the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it (the Pi's own scripts use it for that merge too)
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
 - **Python 3** with `rich`: formatted output
 
@@ -308,7 +308,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | Category | Needs the network? | What it checks |
 |---|---|---|
 | Trap Statement, Delimiter Matching, Function Boundary, Statement Integrity | No | Structural problems in the scripts (including lines of more than 200 characters, which usually mean merged content) |
-| Enhanced Syntax | No | `bash -n` on each script |
+| Enhanced Syntax | No | `bash -n` on each shell script, a `python3` compile check of each `.py` file |
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
 | Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
@@ -351,7 +351,7 @@ It refuses to run as root and must be started from the repository root.
   - `GOOD` when none failed (exit status 0) but there are warnings (a check that could not run here, such as ShellCheck or Docker Compose being missing, is a warning, never a pass) or `--skip-tests` left the unit tests out. The status then lists what was not verified
   - `EXCELLENT` only when nothing failed and nothing was left out
 - **Failed Checks and Warnings**: The list of what needs attention
-- **Script Status Table**: One row per script in `config.json`'s `host_scripts` and `pi_scripts` lists, by file name. A failed or warned check marks a `.sh` row when the check's name holds that file name
+- **Script Status Table**: One row per file in `config.json`'s `host_scripts` and `pi_scripts` lists, by file name. A failed or warned check marks a row, whatever its extension, when the check's name holds that file name. The `.py` row is marked by its existence and compile check only; the structure and ShellCheck checks are for `.sh` files
 - **Last line**: `Integrity check FAILED: N check(s) failed (exit status 1)`, or, for a pass with warnings or skipped tests, "finished with no failed check (exit status 0), but it was not a clean pass", or `Enhanced integrity check completed!` only for a clean pass
 - **Visual Progress**: Rich terminal output when the `rich` library is installed, plain text otherwise
 

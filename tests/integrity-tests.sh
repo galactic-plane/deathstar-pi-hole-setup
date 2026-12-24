@@ -105,6 +105,47 @@ for script in push_to_pi.sh connect_to_pi.sh config_loader.sh; do
     t_lacks "${script}: and is not shown as passing" "${SCRIPT_STATUS_ROW}" "PASS"
 done
 
+in_script 'SCRIPTS=("deathstar-pi-hole-setup/lib/rich_helper.py"); print_check "deathstar-pi-hole-setup/lib/rich_helper.py check" "FAIL" "broken" >/dev/null; print_script_status_table'
+SCRIPT_STATUS_ROW="$(grep -F 'rich_helper.py' <<<"${IN_OUT}")"
+t_has "a .py row shows its failure in the table" "${SCRIPT_STATUS_ROW}" "FAIL"
+t_lacks "and is not shown as passing" "${SCRIPT_STATUS_ROW}" "PASS"
+
+# Only the file a check names gets its result, not one whose name is part of it
+in_script 'SCRIPTS=("setup.sh" "pre_setup.sh"); print_check "lib/pre_setup.sh check" "FAIL" "broken" >/dev/null; print_script_status_table'
+t_has "a row is not marked by a longer name that ends in it" "$(grep -E '(^|[^_])setup\.sh' <<<"${IN_OUT}")" "PASS"
+t_has "the named one is marked" "$(grep -F 'pre_setup.sh' <<<"${IN_OUT}")" "FAIL"
+
+# The real check of the .py row: a file that does not parse, and one that does
+PYDIR="${T_TMP}/pysyntax"
+mkdir -p "${PYDIR}"
+printf 'def broken(:\n    pass\n' >"${PYDIR}/broken_helper.py"
+printf 'print("fine")\n' >"${PYDIR}/good_helper.py"
+if python3 -c '' >/dev/null 2>&1; then
+    IN_DIR="${PYDIR}"
+    in_script 'SCRIPTS=("broken_helper.py" "good_helper.py" "gone_helper.py"); check_syntax >/dev/null; print_script_status_table; echo "FAILED=${FAILED_CHECKS}"'
+    IN_DIR="${T_TMP}"
+    t_has "a .py file that does not parse fails its row" "$(grep -F 'broken_helper.py' <<<"${IN_OUT}")" "FAIL"
+    t_has "one that parses passes" "$(grep -F 'good_helper.py' <<<"${IN_OUT}")" "PASS"
+    t_has "a missing one fails" "$(grep -F 'gone_helper.py' <<<"${IN_OUT}")" "FAIL"
+    t_has "and both failures fail the run" "${IN_OUT}" "FAILED=2"
+    t_not "checking writes no __pycache__" test -e "${PYDIR}/__pycache__"
+else
+    t_skip "the Python syntax check of a .py row" "python3 is missing"
+fi
+
+# A python3 that cannot run is a check that did not happen, not a broken file
+IN_DIR="${PYDIR}"
+in_script 'python3() { return 1; }; SCRIPTS=("good_helper.py"); check_syntax >/dev/null; print_script_status_table; echo "FAILED=${FAILED_CHECKS}"'
+IN_DIR="${T_TMP}"
+t_has "without a working python3 the .py row warns" "$(grep -F 'good_helper.py' <<<"${IN_OUT}")" "WARN"
+t_has "and nothing fails" "${IN_OUT}" "FAILED=0"
+
+# Without jq the script runs on the built-in list of config_loader.sh: every file it names must be there
+IN_DIR="${T_ROOT}"
+in_script 'check_jq_available() { return 1; }; SCRIPTS=(); load_scripts_from_config; check_syntax >/dev/null; echo "FAILED=${FAILED_CHECKS} ${FAILED_ITEMS[*]}"'
+IN_DIR="${T_TMP}"
+t_has "without jq, no file of the built-in list fails the syntax check" "${IN_OUT}" "FAILED=0"
+
 in_script 'generate_report; echo "RC=$?"'
 t_has "a report with no category at all still returns 0" "${IN_OUT}" "RC=0"
 t_lacks "and divides by nothing" "${IN_OUT}" "division by 0"
