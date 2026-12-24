@@ -21,6 +21,7 @@ Honesty rules for image rows:
   pattern result stands, stated plainly. Priority is never guessed.
 Nothing here changes the system: no apt update, no pulls, no restarts.
 """
+import hashlib
 import json
 import os
 import re
@@ -446,6 +447,38 @@ def _model_cache_store(cache_key, out):
         _model_cache_save(cache)
 
 
+def _model_infer(payload, notes, cache_key):
+    """Run inference; caller holds _MODEL_LOCK and the busy marker,
+    and clears the marker before releasing the lock, so a queued
+    classification cannot have its stamp cleared by the previous one
+    finishing after lock release."""
+    req = urllib.request.Request(
+        OLLAMA_URL, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT) as r:
+        resp = json.load(r)
+    content = (resp.get("message") or {}).get("content") or ""
+    verdict = json.loads(content)
+    severe = verdict.get("severe_security_issue")
+    summary = verdict.get("summary")
+    quote = verdict.get("evidence_quote") or ""
+    if not isinstance(severe, bool) or not isinstance(summary, str) \
+            or not summary.strip():
+        return None
+    summary = _norm_ws(summary)[:240]
+    if severe:
+        if len(_norm_ws(quote)) < 20 or \
+                _norm_ws(quote) not in _norm_ws(notes):
+            return None
+        quote = _norm_ws(quote)[:400]
+    else:
+        quote = ""
+    out = {"severe": severe, "summary": summary, "evidence": quote,
+           "model": OLLAMA_MODEL}
+    _model_cache_store(cache_key, out)
+    return out
+
+
 def _model_classify(text, cache_key):
     """Ask the local model. Returns dict or None (unavailable/invalid).
 
@@ -487,46 +520,19 @@ def _model_classify(text, cache_key):
             # starting (not while queued, where it could expire), and
             # clear it in finally on every path out.
             try:
-                model_idle.touch("classifier", busy_seconds=240)
-                busy = True
+                busy = model_idle.touch("classifier", busy_seconds=240)
             except Exception:
                 pass
-            req = urllib.request.Request(
-                OLLAMA_URL, data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT) as r:
-                resp = json.load(r)
-            # Parse + store inside the lock, so a queued thread
-            # for the same release sees the stored verdict
-            # instead of running a duplicate inference.
-            content = (resp.get("message") or {}).get("content") or ""
-            verdict = json.loads(content)
-            severe = verdict.get("severe_security_issue")
-            summary = verdict.get("summary")
-            quote = verdict.get("evidence_quote") or ""
-            if not isinstance(severe, bool) or not isinstance(summary, str) \
-                    or not summary.strip():
-                return None
-            summary = _norm_ws(summary)[:240]
-            if severe:
-                if len(_norm_ws(quote)) < 20 or \
-                        _norm_ws(quote) not in _norm_ws(notes):
-                    return None    # unproven claim: discard entirely
-                quote = _norm_ws(quote)[:400]
-            else:
-                quote = ""
-            out = {"severe": severe, "summary": summary, "evidence": quote,
-                   "model": OLLAMA_MODEL}
-            _model_cache_store(cache_key, out)
-            return out
+            try:
+                return _model_infer(payload, notes, cache_key)
+            finally:
+                if busy:
+                    try:
+                        model_idle.touch("classifier")
+                    except Exception:
+                        pass
     except Exception:
         return None
-    finally:
-        if busy:
-            try:
-                model_idle.touch("classifier")
-            except Exception:
-                pass
 
 def _tag_version(tag):
     """Version tuple from a release tag like v1.2.3 / suricata-8.0.9."""
@@ -557,6 +563,7 @@ def _release_priority(repo, current_tag, target_tag):
     # be reported as unknown, never guessed.
     per_page, max_pages = 100, 10
     picked, covered = [], False
+    target_seen = boundary_seen = exhausted = False
     for page in range(1, max_pages + 1):
         try:
             releases, _h = _http_json(
@@ -570,7 +577,7 @@ def _release_priority(repo, current_tag, target_tag):
                                            % type(e).__name__}
             break
         if not isinstance(releases, list) or not releases:
-            covered = page > 1 and isinstance(releases, list)
+            exhausted = isinstance(releases, list)
             break
         for r in releases:
             if not isinstance(r, dict):
@@ -578,8 +585,11 @@ def _release_priority(repo, current_tag, target_tag):
             v = _tag_version(r.get("tag_name"))
             if v is None:
                 continue
-            if cur is not None and tgt is not None and v <= cur:
-                covered = True
+            if cur is not None and v <= cur:
+                boundary_seen = True
+            if tgt is not None and v == tgt and not r.get("draft") \
+                    and not r.get("prerelease"):
+                target_seen = True
             if r.get("draft") or r.get("prerelease"):
                 continue
             if tgt is not None:
@@ -589,14 +599,24 @@ def _release_priority(repo, current_tag, target_tag):
                     continue
             picked.append(r)
             if tgt is None:
-                covered = True   # latest-tracking: newest release only
                 break
-            if cur is None:
-                covered = True   # the target release itself
-                break
-        if covered or len(releases) < per_page:
-            covered = covered or len(releases) < per_page
+        if tgt is None and picked:
+            covered = True   # latest-tracking: newest release only
             break
+        # Do not stop at the first older-than-current release: the
+        # list is creation-ordered, so a backport can put an old
+        # version ahead of intermediate releases not yet seen, and
+        # the target itself may appear later. Coverage needs the
+        # target seen AND the current boundary seen (or the list
+        # exhausted, handled below).
+        if target_seen and (boundary_seen or cur is None):
+            covered = True
+            break
+        if len(releases) < per_page:
+            exhausted = True
+            break
+    if exhausted and (tgt is None or target_seen):
+        covered = True
     incomplete = not covered
     if not picked:
         return {"priority": "unknown",
@@ -608,8 +628,12 @@ def _release_priority(repo, current_tag, target_tag):
                 "priority_detail": "release notes were empty"}
     out = classify_release_notes(text)
     # Hybrid: model may only upgrade, never downgrade the pattern floor.
-    mv = _model_classify(text, "%s|%s|%s|%s" % (
-        repo, current_tag, target_tag, OLLAMA_MODEL))
+    # Notes hash in the key: a floating tag (latest/repushed) can
+    # point at new notes under the same repo/current/target, and a
+    # verdict cached for the old notes must not answer for them.
+    mv = _model_classify(text, "%s|%s|%s|%s|%s" % (
+        repo, current_tag, target_tag, OLLAMA_MODEL,
+        hashlib.sha256(text.encode()).hexdigest()[:16]))
     out["model_upgraded"] = False
     if mv is None:
         out["model_status"] = "unavailable"
@@ -692,13 +716,18 @@ def _app_versions():
 
 
 def _containers():
+    # Raise on inventory failure: returning empty would let the
+    # refresh overwrite a good cache with no containers and a false
+    # security all-clear. The worker keeps the old cache on error.
     ids = _run(["docker", "ps", "-aq"]).split()
     if not ids:
-        return [], []
+        raise RuntimeError("docker container inventory failed or empty")
     try:
         cs = json.loads(_run(["docker", "inspect"] + ids, timeout=30) or "[]")
     except ValueError:
-        return [], []
+        raise RuntimeError("docker inspect returned invalid JSON")
+    if not cs:
+        raise RuntimeError("docker inspect returned no containers")
     image_ids = sorted({c["Image"] for c in cs})
     images = {}
     try:

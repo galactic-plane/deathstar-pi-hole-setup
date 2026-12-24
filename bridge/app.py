@@ -1468,6 +1468,7 @@ def _lan_ip():
 LAN_IP = _lan_ip()
 ANNOUNCE_FILE = HERE / "announce.mp3"
 ANNOUNCE_UPLOAD = HERE / "announce-upload.webm"
+_ANNOUNCE_LOCK = threading.Lock()  # serialize: shared upload/mp3 files
 ANNOUNCE_MAX_BYTES = 5 * 1024 * 1024
 
 
@@ -2428,39 +2429,43 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(json.dumps({"ok": False, "error": "could not read audio"}), "application/json")
                 return
-            try:
-                ANNOUNCE_UPLOAD.write_bytes(data)
-            except Exception as e:
-                self._send(json.dumps({"ok": False, "error": "could not save audio: %s" % e}), "application/json")
+            # Serialize announcements: concurrent requests share
+            # announce-upload.webm/announce.mp3 and would clobber
+            # each other mid-transcode/playback.
+            with _ANNOUNCE_LOCK:
+                try:
+                    ANNOUNCE_UPLOAD.write_bytes(data)
+                except Exception as e:
+                    self._send(json.dumps({"ok": False, "error": "could not save audio: %s" % e}), "application/json")
+                    return
+                # The browser records webm/opus, which the Cast receiver
+                # will not play, so transcode to MP3 with ffmpeg. (An MP3
+                # upload is used as-is.)
+                try:
+                    if ctype == "audio/mpeg":
+                        ANNOUNCE_FILE.write_bytes(data)
+                    else:
+                        r = subprocess.run(
+                            ["ffmpeg", "-y", "-v", "error", "-i", str(ANNOUNCE_UPLOAD),
+                             "-c:a", "libmp3lame", "-q:a", "4", str(ANNOUNCE_FILE)],
+                            capture_output=True, text=True, timeout=30)
+                        if r.returncode != 0 or not ANNOUNCE_FILE.exists():
+                            self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % (r.stderr or "ffmpeg failed")}), "application/json")
+                            return
+                except Exception as e:
+                    self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % e}), "application/json")
+                    return
+                try:
+                    ok, err, result = _cast_play_announce()
+                except Exception as e:
+                    ok, err, result = False, str(e), None
+                out = {"ok": ok}
+                if err:
+                    out["error"] = err
+                if result:
+                    out.update(result)
+                self._send(json.dumps(out), "application/json")
                 return
-            # The browser records webm/opus, which the Cast receiver
-            # will not play, so transcode to MP3 with ffmpeg. (An MP3
-            # upload is used as-is.)
-            try:
-                if ctype == "audio/mpeg":
-                    ANNOUNCE_FILE.write_bytes(data)
-                else:
-                    r = subprocess.run(
-                        ["ffmpeg", "-y", "-v", "error", "-i", str(ANNOUNCE_UPLOAD),
-                         "-c:a", "libmp3lame", "-q:a", "4", str(ANNOUNCE_FILE)],
-                        capture_output=True, text=True, timeout=30)
-                    if r.returncode != 0 or not ANNOUNCE_FILE.exists():
-                        self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % (r.stderr or "ffmpeg failed")}), "application/json")
-                        return
-            except Exception as e:
-                self._send(json.dumps({"ok": False, "error": "could not convert audio: %s" % e}), "application/json")
-                return
-            try:
-                ok, err, result = _cast_play_announce()
-            except Exception as e:
-                ok, err, result = False, str(e), None
-            out = {"ok": ok}
-            if err:
-                out["error"] = err
-            if result:
-                out.update(result)
-            self._send(json.dumps(out), "application/json")
-            return
         if self.path == "/api/cast":
             try:
                 length = int(self.headers.get("Content-Length") or 0)

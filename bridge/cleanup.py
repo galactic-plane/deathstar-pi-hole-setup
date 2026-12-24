@@ -8,6 +8,7 @@ archives (28 rotations / 7 days),
 Bridge auth/CA/local config, model assets, current announce.mp3,
 newest Bridge backup per file, repo/manual backups.
 """
+import datetime
 import json
 import os
 import re
@@ -71,16 +72,22 @@ SURICATA_BASES = ("eve.json", "fast.log", "suricata.log", "stats.log")
 SURICATA_KEEP_ROTATIONS = 28  # 4 rotations/day = 7 days, as the rotate script
 SURICATA_KEEP_DAYS = 7
 _SURICATA_ARCHIVE_RE = re.compile(
-    r"^(?:eve\.json|fast\.log|suricata\.log|stats\.log)\.(\d+)\.gz$")
-# Same shift/move/gzip the tested rotate script runs inside the container.
-_SURICATA_ROTATE_SH = (
+    r"^(eve\.json|fast\.log|suricata\.log|stats\.log)\."
+    r"(?:(\d{1,2})|(\d{8})(?:-(\d{6}))?)\.gz$")
+# Rename first, reopen, gzip last: gzipping (which removes the renamed
+# file) before Suricata reopens loses events written in between.
+_SURICATA_RENAME_SH = (
     'for f in eve.json fast.log suricata.log stats.log; do '
     '[ -f "$f" ] || continue; '
     'rm -f "$f.28.gz"; '
     'i=27; while [ $i -ge 1 ]; do '
     '[ -f "$f.$i.gz" ] && mv "$f.$i.gz" "$f.$((i+1)).gz"; '
     'i=$((i-1)); done; '
-    'mv "$f" "$f.1" && gzip -f "$f.1" || exit 1; done')
+    'mv "$f" "$f.1" || exit 1; done')
+_SURICATA_GZIP_SH = (
+    'for f in eve.json fast.log suricata.log stats.log; do '
+    '[ -f "$f.1" ] && gzip -f "$f.1" || true; done')
+_SURICATA_ROTATE_SH = _SURICATA_RENAME_SH + '; ' + _SURICATA_GZIP_SH
 
 
 def _container_running(name):
@@ -99,19 +106,59 @@ def _suricata_archives():
     return [p for p in _suricata_files() if _SURICATA_ARCHIVE_RE.match(p.name)]
 
 
-def _suricata_expired():
-    """Archives beyond retention: rotation >28 or older than 7 days.
-    Recent archives are never deleted by Clean (the old code deleted
-    every .gz on every run)."""
-    now = time.time()
-    expired = []
-    for p in _suricata_archives():
-        rotation = int(_SURICATA_ARCHIVE_RE.match(p.name).group(1))
+def _suricata_archive_info(p):
+    """(base, rotation-or-None, archive timestamp) for an archive.
+
+    Two naming schemes exist: numbered rotations (eve.json.3.gz, the
+    live Pi) and date-stamped (eve.json.20261224.gz or
+    eve.json.20261224-063000.gz, this repo's rotate script). The date
+    is a date, never a rotation number.
+    """
+    m = _SURICATA_ARCHIVE_RE.match(p.name)
+    if not m:
+        return None
+    base, rotation, date, tod = m.groups()
+    if rotation is not None:
         try:
-            age_days = (now - p.stat().st_mtime) / 86400
+            ts = p.stat().st_mtime
         except OSError:
-            continue
-        if rotation > SURICATA_KEEP_ROTATIONS or age_days > SURICATA_KEEP_DAYS:
+            ts = 0
+        return base, int(rotation), ts
+    try:
+        dt = datetime.datetime.strptime(date + (tod or "000000"),
+                                        "%Y%m%d%H%M%S")
+        ts = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return base, None, ts
+
+
+def _suricata_expired():
+    """Archives beyond retention, either naming scheme: numbered
+    rotation >28, date archives beyond the newest 28 per log, or
+    anything older than 7 days. Recent archives are never deleted."""
+    now = time.time()
+    infos = []
+    for p in _suricata_archives():
+        info = _suricata_archive_info(p)
+        if info:
+            infos.append((p,) + info)
+    expired = []
+    # Date-stamped: rank newest-first per base log.
+    by_base = {}
+    for p, base, rotation, ts in infos:
+        if rotation is None:
+            by_base.setdefault(base, []).append((p, ts))
+    date_expired = set()
+    for items in by_base.values():
+        items.sort(key=lambda x: x[1], reverse=True)
+        for p, _ts in items[SURICATA_KEEP_ROTATIONS:]:
+            date_expired.add(p)
+    for p, base, rotation, ts in infos:
+        age_days = (now - ts) / 86400
+        if age_days > SURICATA_KEEP_DAYS or p in date_expired or \
+                (rotation is not None
+                 and rotation > SURICATA_KEEP_ROTATIONS):
             expired.append(p)
     return expired
 
@@ -137,14 +184,21 @@ def _suricata_rotate_fallback():
         # Writer is live: rotate inside the container exactly like the
         # rotate script, then tell Suricata to reopen fresh log files.
         ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
-                        "cd /var/log/suricata || exit 1; " + _SURICATA_ROTATE_SH],
-                       timeout=180)
+                        "cd /var/log/suricata || exit 1; "
+                        + _SURICATA_RENAME_SH], timeout=180)
         if not ok:
             return False, out or "container log rotation failed"
+        # Reopen BEFORE gzip: Suricata keeps writing to the renamed
+        # inode until reopened, and gzip would remove that file.
         ok, _out = _run(["docker", "exec", SURICATA_CONTAINER,
                          "suricatasc", "-c", "reopen-log-files"], timeout=60)
         if not ok:
             _run(["docker", "restart", SURICATA_CONTAINER], timeout=120)
+        ok, out = _run(["docker", "exec", SURICATA_CONTAINER, "sh", "-c",
+                        "cd /var/log/suricata || exit 1; "
+                        + _SURICATA_GZIP_SH], timeout=180)
+        if not ok:
+            return False, out or "compressing rotated Suricata logs failed"
         return True, "built-in fallback rotation"
     # Container stopped/absent: nothing is writing, so rotating on the
     # host is safe. Archives end up root-owned; the container runs its
@@ -438,14 +492,34 @@ def _netscan_clean():
 
 # --- /tmp -----------------------------------------------------------------
 TMP_KEEP_PREFIXES = ("systemd-private-", ".X11-unix", ".ICE-unix", ".XIM-unix",
-                     ".font-unix", "snap-private")
+                     ".font-unix", "snap-private", "ssh-", "tmux-", ".ssh")
+
+
+def _tmp_is_live_socket_dir(p):
+    """ssh-agent/tmux/etc keep live sockets in /tmp dirs whose mtime
+    can be old; deleting one kills the agent/session. Any socket
+    inside (or the item itself being a socket) means keep."""
+    try:
+        import stat as _stat
+        if _stat.S_ISSOCK(p.lstat().st_mode):
+            return True
+        if p.is_dir() and not p.is_symlink():
+            for child in p.iterdir():
+                try:
+                    if _stat.S_ISSOCK(child.lstat().st_mode):
+                        return True
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
 
 
 def _tmp_items():
     items = []
     cutoff = time.time() - 6 * 3600
     for p in Path("/tmp").iterdir():
-        if p.name.startswith(TMP_KEEP_PREFIXES):
+        if p.name.startswith(TMP_KEEP_PREFIXES) or _tmp_is_live_socket_dir(p):
             continue
         try:
             if p.lstat().st_mtime < cutoff:
@@ -462,15 +536,25 @@ def _tmp_inv():
 
 def _tmp_clean():
     items = _tmp_items()
-    freed = sum(_size(p) for p in items)
     removed = 0
+    freed = 0
+    failed = 0
     for p in items:
-        # Re-validate: direct child of /tmp, not a kept prefix, still old.
-        if p.parent != Path("/tmp") or p.name.startswith(TMP_KEEP_PREFIXES):
+        if p.parent != Path("/tmp") or p.name.startswith(TMP_KEEP_PREFIXES) \
+                or _tmp_is_live_socket_dir(p):
             continue
+        size = _size(p)
         ok, _out = _run(["sudo", "-n", "rm", "-rf", "--", str(p)], timeout=120)
-        removed += 1 if ok else 0
-    return True, "%d temp items older than 6 hours removed (system sockets/private dirs kept)" % removed, freed
+        if ok and not p.exists():
+            removed += 1
+            freed += size
+        else:
+            failed += 1
+    msg = ("%d temp items older than 6 hours removed "
+           "(system sockets/private dirs kept)" % removed)
+    if failed:
+        msg += "; %d could not be removed" % failed
+    return failed == 0, msg, freed
 
 
 # --- User cache -----------------------------------------------------------
