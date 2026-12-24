@@ -235,7 +235,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 
 ### What It Does Exactly
 1. **Script structure validation**
-   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script, the ntopng `entrypoint.sh` and the Bridge's Python files and `restart.sh` in `bridge/`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
+   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script, the ntopng `entrypoint.sh` and the Bridge's Python files and shell scripts (`restart.sh`, `cast-volume.sh`) in `bridge/`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
    - Syntax check (`bash -n`) of each `.sh` script in those lists, and a compile check by `python3` of each `.py` file in them (`lib/rich_helper.py` and the Bridge's `.py` files; it writes no `__pycache__`, and is a warning when `python3` does not run)
 
@@ -243,14 +243,14 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - `shellcheck --check-sourced --enable=all --severity=style`, the options of the VS Code ShellCheck extension
    - Reports counts by severity and examples for each script. The recursive scan covers every `*.sh` in the repository, `tests/` included
    - ShellCheck is only looked for: when it is missing the three ShellCheck categories say so and are skipped (a warning). The script never installs it, because that would need `sudo`
-   - Two library files, `deathstar-pi-hole-setup/lib/config_loader.sh` and `lib/log_handler.sh`, and the imported `bridge/restart.sh` (kept byte for byte) still have findings under these options. They are reported as warnings and are not fixed here
+   - Two library files, `deathstar-pi-hole-setup/lib/config_loader.sh` and `lib/log_handler.sh`, and the imported `bridge/restart.sh` and `bridge/cast-volume.sh` (kept byte for byte) still have findings under these options. They are reported as warnings and are not fixed here
 
 3. **Security stack configuration** (category *Security Stack*)
    - The shipped Unbound config is `unbound/custom.conf.d/deathstar.conf`: it listens on 5335, carries only our settings, and has `tcp-idle-timeout` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
    - It passes `unbound-checkconf`, through the pinned image (the same mounts a recreate loads) when Docker is usable, otherwise through the host's `unbound-checkconf` against a wrapper config; skipped with a warning when neither exists
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it
-   - No key, certificate, `.env`, credential or database file, private key block, token or literal password is among the files git would add. File contents are never printed.
+   - No key, certificate, `.env`, credential or database file, Bridge `local_config.json`, private key block, token or literal password is among the files git would add. File contents are never printed.
    - No personal email address, Tailscale name or real network address is in the repository. Placeholders, the documentation ranges, public resolvers, common router addresses and the two addresses that were already public before this check existed (the lab address in `config.json`, and the ntfy bind default in the files that already named it) are the exceptions; any other address is a failure
    - No script writes a sudoers rule or passes a password to `sudo`, and none creates a firewall rule for port 3000 (`tests/` is excluded: its fixtures contain that text on purpose)
 

@@ -365,6 +365,21 @@ t_has "and the service is named" "${IN_OUT}" "beta"
 IN_DIR="${T_TMP}"
 
 #-------------------------------------------------------------------------------
+t_section "The Bridge's real local_config.json may never be committed"
+#-------------------------------------------------------------------------------
+
+mkdir -p "${T_TMP}/local-config/bridge"
+printf '{}\n' >"${T_TMP}/local-config/bridge/local_config.example.json"
+IN_DIR="${T_TMP}/local-config"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the example file passes" "${IN_OUT}" "FAILS=0"
+printf '{}\n' >"${T_TMP}/local-config/bridge/local_config.json"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a real one among the files git would add fails" "${IN_OUT}" "FAILS=1"
+t_has "and is named" "${IN_OUT}" "bridge/local_config.json"
+IN_DIR="${T_TMP}"
+
+#-------------------------------------------------------------------------------
 t_section "The README's pinned-image table follows the version list"
 #-------------------------------------------------------------------------------
 

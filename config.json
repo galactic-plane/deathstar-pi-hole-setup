@@ -133,6 +133,8 @@
         "deathstar-pi-hole-setup/lib/system_hardening.sh",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
         "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh",
+        "bridge/app.py",
+        "bridge/cast-volume.sh",
         "bridge/eye.py",
         "bridge/eye_cleanup.py",
         "bridge/model_idle.py",

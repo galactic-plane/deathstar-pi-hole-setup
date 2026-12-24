@@ -98,10 +98,15 @@ vader/
 # assets (eye-assets/) and .bak files
 bridge/*
 !bridge/README.md
+!bridge/app.py
+!bridge/cast-volume.sh
 !bridge/eye.py
 !bridge/eye_cleanup.py
 !bridge/index.html
+!bridge/local_config.example.json
 !bridge/model_idle.py
 !bridge/reactor.py
 !bridge/restart.sh
 !bridge/versions_tab.py
+# The real local config holds the owner's LAN addresses and Cast device UUID: never commit it
+bridge/local_config.json

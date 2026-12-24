@@ -14,8 +14,8 @@
 # • Shows exact issue counts and examples for each script
 # • ShellCheck is only looked for, never installed (that would need sudo): when it is
 #   missing, the three ShellCheck categories say so, are skipped and end as a warning
-# • The Python file in the script lists (lib/rich_helper.py) is compiled by python3, as
-#   "bash -n" is run on the shell scripts (a warning when python3 does not run)
+# • The Python files in the script lists (lib/rich_helper.py and bridge/) are compiled by
+#   python3, as "bash -n" is run on the shell scripts (a warning when python3 does not run)
 #
 # 🚦 EXIT STATUS 🚦
 # 0   no check failed (warnings are listed in the report and do not fail the run)
@@ -39,8 +39,8 @@
 #   no floating :latest tag for a pinned image, the
 #   abandoned Unbound image only in the rollback and migration code, a CMD (never
 #   CMD-SHELL) Unbound healthcheck, log limits on every template service
-# • No private key, key file, token, personal email or real network address
-#   anywhere in the repository, and no script that writes a sudoers rule
+# • No private key, key file, token, Bridge local_config.json, personal email or real network
+#   address anywhere in the repository, and no script that writes a sudoers rule
 # • The unit tests in tests/ (every tests/*-tests.sh; --skip-tests leaves them out)
 # • config.json's file lists against the real deploy set, and a self-test of the
 #   drift logic in drift_check.sh
@@ -1465,7 +1465,7 @@ check_no_secret_files() {
         fi
         scanned=$((scanned + 1))
         case "${file##*/}" in
-            "fing_api_key" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
+            "fing_api_key" | "local_config.json" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
                 flagged+=" ${file}"
                 continue
                 ;;

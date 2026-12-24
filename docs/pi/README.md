@@ -699,7 +699,7 @@ Two cron jobs keep Suricata healthy. Without them a Pi loads the rules once, let
 
 ### Fing Agent and Bridge
 
-The Fing agent and the Death Star Bridge exist on the live Pi but are **checked, not managed** by this repo (most of the Bridge's source is kept in it, but no script installs or updates it).
+The Fing agent and the Death Star Bridge exist on the live Pi but are **checked, not managed** by this repo (the Bridge's source is kept in it, but no script installs or updates it).
 
 - **Fing agent**: a container named `FingAgent`, started by hand outside Compose (image `fing/fing-agent:latest`, one of the two named exceptions to the pinned-images rule: `update.sh` pulls its newest image). Its local API (read-only) is on port 49090. `update.sh` tells you when the container needs recreating, `status.sh` and `pi-audit.sh` check it, and `remove.sh` leaves it alone. Its log is capped by the Docker daemon default (`/etc/docker/daemon.json`, see [System Hardening](#system-hardening)) whenever it is recreated. If the container is missing, `pi-audit.sh` fails when its API key file exists (the agent was set up here and is gone) and only notes it when there is no key file (a Pi that never had the optional agent). Its API key is never stored in this repo, never printed and never put on a command line. `setup.sh` keeps the Pi's existing firewall rules for the agent (port 44444, tcp and udp) exactly as they were when it resets UFW, and never creates them.
 - **The Death Star Bridge**: the web app in `~/network-dashboard`. Its UI is HTTPS only, on port 8443, behind a passkey login: an unauthenticated request is redirected (302) to `/login`, the APIs answer 401, and localhost is exempt, so the Pi's own scripts and the speaker announcements keep working. Plain HTTP on port 8080 is open to the LAN but serves it only the Cast announcement (`/cast-announce.mp3`) that the speakers fetch; the UI and the APIs answer 403 to anything but localhost. A private CA that never leaves the Pi signs its certificate. It is started from your crontab by its full path, which is how its watchdog finds the process (`pi-audit.sh` warns about a copy started by a relative path such as `python3 app.py`, which the watchdog cannot see). `pi-audit.sh` checks it, `setup.sh` keeps the Pi's existing firewall rules for ports 8443 and 8080 exactly as they were when it resets UFW (it never creates one: the rules are yours to add), and `remove.sh` leaves it alone. Nothing here changes how it is exposed. The audit's requests to the Pi's own LAN and tailnet addresses never leave the Pi, so they show what the Bridge answers to a client that is not localhost, not whether UFW lets the speakers through. Its source, what it does and how a change is deployed are under [Outside This Repo](#outside-this-repo-the-bridge-local-ai-tor-and-netscan).
@@ -931,7 +931,7 @@ Tor, the Bridge, the local-AI layer, netscan, the Tailscale identity and the Fin
 
 ## Outside This Repo: the Bridge, Local AI, Tor and netscan
 
-These run on the live Pi next to the stack. **No script here installs or configures any of them.** The repository holds most of the Bridge's source, documents the rest, lets `pi-audit.sh` check it read-only, and `setup.sh`, `update.sh` and `remove.sh` neither remove nor change it. A Pi without any of them is a normal Pi: the audit only notes it.
+These run on the live Pi next to the stack. **No script here installs or configures any of them.** The repository holds the Bridge's source, documents the rest, lets `pi-audit.sh` check it read-only, and `setup.sh`, `update.sh` and `remove.sh` neither remove nor change it. A Pi without any of them is a normal Pi: the audit only notes it.
 
 ### The Death Star Bridge source (`bridge/`)
 
@@ -941,6 +941,7 @@ The repository's `bridge/` folder is a byte-for-byte copy of the live source tak
 
 | File | What it is |
 |------|------------|
+| `app.py` | The server: the page, the JSON API, the passkey login, Cast and the admin actions |
 | `index.html` | The page, read from disk on every request |
 | `versions_tab.py` | The Versions tab and the release-notes security classifier |
 | `reactor.py` | Reactor Core: fixed read-only commands and chat with the local model |
@@ -948,16 +949,33 @@ The repository's `bridge/` folder is a byte-for-byte copy of the live source tak
 | `model_idle.py` | When the model was last used, and unloading it |
 | `eye_cleanup.py` | The idle watchdog the crontab runs every minute |
 | `restart.sh` | Restarts the Bridge |
+| `cast-volume.sh` | Sets the Office speaker's volume through the Bridge, with an optional mute or unmute: `cast-volume.sh <0-100> [mute\|unmute]`. Its header gives the crontab use: `0 mute` at 10 pm, `80 unmute` at 10 am. It logs to `cast-volume.log` beside itself |
+| `local_config.example.json` | The keys of `local_config.json`, with placeholders only |
 
-**Not in the repository yet:** `app.py` (the server itself) and `cast-volume.sh` (the speaker volume routine). Both write down values of the owner's own network and devices, which this public repository must not carry; they stay on the Pi, and `.gitignore` excludes them until that is settled.
+The source is the live Pi's, so it keeps that Pi's user in its paths (`/home/r2-d2/...`); under another user name those paths do not resolve. Its Reboot button needs a passwordless sudo rule for rebooting that only you can add: without one the button shows the commands, and no script here creates the rule.
+
+#### Local configuration (`local_config.json`)
+
+Values of the owner's own network and devices are not in the source. `app.py` and `cast-volume.sh` read them from `local_config.json` beside themselves (on the Pi `~/network-dashboard/local_config.json`, mode 600). The real file **stays on the Pi and is never committed**: `.gitignore` excludes `bridge/local_config.json`, and `integrity-check.sh` fails if a file of that name is among the files git would add.
+
+| Key | What it is for |
+|-----|----------------|
+| `pi_lan_ip` | The Pi's LAN address, which the Traffic flags treat as the Pi itself |
+| `lan_network` | The LAN in CIDR form: what the Traffic flags count as a local device |
+| `ignored_device_ips` | A list of addresses never flagged as an unknown device |
+| `dns_check_server` | The resolver the Security tab sends its test query to (default: `pi_lan_ip`, then `127.0.0.1`) |
+| `lan_ip_fallback` | The address the speakers are given for the announcement when the Bridge cannot work out its own (default: `pi_lan_ip`, then `127.0.0.1`) |
+| `office_cast_uuid` | The Cast device that `cast-volume.sh` sets |
+
+To create it, copy `local_config.example.json` to `local_config.json`, `chmod 600` it, and replace every placeholder (delete a key you do not need: `app.py` does not check the values, apart from `lan_network`). Without the file, or when it is not valid JSON, `app.py` starts with empty and loopback defaults, so the Traffic flags about LAN devices find nothing; `cast-volume.sh` says the UUID is missing and exits 1. `app.py` reads it at start (run `restart.sh` after a change), `cast-volume.sh` on every run.
 
 Everything else in `~/network-dashboard` stays on the Pi and is ignored by git: the passkey credentials and sessions, the backdoor token, the CA and server keys and certificates, the Fing API key and the ntopng password, the caches (`versions_cache.json`, `model_verdicts.json`), activity state, logs, the announcement MP3, the model files under `eye-assets/` and the `.bak` files.
 
 **Deploying a change is a reviewed file copy, done by the owner.** There is no installer and `push_to_pi.sh` does not touch `bridge/`. On the Pi:
 
 1. Keep a dated copy of each file you replace: `cp -p ~/network-dashboard/reactor.py ~/network-dashboard/reactor.py.bak-$(date +%Y%m%d)`.
-2. Copy the reviewed file from `bridge/` over it (keep `restart.sh` executable) and compare `sha256sum` on both sides. Copy file by file: never mirror `bridge/` over the folder, which holds everything listed above that is not in git.
-3. `~/network-dashboard/restart.sh` (a change to `index.html` alone needs no restart), then check `./pi-audit.sh` (the *Death Star Bridge* and *Local AI* sections) and open the page.
+2. Copy the reviewed file from `bridge/` over it (keep `restart.sh` and `cast-volume.sh` executable) and compare `sha256sum` on both sides. Copy file by file: never mirror `bridge/` over the folder, which holds everything listed above that is not in git. Leave the Pi's `local_config.json` as it is (the example never replaces it), and have it in place before an `app.py` or `cast-volume.sh` that reads it.
+3. `~/network-dashboard/restart.sh` (a change to `index.html` or `cast-volume.sh` alone needs no restart), then check `./pi-audit.sh` (the *Death Star Bridge* and *Local AI* sections) and open the page.
 
 **Rollback:** copy the `.bak-<date>` file back, run `restart.sh` and check again.
 
@@ -976,8 +994,8 @@ Optional, and set up by hand on the live Pi on 2026-12-23.
 
 **Rebuild outline** (nothing here does it for you), in this order:
 
-1. The Bridge: the files from `bridge/`, `app.py` and `cast-volume.sh` from your backup of the Pi, and its certificates and login files from the same backup.
-2. The Python packages above (and `cryptography`, which the passkey login uses).
+1. The Bridge: the files from `bridge/`, its [`local_config.json`](#local-configuration-local_configjson), certificates and login files from your backup of the Pi (or a new `local_config.json` from the example).
+2. The Python packages above, `cryptography`, which the passkey login uses, and `pychromecast` in a virtual environment at `~/cast-venv` for the Cast tab.
 3. Ollama's arm64 release into `/usr/local`, the `ollama` user and the unit with the limits above, then `sudo systemctl enable --now ollama`.
 4. `ollama pull qwen3:4b-instruct-2507-q4_K_M`.
 5. The YOLO11n and Florence-2 base ONNX files into `~/network-dashboard/eye-assets/`.
@@ -1146,6 +1164,6 @@ Docker opens a published port through its own firewall rules, ahead of the chain
 - **Disk encryption is set up by hand.** No script creates, re-keys, resizes or removes a LUKS container, changes a passphrase or edits the initramfs hooks; see [Encrypted Root and Remote Unlock](../../README.md#encrypted-root-and-remote-unlock).
 - **Passwordless sudo is never scripted.** No script in this repo creates or edits a sudoers rule or asks for a password to be piped anywhere: see [Passwordless sudo](#passwordless-sudo).
 - **Raspberry Pi Connect is opt-in.** A fresh install does not install or enable it; `pi-audit.sh` reports its state so a forgotten, enabled daemon cannot hide.
-- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The Bridge source in `bridge/` reads its keys and passwords from files on the Pi and holds none of them. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
+- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The Bridge source in `bridge/` reads its keys and passwords from files on the Pi and holds none of them; its LAN addresses and Cast device UUID are in the untracked [`local_config.json`](#local-configuration-local_configjson). The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
 - Prometheus, Grafana and Pi-hole are reachable from the LAN and the tailnet on purpose, and Prometheus has no login (authentication was considered and declined). The other exporters are not reachable from the network: `nodeexp` and `pihole-exporter` bind `127.0.0.1`, and `ping` and `speedtest` publish nothing. ntfy is bound to the Pi's tailnet address only. The Bridge's UI is HTTPS only, behind a passkey login (localhost exempt), and its plain HTTP port serves the LAN only the Cast announcement. Keep these ports on a network you trust.
 - Everything the scripts log is in the files under `lib/` (see [lib/log_handler.sh](#liblog_handlersh)).

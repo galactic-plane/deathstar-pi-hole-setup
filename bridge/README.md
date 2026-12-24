@@ -4,6 +4,7 @@ The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. T
 
 | File | What it is |
 |------|------------|
+| `app.py` | The server: page, API, passkey login, Cast, admin actions |
 | `index.html` | The page |
 | `versions_tab.py` | Versions tab and the release-notes security classifier |
 | `reactor.py` | Reactor Core |
@@ -11,9 +12,13 @@ The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. T
 | `model_idle.py` | Model idle tracking and unload |
 | `eye_cleanup.py` | The idle watchdog run by cron |
 | `restart.sh` | Restarts the Bridge |
+| `cast-volume.sh` | Sets the Office speaker's volume, run from cron |
+| `local_config.example.json` | Placeholders for `local_config.json` |
 
-`app.py` (the server) and `cast-volume.sh` are **not here yet**: they write down values of the owner's network and devices, which a public repository must not carry. Without them these files cannot run on their own.
+## Local configuration
 
-Passkey and session files, the backdoor token, CA and server keys, certificates, API keys and passwords, caches, activity state, logs, MP3s, model assets and `.bak` files stay on the Pi; `.gitignore` excludes everything in this folder but the files above.
+The owner's LAN addresses and Cast device UUID are not in the source: `app.py` and `cast-volume.sh` read them from `local_config.json` beside themselves. Copy `local_config.example.json` to `local_config.json`, `chmod 600` it and replace every placeholder. **The real file stays on the Pi and is never committed** (`.gitignore` excludes it). What each key does: [Local configuration](../docs/pi/README.md#local-configuration-local_configjson).
+
+Passkey and session files, the backdoor token, CA and server keys, certificates, API keys and passwords, caches, activity state, logs, MP3s, model assets, `.bak` files and `local_config.json` stay on the Pi; `.gitignore` excludes everything in this folder but the files above and this README.
 
 What the Bridge and its local AI do, how a change is deployed and rolled back by hand, and what `pi-audit.sh` checks: [docs/pi/README.md](../docs/pi/README.md#outside-this-repo-the-bridge-local-ai-tor-and-netscan).
