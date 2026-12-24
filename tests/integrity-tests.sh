@@ -377,6 +377,14 @@ printf '{}\n' >"${T_TMP}/local-config/bridge/local_config.json"
 in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
 t_has "a real one among the files git would add fails" "${IN_OUT}" "FAILS=1"
 t_has "and is named" "${IN_OUT}" "bridge/local_config.json"
+rm "${T_TMP}/local-config/bridge/local_config.json"
+printf 'echo "user ALL=(ALL) NOPASSWD: /sbin/reboot"\n' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a sudoers NOPASSWD tag is not read as a password" "${IN_OUT}" "FAILS=0"
+# The variable name is assembled so that this file does not look like it holds a password
+printf 'NOPASSWD: PASS%s=%s\n' 'WORD' 'abcdefgh1234' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a literal password on a line with the tag still fails" "${IN_OUT}" "FAILS=1"
 IN_DIR="${T_TMP}"
 
 #-------------------------------------------------------------------------------
