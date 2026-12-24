@@ -1468,7 +1468,7 @@ cleanup_bridge() {
     NETSCAN_DIR="${HOME}/netscan"
     put "${BRIDGE_DIR}/app.py" 'if self.path == "/api/cleanup":'
     put "${BRIDGE_DIR}/index.html" '<section class="card s12" id="cleanup">'
-    put "${BRIDGE_DIR}/cleanup.py" 'SURICATA_ROTATE = HOME / "netscan" / "suricata-log-rotate.sh"'
+    cp "${T_ROOT}/bridge/cleanup.py" "${BRIDGE_DIR}/cleanup.py"
 }
 
 cleanup_bridge
@@ -1488,12 +1488,16 @@ run check_bridge_cleanup
 t_has "a missing module warns" "${OUT}" "[WARN] The Bridge's Cleanup is incomplete (cleanup.py: false"
 
 cleanup_bridge
-mkdir -p "${HOME}/internet-monitoring/suricata"
+suricata_logs="${HOME}/internet-monitoring/suricata/log"
+put "${suricata_logs}/eve.json.1.gz" "numbered"
 run check_bridge_cleanup
-t_has "the Suricata button without its script warns" "${OUT}" "[WARN] Cleanup's Suricata button runs ${NETSCAN_DIR}/suricata-log-rotate.sh, which is not here"
-put "${NETSCAN_DIR}/suricata-log-rotate.sh" "#!/bin/sh"
+t_lacks "numbered archives, and no netscan script, do not warn" "${OUT}" "[WARN]"
+put "${suricata_logs}/eve.json.20261224.gz" "date-named, as rotate-suricata-logs.sh writes"
 run check_bridge_cleanup
-t_lacks "with the script there it does not" "${OUT}" "[WARN]"
+t_has "date-named archives the Suricata button would delete warn" "${OUT}" "[WARN] Cleanup's Suricata button would delete 1 date-named Suricata archive(s)"
+sed -i 's/(\\d+)\\\.gz\$/(\\d{1,2})\\.gz$/' "${BRIDGE_DIR}/cleanup.py"
+run check_bridge_cleanup
+t_lacks "a Cleanup that only takes rotation numbers does not" "${OUT}" "[WARN]"
 
 # An unreadable passkey store answers like an enrolled, closed Bridge
 (

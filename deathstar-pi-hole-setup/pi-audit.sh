@@ -1972,7 +1972,8 @@ check_bridge_login() {
 # Read from disk only. /api/cleanup is never requested: localhost is trusted by the Bridge,
 # and this audit changes nothing.
 check_bridge_cleanup() {
-    local module=false route=false card=false rotate="suricata-log-rotate.sh"
+    local module=false route=false card=false
+    local -a dated
     [[ -f "${BRIDGE_DIR}/cleanup.py" ]] && module=true
     grep -q '"/api/cleanup"' "${BRIDGE_DIR}/app.py" 2>/dev/null && route=true
     grep -q 'id="cleanup"' "${BRIDGE_DIR}/index.html" 2>/dev/null && card=true
@@ -1987,11 +1988,12 @@ check_bridge_cleanup() {
             fix "Restore app.py, index.html and cleanup.py together from the repository's bridge/ folder or your backup"
             ;;
     esac
-    # Its Suricata button deletes the compressed logs, then runs the live Pi's own script
-    if [[ -d "${HOME}/internet-monitoring/suricata" && ! -f "${NETSCAN_DIR}/${rotate}" ]] &&
-        grep -q "${rotate}" "${BRIDGE_DIR}/cleanup.py" 2>/dev/null; then
-        warn "Cleanup's Suricata button runs ${NETSCAN_DIR}/${rotate}, which is not here: it would delete the compressed logs and then fail"
-        fix "Do not use that button (or CLEAN EVERYTHING) until ${NETSCAN_DIR}/${rotate} exists (docs/pi/README.md, Cleanup)"
+    # Its Suricata button reads the number before .gz as a rotation number, but this repository's
+    # rotate-suricata-logs.sh puts the date there, so a date-only archive always looks expired
+    dated=("${HOME}/internet-monitoring/suricata/log/"*.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].gz)
+    if [[ -e "${dated[0]:-}" ]] && grep -qF '\.(\d+)\.gz$' "${BRIDGE_DIR}/cleanup.py" 2>/dev/null; then
+        warn "Cleanup's Suricata button would delete ${#dated[@]} date-named Suricata archive(s), recent ones included: it reads the date as a rotation number"
+        fix "Do not use that button (or CLEAN EVERYTHING) on this Pi (docs/pi/README.md, Cleanup)"
     fi
 }
 

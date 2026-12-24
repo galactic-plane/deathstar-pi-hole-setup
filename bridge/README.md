@@ -18,7 +18,7 @@ The Bridge is the web app that runs on the live Pi from `~/network-dashboard`. T
 
 ## Cleanup
 
-`cleanup.py` answers `GET /api/cleanup` (sizes) and `POST /api/cleanup` (clear one category, or `all`; `"dry_run": true` changes nothing). It only runs its own fixed commands: request text never reaches a shell. Both calls use the same sign-in rules as every other API. Some categories need `sudo -n`, and some delete more than their button says: read [Cleanup](../docs/pi/README.md#cleanup) before using them. `tests/cleanup-tests.sh` covers it.
+`cleanup.py` answers `GET /api/cleanup` (sizes) and `POST /api/cleanup` (clear one category, or `all`; `"dry_run": true` changes nothing). It only runs its own fixed commands: request text never reaches a shell. Both calls use the same sign-in rules as every other API. Clean keeps Pi-hole's query history and recent Suricata archives, but on a Pi set up from this repository its Suricata category deletes the date-named archives, and some categories need `sudo -n`: read [Cleanup](../docs/pi/README.md#cleanup) before using them. `tests/cleanup-tests.sh` covers it.
 
 ## Deploying a change
 
