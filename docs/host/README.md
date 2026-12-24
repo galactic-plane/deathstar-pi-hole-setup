@@ -250,7 +250,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
    - It passes `unbound-checkconf`, through the pinned image (the same mounts a recreate loads) when Docker is usable, otherwise through the host's `unbound-checkconf` against a wrapper config; skipped with a warning when neither exists
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it
-   - No key, certificate, `.env`, credential or database file, Bridge `local_config.json`, private key block, token or literal password is among the files git would add. File contents are never printed.
+   - No key, certificate, `.env`, credential or database file, Bridge `local_config.json`, private key block, token or literal password is among the files git would add (the sudoers tag `NOPASSWD:` alone is not read as a password). File contents are never printed.
    - No personal email address, Tailscale name or real network address is in the repository. Placeholders, the documentation ranges, public resolvers, common router addresses and the two addresses that were already public before this check existed (the lab address in `config.json`, and the ntfy bind default in the files that already named it) are the exceptions; any other address is a failure
    - No script writes a sudoers rule or passes a password to `sudo`, and none creates a firewall rule for port 3000 (`tests/` is excluded: its fixtures contain that text on purpose)
 
