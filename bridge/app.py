@@ -28,6 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import cleanup
 import eye
 import reactor
 import versions_tab
@@ -1727,9 +1728,10 @@ def _b64u_dec(s):
 
 def _auth_load(path, default):
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text())
     except Exception:
         return default
+    return data if isinstance(data, type(default)) else default
 
 
 def _auth_save(path, data):
@@ -1740,9 +1742,38 @@ def _auth_save(path, data):
     _os.chmod(path, 0o600)
 
 
+class _AuthCredentialError(Exception):
+    """Credential store exists but cannot be trusted; fail closed."""
+
+
 def _auth_credentials():
-    creds = _auth_load(AUTH_CRED_FILE, [])
-    return creds if isinstance(creds, list) else []
+    """Enrolled passkey credentials.
+
+    A genuinely missing file (or a valid empty list, i.e. an explicit
+    reset) is first-run and returns []. Anything else that cannot be
+    trusted -- unreadable, empty/truncated file (_auth_save never
+    writes one), corrupt JSON, wrong shape, malformed entries --
+    raises _AuthCredentialError instead of looking like first-run,
+    so enrollment stays closed and the store is never overwritten.
+    """
+    try:
+        raw = AUTH_CRED_FILE.read_text()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise _AuthCredentialError("credential store unreadable") from e
+    try:
+        creds = json.loads(raw)
+    except ValueError as e:
+        raise _AuthCredentialError("credential store corrupt") from e
+    if not isinstance(creds, list) or any(
+            not isinstance(c, dict)
+            or not isinstance(c.get("id"), str) or not c["id"]
+            or not isinstance(c.get("public_key_pem"), str)
+            or not c["public_key_pem"]
+            for c in creds):
+        raise _AuthCredentialError("credential store corrupt")
+    return creds
 
 
 def _auth_backdoor_ok(header):
@@ -2047,7 +2078,13 @@ class Handler(BaseHTTPRequestHandler):
         return entry[0]
 
     def _can_enroll(self, state):
-        if state in ("local", "backdoor", "session") or not _auth_credentials():
+        try:
+            creds = _auth_credentials()
+        except _AuthCredentialError:
+            # Fail closed for everyone: enrolling over an unreadable/
+            # corrupt store would destroy the existing credentials.
+            return False
+        if state in ("local", "backdoor", "session") or not creds:
             return True
         # Vader-opened enrollment window: file holds an expiry epoch.
         try:
@@ -2069,10 +2106,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(LOGIN_PAGE, "text/html; charset=utf-8")
                 return True
             if self.command == "GET" and path == "/auth/status":
+                try:
+                    enrolled = bool(_auth_credentials())
+                    store_ok = True
+                except _AuthCredentialError:
+                    # Never advertise first-run enrollment on a bad store.
+                    enrolled, store_ok = True, False
                 self._send_json({
-                    "enrolled": bool(_auth_credentials()),
+                    "enrolled": enrolled,
                     "authenticated": bool(state),
-                    "can_enroll": self._can_enroll(state)})
+                    "can_enroll": self._can_enroll(state),
+                    "credential_store_ok": store_ok})
                 return True
             if self.command != "POST" or not path.startswith("/auth/"):
                 return False
@@ -2136,10 +2180,20 @@ class Handler(BaseHTTPRequestHandler):
                         "alg": cose.get(3), "public_key_pem": pem,
                         "counter": counter, "created": time.time()}
                 with _AUTH_LOCK:
-                    creds = [c for c in _auth_credentials()
-                             if c["id"] != cred["id"]]
-                    creds.append(cred)
-                    _auth_save(AUTH_CRED_FILE, creds)
+                    # Re-check under the lock: the store may have been
+                    # enrolled (or become unreadable) since the check
+                    # at the top, and first-run enrollment must not
+                    # race a second unauthenticated enrollment in.
+                    denied = not self._can_enroll(state)
+                    if not denied:
+                        creds = [c for c in _auth_credentials()
+                                 if c["id"] != cred["id"]]
+                        creds.append(cred)
+                        _auth_save(AUTH_CRED_FILE, creds)
+                if denied:
+                    self._send_json(
+                        {"error": "enrollment is closed; sign in first"}, 403)
+                    return True
                 self._send_json({"ok": True})
                 return True
             if path == "/auth/login/options":
@@ -2304,6 +2358,25 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 out = eye.describe(body.get("image"), body.get("label"),
                                    body.get("confidence"))
+            self._send(json.dumps(out), "application/json")
+            return
+        if self.path == "/api/cleanup":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 4096:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode())
+            except Exception:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            if not isinstance(body, dict):
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            out = cleanup.clean(body.get("category"), dry_run=body.get("dry_run") is True)
             self._send(json.dumps(out), "application/json")
             return
         if self.path == "/api/versions/refresh":
@@ -2492,6 +2565,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(security_summary()), "application/json")
         elif self.path == "/api/eye/vitals":
             self._send(json.dumps(eye.vitals()), "application/json")
+        elif self.path == "/api/cleanup":
+            self._send(json.dumps(cleanup.inventory()), "application/json")
         elif self.path == "/api/versions":
             self._send(json.dumps(versions_tab.versions_payload()), "application/json")
         elif self.path == "/api/health":

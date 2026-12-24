@@ -159,6 +159,17 @@
     font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre-wrap;max-height:220px;overflow-y:auto;color:var(--muted)}
   .admin-log .ok{color:var(--green)} .admin-log .bad{color:var(--red)}
   .admin-warn{margin-top:12px;color:var(--amber);font-size:12px;letter-spacing:.04em}
+  .cleanup-row{display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:var(--panel)}
+  .cleanup-row .grow{flex:1;min-width:0}
+  .cleanup-row b{font-size:14px}
+  .cleanup-row small{display:block;color:var(--muted);font-size:11px;margin-top:2px}
+  .cleanup-size{font-family:ui-monospace,Consolas,monospace;color:var(--amber);white-space:nowrap;text-align:right}
+  .cleanup-size small{display:block;color:var(--muted)}
+  .cleanup-row .admin-btn{width:auto;margin:0;white-space:nowrap}
+  .cleanup-master{display:block;width:100%;text-align:center;background:#3d0a10;border:2px solid var(--red);color:#ffb3b8;border-radius:10px;padding:14px;font-size:16px;font-weight:700;font-family:inherit;cursor:pointer;margin:12px 0}
+  .cleanup-master:hover{background:#57101a;color:#fff}
+  .cleanup-master:disabled{opacity:.45;cursor:wait}
+  @media (max-width:640px){.cleanup-row{flex-wrap:wrap}.cleanup-row .admin-btn{width:100%}}
   .cast-dev{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0;cursor:pointer;font-size:14px}
   .cast-dev:hover{border-color:var(--green-dim)}
   .cast-dev.sel{border-color:var(--green-dim);background:linear-gradient(180deg,#12211a,#0b0c0f);box-shadow:0 0 12px rgba(53,224,138,.15)}
@@ -521,6 +532,15 @@ return r;};})();
         <thead><tr><th>Peer</th><th>Tailnet IP</th><th>Status</th></tr></thead>
         <tbody id="fleet"></tbody>
       </table>
+    </section>
+
+    <section class="card s12" id="cleanup">
+      <h2>Cleanup &mdash; reclaim disk <b id="cleanup-total">&mdash;</b></h2>
+      <div class="admin-note">Sizes are live from the Pi. Each button asks first. Rollback images, volumes, Pi-hole databases/config, Bridge auth/certs/config, model assets and backups are never touched.</div>
+      <div id="cleanup-list"><div class="kv"><span>loading cleanup inventory&hellip;</span><b>&mdash;</b></div></div>
+      <button class="cleanup-master" id="cleanup-all">CLEAN EVERYTHING</button>
+      <button class="mini-btn" id="cleanup-refresh">Refresh sizes</button>
+      <div class="admin-log" id="cleanup-log">No cleanup run yet.</div>
     </section>
 
     <section class="card s12" id="admin">
@@ -906,6 +926,15 @@ const fmt = n => (n === null || n === undefined || isNaN(n)) ? "\u2014" : Math.r
 const fmt1 = n => (n === null || n === undefined || isNaN(n)) ? "\u2014" : (Math.round(n * 10) / 10).toLocaleString("en-US");
 const pct = (a, b) => (a === null || b === null || !b) ? null : (a / b * 100);
 let lastUpdated = null, fails = 0;
+/* Eye state is declared up here, not with the Eye code at the bottom:
+   showTab() runs before that code is reached (/#reactor on load) and
+   references eyeStream/eyeStarting, which would otherwise be in the
+   temporal dead zone and throw a ReferenceError. */
+let eyeStream=null, eyeFacing="environment", eyeDets=[], eyeBusy=false, eyeBusyGen=0,
+    eyeTimer=null, eyeSelected=null, eyeDescribing=false, eyeDescribingGen=0, eyeCaptureCanvas=null,
+    eyeVitalsTimer=null, eyeHeartbeatTimer=null, eyeWasFullscreen=false, eyeStartedAt=0,
+    eyeGeneration=0, eyeProgressTimer=null, eyeVisionLoaded=false, eyeStarting=false,
+    eyeZoom=1, eyePanX=0, eyePanY=0;
 
 function showTab(name){
   $("tab-overview").hidden = name !== "overview";
@@ -916,7 +945,9 @@ function showTab(name){
   $("tab-versions").hidden = name !== "versions";
   $("tab-reactor").hidden = name !== "reactor";
   $("tab-eye").hidden = name !== "eye";
-  if(name !== "eye" && typeof eyeStop === "function" && eyeStream) eyeStop();
+  // eyeStarting covers a camera start still awaiting permission:
+  // leaving the tab must cancel it, not just stop a live stream.
+  if(name !== "eye" && (eyeStream || eyeStarting)) eyeStop();
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   if(name === "cast") castOpen();
   if(name === "traffic") trafficOpen();
@@ -934,12 +965,15 @@ function bars(el, items, labelFn, valFn, cls, detailId){
     const w = Math.max(1, Math.round(v / max * 100));
     const key = esc(labelFn(it));
     const click = detailId ? " data-detail='" + detailId + "' data-key='" + key + "' title='Click for details'" : "";
-    return "<div class='bar-row clickable'" + click + "><div class='lbl'><span>" + labelFn(it) +
+    return "<div class='bar-row clickable'" + click + "><div class='lbl'><span>" + key +
       "</span><b>" + fmt(v) + "</b></div><div class='track'><div class='fill " + cls +
       "' style='width:" + w + "%'></div></div></div>";
   }).join("");
 }
-function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+/* Escape quotes too: esc() output is interpolated into single-quoted
+   attributes (data-key='...', data-mac='...', src='...') all over the
+   page, so a raw ' or " in server data could break out of the attribute. */
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
 
 function uptimeStr(s){
   if(s === null || s === undefined) return "\u2014";
@@ -1635,6 +1669,78 @@ async function adminRun(btn){
 
 document.querySelectorAll("[data-action]").forEach(b => b.addEventListener("click", () => adminRun(b)));
 
+
+/* ---------- Cleanup (GET/POST /api/cleanup) ---------- */
+let cleanupData = null, cleanupBusy = false;
+function cleanupLog(ok, out){
+  const log = $("cleanup-log");
+  const time = new Date().toLocaleTimeString("en-US", {hour12:false});
+  const line = document.createElement("div");
+  line.innerHTML = "<span class='" + (ok ? "ok" : "bad") + "'>[" + time + "] " +
+    (ok ? "OK" : "FAILED") + "</span>" + (out ? "\n" + esc(String(out)) : "");
+  if(log.children.length === 0) log.innerHTML = "";
+  log.prepend(line);
+  while(log.children.length > 8) log.removeChild(log.lastChild);
+}
+function renderCleanup(inv){
+  cleanupData = inv;
+  $("cleanup-total").textContent = fmtBytes(inv.total_bytes) + " reclaimable";
+  $("cleanup-list").innerHTML = inv.categories.map(c =>
+    "<div class='cleanup-row'><div class='grow'><b>" + esc(c.label) + "</b><small>" + esc(c.desc) + "</small></div>" +
+    "<div class='cleanup-size'>" + esc(fmtBytes(c.bytes)) + "<small>" + esc(c.count) + " items</small></div>" +
+    "<button class='admin-btn danger' data-cleanup='" + esc(c.id) + "'" + (cleanupBusy ? " disabled" : "") + ">Clean</button></div>"
+  ).join("");
+  document.querySelectorAll("[data-cleanup]").forEach(b =>
+    b.addEventListener("click", () => runCleanup(b.dataset.cleanup)));
+  $("cleanup-all").disabled = cleanupBusy;
+  $("cleanup-all").textContent = "CLEAN EVERYTHING — " + fmtBytes(inv.total_bytes);
+}
+async function loadCleanup(){
+  try{
+    const r = await fetch("/api/cleanup", {cache:"no-store"});
+    const j = await r.json();
+    if(j.ok) renderCleanup(j);
+    else cleanupLog(false, j.error || "cleanup inventory failed");
+  }catch(e){ cleanupLog(false, "cleanup inventory failed: " + e.message); }
+}
+async function runCleanup(category){
+  if(cleanupBusy || !cleanupData) return;
+  let prompt;
+  if(category === "all"){
+    prompt = "Clean EVERYTHING (" + fmtBytes(cleanupData.total_bytes) + ")?\n\n" +
+      cleanupData.categories.map(c => "• " + c.label + ": " + fmtBytes(c.bytes)).join("\n") +
+      "\n\nRollback images, volumes, Pi-hole databases/config, auth/certs/config, model assets and backups are kept.";
+  }else{
+    const c = cleanupData.categories.find(x => x.id === category);
+    if(!c) return;
+    prompt = "Clean " + c.label + " (" + fmtBytes(c.bytes) + ", " + c.count + " items)?\n" + c.desc;
+  }
+  if(!confirm(prompt)) return;
+  cleanupBusy = true;
+  renderCleanup(cleanupData);
+  cleanupLog(true, "running " + (category === "all" ? "CLEAN EVERYTHING" : category) + " …");
+  try{
+    const r = await fetch("/api/cleanup", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({category}), cache:"no-store"});
+    const j = await r.json();
+    if(j.results){
+      cleanupLog(!!j.ok, "freed " + fmtBytes(j.freed_bytes) + "\n" +
+        j.results.map(x => (x.ok ? "✓ " : "✗ ") + x.label + ": " + fmtBytes(x.freed_bytes) + " — " + x.message).join("\n"));
+    }else{
+      cleanupLog(false, j.error || "cleanup failed");
+    }
+    if(j.inventory) renderCleanup(j.inventory);
+  }catch(e){
+    cleanupLog(false, "cleanup request failed: " + e.message);
+  }
+  cleanupBusy = false;
+  if(cleanupData) renderCleanup(cleanupData);
+  loadCleanup();
+}
+$("cleanup-all").addEventListener("click", () => runCleanup("all"));
+$("cleanup-refresh").addEventListener("click", loadCleanup);
+loadCleanup();
+
 /* ---------- Google Cast ---------- */
 let castDevices = [], castSelected = null, castStatus = null, castOpened = false;
 
@@ -1978,6 +2084,11 @@ setInterval(securityTick, 5000);
 
 /* ---------- Push to Talk ---------- */
 let pttRecorder = null, pttStream = null, pttChunks = [], pttStartMs = 0, pttTimer = null, pttActive = false;
+/* pttHeld/pttPending/pttGeneration cover the gap while getUserMedia is
+   still awaiting the permission prompt: pttActive only becomes true once
+   recording actually starts, so a release in that gap used to be lost
+   and recording then started (and ran) after the button was let go. */
+let pttHeld = false, pttPending = false, pttGeneration = 0;
 
 function pttMicBlocked(){
   const status = $("ptt-status");
@@ -1986,15 +2097,22 @@ function pttMicBlocked(){
 }
 
 async function pttStart(){
-  if(pttActive) return;
+  if(pttActive || pttPending) return;
   const status = $("ptt-status");
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder){
     pttMicBlocked();
     return;
   }
+  const gen = ++pttGeneration;
+  pttHeld = true;
+  pttPending = true;
+  let stream;
   try{
-    pttStream = await navigator.mediaDevices.getUserMedia({audio: true});
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
   }catch(e){
+    if(gen !== pttGeneration) return; // released/superseded while prompting
+    pttPending = false;
+    pttHeld = false;
     if(e && (e.name === "NotAllowedError" || e.name === "SecurityError")){
       pttMicBlocked();
     } else {
@@ -2002,6 +2120,14 @@ async function pttStart(){
     }
     return;
   }
+  if(gen !== pttGeneration || !pttHeld){
+    // Button was released (or a newer press superseded this one) while
+    // the permission prompt was up: drop the mic, do not record.
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+  pttPending = false;
+  pttStream = stream;
   pttChunks = [];
   let mime = "";
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
@@ -2014,6 +2140,7 @@ async function pttStart(){
     status.innerHTML = "<span class='bad'>Could not start recording: " + esc((e && e.message) || "unknown error") + "</span>";
     pttStream.getTracks().forEach(t => t.stop());
     pttStream = null;
+    pttHeld = false;
     return;
   }
   pttRecorder.ondataavailable = e => { if(e.data && e.data.size) pttChunks.push(e.data); };
@@ -2024,6 +2151,7 @@ async function pttStart(){
     status.innerHTML = "<span class='bad'>Could not start recording: " + esc((e && e.message) || "unknown error") + "</span>";
     pttStream.getTracks().forEach(t => t.stop());
     pttStream = null;
+    pttHeld = false;
     return;
   }
   pttActive = true;
@@ -2043,6 +2171,13 @@ function pttStop(){
   const btn = $("ptt-btn");
   btn.classList.remove("recording");
   btn.textContent = "Hold to Talk";
+  // Invalidate any start still awaiting the permission prompt, so it
+  // drops the mic instead of recording after release. Clearing
+  // pttPending here also lets an immediate re-press start fresh; the
+  // superseded attempt sees the generation mismatch and backs out.
+  pttHeld = false;
+  pttPending = false;
+  pttGeneration++;
   if(!pttActive) return;
   pttActive = false;
   if(pttRecorder && pttRecorder.state !== "inactive"){
@@ -2087,8 +2222,8 @@ async function pttSend(){
   const btn = $("ptt-btn");
   btn.addEventListener("pointerdown", e => { e.preventDefault(); pttStart(); });
   btn.addEventListener("pointerup", e => { e.preventDefault(); pttStop(); });
-  btn.addEventListener("pointerleave", () => { if(pttActive) pttStop(); });
-  btn.addEventListener("pointercancel", () => { if(pttActive) pttStop(); });
+  btn.addEventListener("pointerleave", () => { if(pttActive || pttPending) pttStop(); });
+  btn.addEventListener("pointercancel", () => { if(pttActive || pttPending) pttStop(); });
   btn.addEventListener("contextmenu", e => e.preventDefault());
 })();
 
@@ -2379,12 +2514,7 @@ setInterval(tick, 5000);
 setInterval(clock, 1000);
 clock();
 
-/* The Eye */
-let eyeStream=null, eyeFacing="environment", eyeDets=[], eyeBusy=false,
-    eyeTimer=null, eyeSelected=null, eyeDescribing=false, eyeCaptureCanvas=null,
-    eyeVitalsTimer=null, eyeHeartbeatTimer=null, eyeWasFullscreen=false, eyeStartedAt=0,
-    eyeGeneration=0, eyeProgressTimer=null, eyeVisionLoaded=false,
-    eyeZoom=1, eyePanX=0, eyePanY=0;
+/* The Eye (state declared at the top of the script; see there) */
 function eyeSetStatus(s){ $("eye-status").textContent=s; $("eye-hud").textContent=s.toUpperCase(); }
 
 function eyeSession(action,reason){
@@ -2414,7 +2544,8 @@ function eyeStartTimers(){
   eyeVitalsTimer=setInterval(eyeVitals,1000);
   eyeHeartbeatTimer=setInterval(()=>eyeSession("heartbeat"),15000);
 }
-function eyeRequestFullscreen(){
+function eyeRequestFullscreen(gen){
+  if(gen===undefined) gen=eyeGeneration;
   const wrap=$("eye-wrap");
   if(!wrap.requestFullscreen){ eyeSetStatus("Fullscreen not supported by this browser; running windowed."); return Promise.resolve(false); }
   if(document.fullscreenElement) return Promise.resolve(true);
@@ -2424,8 +2555,16 @@ function eyeRequestFullscreen(){
   let p;
   try{ p=wrap.requestFullscreen({navigationUI:"hide"}); }
   catch(e){ try{ p=wrap.requestFullscreen(); }catch(e2){ p=Promise.reject(e2); } }
-  return Promise.resolve(p).then(()=>{ eyeWasFullscreen=true; return true; })
-    .catch(e=>{ eyeWasFullscreen=false;
+  return Promise.resolve(p).then(()=>{
+      // Granted after the user already left the Eye tab: don't leave
+      // them in fullscreen on a hidden tab.
+      if($("tab-eye").hidden){ eyeWasFullscreen=false;
+        if(document.fullscreenElement) document.exitFullscreen().catch(()=>{});
+        return false; }
+      eyeWasFullscreen=true; return true; })
+    .catch(e=>{
+      if(gen!==eyeGeneration || $("tab-eye").hidden) return false;
+      eyeWasFullscreen=false;
       eyeSetStatus("Fullscreen was refused ("+(e&&e.name||"error")+"); running windowed. Tap FULLSCREEN to retry.");
       return false; });
 }
@@ -2436,20 +2575,43 @@ async function eyeStart(){
       "Camera access is blocked here. Open the Bridge over its HTTPS address (bridge.deathstar.core:8443), then press START EYE and allow camera permission.";
     return;
   }
-  eyeGeneration++;
-  const fsPromise=eyeRequestFullscreen(); // synchronous in tap gesture, before any await
+  // Capture the generation: every await below re-checks it (and that
+  // the Eye tab is still showing) so a start that finishes after the
+  // user left the tab, stopped, or started again drops its stream
+  // instead of turning the camera on behind their back.
+  const gen=++eyeGeneration;
+  eyeStarting=true;
+  eyeStartedAt=0;
+  const fsPromise=eyeRequestFullscreen(gen); // synchronous in tap gesture, before any await
+  let stream=null;
+  const cancelled=()=>gen!==eyeGeneration || $("tab-eye").hidden;
   try{
     eyeStopTracks();
-    eyeStream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       video:{facingMode:{ideal:eyeFacing}, width:{ideal:1280}, height:{ideal:960}},
       audio:false});
-    const v=$("eye-video"); v.srcObject=eyeStream; await v.play();
+    if(cancelled()){ stream.getTracks().forEach(t=>t.stop()); return; }
+    eyeStream=stream;
+    const v=$("eye-video"); v.srcObject=stream; await v.play();
+    if(cancelled()){
+      if(eyeStream===stream){ eyeGeneration++; eyeStopTracks(); eyeResetUI();
+        if(document.fullscreenElement) document.exitFullscreen().catch(()=>{}); }
+      else stream.getTracks().forEach(t=>t.stop());
+      return;
+    }
     $("eye-idle").hidden=true; $("eye-stage").classList.add("live");
     $("eye-start").hidden=true; $("eye-stop").hidden=false;
     try{
       const devs=await navigator.mediaDevices.enumerateDevices();
-      $("eye-switch").hidden = devs.filter(d=>d.kind==="videoinput").length < 2;
-    }catch(e){ $("eye-switch").hidden=true; }
+      if(!cancelled())
+        $("eye-switch").hidden = devs.filter(d=>d.kind==="videoinput").length < 2;
+    }catch(e){ if(!cancelled()) $("eye-switch").hidden=true; }
+    if(cancelled()){
+      if(eyeStream===stream){ eyeGeneration++; eyeStopTracks(); eyeResetUI();
+        if(document.fullscreenElement) document.exitFullscreen().catch(()=>{}); }
+      else stream.getTracks().forEach(t=>t.stop());
+      return;
+    }
     $("eye-vitals").hidden=false; $("eye-vitals-bl").hidden=false; $("eye-exit").hidden=false;
     $("eye-zoom").hidden=false; $("eye-zoom-level").hidden=false; eyeZoomReset(); eyePanelReset();
     $("eye-full").hidden=!!document.fullscreenElement;
@@ -2457,14 +2619,24 @@ async function eyeStart(){
     eyeSetStatus("Optical array live. Scanning…");
     // Camera-permission prompt often kicks Chrome out of fullscreen;
     // retry now the stream is live, else leave the FULLSCREEN button.
-    fsPromise.then(()=>{ if(eyeStream && !document.fullscreenElement){
-      eyeRequestFullscreen().then(ok=>{ $("eye-full").hidden=ok; }); } });
-    eyeLoop();
+    fsPromise.then(()=>{ if(gen===eyeGeneration && eyeStream===stream &&
+        !$("tab-eye").hidden && !document.fullscreenElement){
+      eyeRequestFullscreen(gen).then(ok=>{
+        if(gen===eyeGeneration) $("eye-full").hidden=ok; }); } });
+    eyeLoop(gen);
   }catch(e){
+    // A stream may already exist (e.g. play() rejected): never leave
+    // its tracks running, and don't paint the denied UI over a newer
+    // session or a tab the user has already left.
+    if(stream){ stream.getTracks().forEach(t=>t.stop());
+      if(eyeStream===stream) eyeStream=null; }
+    if(cancelled()) return;
     eyeSetStatus("Camera permission denied or no camera found. Allow camera access for this site, then press START EYE again.");
     $("eye-idle").hidden=false;
     $("eye-idle").querySelector("p").textContent =
       "Permission was denied or no camera is available on this device. Check the browser site settings for camera permission, make sure you are on the HTTPS Bridge address, then press START EYE again.";
+  }finally{
+    if(gen===eyeGeneration) eyeStarting=false;
   }
 }
 function eyeProgressStop(){
@@ -2496,7 +2668,7 @@ function eyeProgressDone(){
   setTimeout(()=>{ if(!eyeDescribing) eyeProgressStop(); },700);
 }
 function eyeResetUI(){
-  eyeDets=[]; eyeSelected=null; eyeDescribing=false; eyeBusy=false;
+  eyeDets=[]; eyeSelected=null; eyeDescribing=false; eyeDescribingGen=0; eyeBusy=false; eyeBusyGen=0;
   eyeProgressStop();
   const c=$("eye-canvas"), ctx=c.getContext("2d");
   ctx.clearRect(0,0,c.width,c.height);
@@ -2516,6 +2688,7 @@ function eyeResetUI(){
 function eyeStopTracks(){ if(eyeStream){ eyeStream.getTracks().forEach(t=>t.stop()); eyeStream=null; } }
 function eyeStop(reason){
   const wasLive=!!eyeStream;
+  eyeStarting=false; // cancels a start still awaiting permission (see eyeStart)
   eyeGeneration++; // invalidate in-flight detect/vitals/describe results
   eyeStopTracks(); clearTimeout(eyeTimer); eyeTimer=null;
   clearInterval(eyeVitalsTimer); clearInterval(eyeHeartbeatTimer);
@@ -2710,12 +2883,16 @@ function eyeDraw(){
     ctx.fillStyle=col; ctx.fillText(label,lp.x+6,lp.y+14,Math.max(10,tw-10));
   });
 }
-async function eyeLoop(){
-  if(!eyeStream) return;
-  const gen=eyeGeneration;
+async function eyeLoop(gen){
+  // The loop chain is bound to the generation that started it: a timer
+  // left over from a previous session must not adopt the new session's
+  // generation and become a second, competing loop.
+  if(gen===undefined) gen=eyeGeneration;
+  if(gen!==eyeGeneration || !eyeStream) return;
   const started=performance.now();
   if(!eyeBusy){
     eyeBusy=true;
+    eyeBusyGen=gen;
     try{
       const v=$("eye-video"), stage=$("eye-stage").getBoundingClientRect();
       if(v.videoWidth && stage.width && stage.height){
@@ -2757,20 +2934,30 @@ async function eyeLoop(){
             "Scanning… no objects tracked");
         } else if(!out.ok){ eyeSetStatus("Detection error: "+(out.error||"unknown")); }
       }
-    }catch(e){ eyeSetStatus("Detection link error. Retrying…"); }
-    eyeBusy=false;
+    }catch(e){
+      if(gen===eyeGeneration && eyeStream)
+        eyeSetStatus("Detection link error. Retrying…");
+    }finally{
+      // Only the generation that claimed eyeBusy may release it. The
+      // old code cleared it unconditionally (a stale detect finishing
+      // after a restart unlocked the new session's in-flight detect,
+      // allowing concurrent detects), and the early return above for
+      // a stale generation skipped the clear entirely (wedging
+      // eyeBusy=true so a camera-switch session never detected).
+      if(eyeBusyGen===gen){ eyeBusy=false; eyeBusyGen=0; }
+    }
   }
   // Target a 500 ms period from frame start, not 500 ms after the
   // request finishes (the old behaviour capped FPS well below 1
   // whenever upload+detect took over half a second).
   if(gen!==eyeGeneration || !eyeStream) return;
   const elapsed=performance.now()-started;
-  eyeTimer=setTimeout(eyeLoop,Math.max(50,500-elapsed));
+  eyeTimer=setTimeout(()=>eyeLoop(gen),Math.max(50,500-elapsed));
 }
 async function eyeExamine(i){
   const d=eyeDets[i]; if(!d || eyeDescribing) return;
   eyeSelected=i; eyeDraw(); eyeDescribing=true;
-  const gen=eyeGeneration;
+  const gen=eyeGeneration; eyeDescribingGen=gen;
   const panel=$("eye-panel"); panel.hidden=false; panel.classList.remove("minimized"); eyePanelFloat();
   panel.style.animation="none"; void panel.offsetWidth; panel.style.animation="";
   $("eye-panel-label").textContent="TARGET // "+d.label;
@@ -2789,7 +2976,7 @@ async function eyeExamine(i){
       body:JSON.stringify({image:cap.toDataURL("image/jpeg",0.85),
         label:d.label,confidence:d.confidence})});
     const out=await r.json();
-    if(gen!==eyeGeneration) return;
+    if(gen!==eyeGeneration){ if(eyeDescribingGen===gen){eyeDescribing=false;eyeDescribingGen=0;} return; }
     if(out.ok){ eyeVisionLoaded=true; eyeProgressDone(); } else eyeProgressStop();
     $("eye-panel-body").textContent = out.ok ?
       ((out.phrase ? "\u201c"+out.phrase+"\u201d — " : "") + out.description) :
@@ -2797,11 +2984,11 @@ async function eyeExamine(i){
     if(out.ok) $("eye-panel-conf").textContent =
       Math.round(d.confidence*100)+"% · "+out.model+" · "+Math.round(out.ms/1000)+"s";
   }catch(e){
-    if(gen!==eyeGeneration) return;
+    if(gen!==eyeGeneration){ if(eyeDescribingGen===gen){eyeDescribing=false;eyeDescribingGen=0;} return; }
     eyeProgressStop();
     $("eye-panel-body").textContent="Detected as "+d.label+". The vision model could not be reached.";
   }
-  if(gen===eyeGeneration) eyeDescribing=false;
+  if(eyeDescribingGen===gen){ eyeDescribing=false; eyeDescribingGen=0; }
 }
 $("eye-start").addEventListener("click",eyeStart);
 $("eye-stop").addEventListener("click",()=>eyeStop("stop"));
@@ -2896,7 +3083,7 @@ document.addEventListener("fullscreenchange",()=>{
   if(document.fullscreenElement) eyeWasFullscreen=true;
 });
 document.addEventListener("visibilitychange",()=>{
-  if(document.hidden && eyeStream) eyeStop("tab-hidden");
+  if(document.hidden && (eyeStream || eyeStarting)) eyeStop("tab-hidden");
 });
 window.addEventListener("pagehide",()=>{
   if(eyeStream){ try{ navigator.sendBeacon("/api/eye/session",

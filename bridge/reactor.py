@@ -82,10 +82,20 @@ def _run(cmd, timeout=15):
 
 
 def _versions_cache():
+    """Parsed versions cache, or None if missing/unreadable/malformed.
+
+    None must never be read as "no updates": callers say the state is
+    unknown instead of giving a false all-clear.
+    """
     try:
-        return json.loads((HERE / "versions_cache.json").read_text())
+        cache = json.loads((HERE / "versions_cache.json").read_text())
     except Exception:
-        return {}
+        return None
+    if not isinstance(cache, dict) or not cache.get("checked_at") \
+            or not isinstance(cache.get("containers"), list) \
+            or not cache["containers"]:
+        return None
+    return cache
 
 
 def _fmt_bytes(n):
@@ -160,13 +170,38 @@ def _cmd_audit(ctx):
 
 def _cmd_security(ctx):
     cache = _versions_cache()
-    sec = cache.get("security_updates") or []
+    if cache is None:
+        return ("versions cache missing or unreadable; security update "
+                "state unknown. Open the Versions tab to check.")
+    # Only high priority is a security update. Older caches list every
+    # update under security_updates, so filter here as well as in the
+    # producer; normal/unknown belong in "Other updates" only, once.
+    sec = [u for u in cache.get("security_updates") or []
+           if isinstance(u, dict) and u.get("priority") == "high"]
+    seen = {u.get("name") for u in sec}
+    for c in cache.get("containers") or []:
+        if not isinstance(c, dict):
+            continue
+        upd = c.get("update") or {}
+        if upd.get("state") in ("update", "repushed") \
+                and upd.get("priority") == "high" \
+                and c.get("name") not in seen:
+            # security_updates absent/stale vs containers: don't let a
+            # high-priority container hide behind an empty list.
+            sec.append({"name": c.get("name"), "current": upd.get("tag"),
+                        "latest": upd.get("latest"),
+                        "advisory_count": upd.get("advisory_count"),
+                        "max_cvss": upd.get("max_cvss"),
+                        "model_summary": upd.get("model_summary"),
+                        "release_url": upd.get("release_url")})
+            seen.add(c.get("name"))
     lines = []
     if not sec:
         lines.append("No high-priority security updates waiting.")
     for u in sec:
         lines.append("SECURITY  %s  %s -> %s" % (
-            u.get("name", "?"), u.get("current", "?"), u.get("latest", "?")))
+            u.get("name", "?"), u.get("current") or "?",
+            u.get("latest") or "newer"))
         bits = []
         if u.get("advisory_count"):
             bits.append("%d advisories" % u["advisory_count"])
@@ -174,13 +209,17 @@ def _cmd_security(ctx):
             bits.append("max CVSS %.1f" % u["max_cvss"])
         if bits:
             lines.append("          " + ", ".join(bits))
-        if u.get("model_summary"):
-            lines.append("          " + u["model_summary"])
+        # Producer now writes model_summary; older caches wrote summary.
+        summary = u.get("model_summary") or u.get("summary")
+        if summary:
+            lines.append("          " + summary)
         if u.get("release_url"):
             lines.append("          " + u["release_url"])
     others = [c for c in cache.get("containers") or []
-              if (c.get("update") or {}).get("state") in ("update", "repushed")
-              and (c.get("update") or {}).get("priority") != "high"]
+              if isinstance(c, dict)
+              and (c.get("update") or {}).get("state") in ("update", "repushed")
+              and (c.get("update") or {}).get("priority") != "high"
+              and c.get("name") not in seen]
     if others:
         lines.append("Other updates waiting: " + ", ".join(
             "%s (%s)" % (c.get("name"), (c.get("update") or {}).get("priority")
@@ -193,7 +232,7 @@ def _cmd_security(ctx):
 
 def _cmd_versions(ctx):
     cache = _versions_cache()
-    rows = cache.get("containers") or []
+    rows = (cache or {}).get("containers") or []
     if not rows:
         return "versions cache empty; open the Versions tab to check"
     lines = []
@@ -319,8 +358,13 @@ def _chat(message, history):
         return {"ok": True, "kind": "chat",
                 "output": "Core is busy with another inference. "
                           "Stand by and retry."}
-    model_idle.touch("reactor", busy_seconds=240)
+    busy = False
     try:
+        try:
+            model_idle.touch("reactor", busy_seconds=240)
+            busy = True
+        except Exception:
+            pass    # activity tracking must never wedge the chat lock
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
         for h in (history or [])[-MAX_HISTORY:]:
             if isinstance(h, dict) and h.get("role") in ("user", "assistant") \
@@ -348,8 +392,13 @@ def _chat(message, history):
                 "output": "Core unreachable (%s). The model service "
                           "may be restarting." % type(e).__name__}
     finally:
-        model_idle.touch("reactor")
-        _CHAT_LOCK.release()
+        try:
+            if busy:
+                model_idle.touch("reactor")
+        except Exception:
+            pass
+        finally:
+            _CHAT_LOCK.release()
 
 
 def handle(message, history=None, ctx=None):

@@ -378,6 +378,7 @@ OLLAMA_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 MODEL_TIMEOUT = 180
 MODEL_CACHE_FILE = HERE / "model_verdicts.json"
 _MODEL_LOCK = threading.Lock()
+_MODEL_CACHE_LOCK = threading.Lock()
 
 _MODEL_SCHEMA = {
     "type": "object",
@@ -415,9 +416,10 @@ def _norm_ws(s):
 
 def _model_cache_load():
     try:
-        return json.loads(MODEL_CACHE_FILE.read_text())
+        cache = json.loads(MODEL_CACHE_FILE.read_text())
     except Exception:
         return {}
+    return cache if isinstance(cache, dict) else {}
 
 
 def _model_cache_save(cache):
@@ -429,6 +431,21 @@ def _model_cache_save(cache):
         pass
 
 
+def _valid_verdict(v):
+    return isinstance(v, dict) and isinstance(v.get("severe"), bool) \
+        and isinstance(v.get("summary"), str) and bool(v["summary"].strip())
+
+
+def _model_cache_store(cache_key, out):
+    # Re-load and merge under a lock at save time: container checks run
+    # in parallel, so saving a cache dict loaded before a long
+    # inference would overwrite verdicts stored meanwhile.
+    with _MODEL_CACHE_LOCK:
+        cache = _model_cache_load()
+        cache[cache_key] = out
+        _model_cache_save(cache)
+
+
 def _model_classify(text, cache_key):
     """Ask the local model. Returns dict or None (unavailable/invalid).
 
@@ -437,9 +454,9 @@ def _model_classify(text, cache_key):
     accepted when its evidence quote appears verbatim (whitespace-
     normalised) in the notes; otherwise it is discarded.
     """
-    cache = _model_cache_load()
-    if cache_key in cache:
-        return cache[cache_key]
+    cached = _model_cache_load().get(cache_key)
+    if _valid_verdict(cached):
+        return cached
     # Excerpt, not the whole notes: Pi CPU prompt-processing is the
     # bottleneck. Head plus every security-keyword line, capped.
     full = text or ""
@@ -458,39 +475,58 @@ def _model_classify(text, cache_key):
         "messages": [{"role": "user",
                       "content": _MODEL_PROMPT % notes}],
     }
-    model_idle.touch("classifier", busy_seconds=240)
+    busy = False
     try:
         with _MODEL_LOCK:      # one inference at a time, ever
+            # Another thread may have stored this verdict while we
+            # queued; don't run the model again for the same release.
+            cached = _model_cache_load().get(cache_key)
+            if _valid_verdict(cached):
+                return cached
+            # Set the busy marker only once inference is actually
+            # starting (not while queued, where it could expire), and
+            # clear it in finally on every path out.
+            try:
+                model_idle.touch("classifier", busy_seconds=240)
+                busy = True
+            except Exception:
+                pass
             req = urllib.request.Request(
                 OLLAMA_URL, data=json.dumps(payload).encode(),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT) as r:
                 resp = json.load(r)
-        content = (resp.get("message") or {}).get("content") or ""
-        verdict = json.loads(content)
-        severe = verdict.get("severe_security_issue")
-        summary = verdict.get("summary")
-        quote = verdict.get("evidence_quote") or ""
-        if not isinstance(severe, bool) or not isinstance(summary, str) \
-                or not summary.strip():
-            return None
-        summary = _norm_ws(summary)[:240]
-        if severe:
-            if len(_norm_ws(quote)) < 20 or \
-                    _norm_ws(quote) not in _norm_ws(notes):
-                return None    # unproven claim: discard entirely
-            quote = _norm_ws(quote)[:400]
-        else:
-            quote = ""
-        out = {"severe": severe, "summary": summary, "evidence": quote,
-               "model": OLLAMA_MODEL}
-        cache[cache_key] = out
-        _model_cache_save(cache)
-        model_idle.touch("classifier")
-        return out
+            # Parse + store inside the lock, so a queued thread
+            # for the same release sees the stored verdict
+            # instead of running a duplicate inference.
+            content = (resp.get("message") or {}).get("content") or ""
+            verdict = json.loads(content)
+            severe = verdict.get("severe_security_issue")
+            summary = verdict.get("summary")
+            quote = verdict.get("evidence_quote") or ""
+            if not isinstance(severe, bool) or not isinstance(summary, str) \
+                    or not summary.strip():
+                return None
+            summary = _norm_ws(summary)[:240]
+            if severe:
+                if len(_norm_ws(quote)) < 20 or \
+                        _norm_ws(quote) not in _norm_ws(notes):
+                    return None    # unproven claim: discard entirely
+                quote = _norm_ws(quote)[:400]
+            else:
+                quote = ""
+            out = {"severe": severe, "summary": summary, "evidence": quote,
+                   "model": OLLAMA_MODEL}
+            _model_cache_store(cache_key, out)
+            return out
     except Exception:
-        model_idle.touch("classifier")
         return None
+    finally:
+        if busy:
+            try:
+                model_idle.touch("classifier")
+            except Exception:
+                pass
 
 def _tag_version(tag):
     """Version tuple from a release tag like v1.2.3 / suricata-8.0.9."""
@@ -509,31 +545,59 @@ def _release_priority(repo, current_tag, target_tag):
     if not gh:
         return {"priority": "unknown", "model_status": "not-run",
                 "priority_detail": "no release-notes source mapped"}
-    try:
-        releases, _h = _http_json(
-            "https://api.github.com/repos/%s/releases?per_page=30" % gh,
-            timeout=15, headers={"Accept": "application/vnd.github+json"})
-    except Exception as e:
-        return {"priority": "unknown",
-                "priority_detail": "release notes fetch failed (%s)"
-                                   % type(e).__name__}
     cur = _tag_version(current_tag)
     tgt = _tag_version(target_tag) if target_tag else None
-    picked = []
-    for r in releases or []:
-        if r.get("draft") or r.get("prerelease"):
-            continue
-        v = _tag_version(r.get("tag_name"))
-        if v is None:
-            continue
-        if tgt is not None:
-            if cur is not None and not (cur < v <= tgt):
+    # Paginate: one page (formerly 30) can miss intermediate releases
+    # between current and target, and a security fix in one of those
+    # would read as a false "normal". Coverage is proven only when a
+    # release at/below current has been seen, the target itself was
+    # found (current unknown), or the list ran out. If the page cap
+    # or a fetch failure stops us first, the history is incomplete:
+    # "high" found in what we read still stands, but "normal" must
+    # be reported as unknown, never guessed.
+    per_page, max_pages = 100, 10
+    picked, covered = [], False
+    for page in range(1, max_pages + 1):
+        try:
+            releases, _h = _http_json(
+                "https://api.github.com/repos/%s/releases"
+                "?per_page=%d&page=%d" % (gh, per_page, page),
+                timeout=15, headers={"Accept": "application/vnd.github+json"})
+        except Exception as e:
+            if page == 1:
+                return {"priority": "unknown",
+                        "priority_detail": "release notes fetch failed (%s)"
+                                           % type(e).__name__}
+            break
+        if not isinstance(releases, list) or not releases:
+            covered = page > 1 and isinstance(releases, list)
+            break
+        for r in releases:
+            if not isinstance(r, dict):
                 continue
-            if cur is None and v != tgt:
+            v = _tag_version(r.get("tag_name"))
+            if v is None:
                 continue
-        picked.append(r)
-        if tgt is None:
-            break          # latest-tracking image: newest release only
+            if cur is not None and tgt is not None and v <= cur:
+                covered = True
+            if r.get("draft") or r.get("prerelease"):
+                continue
+            if tgt is not None:
+                if cur is not None and not (cur < v <= tgt):
+                    continue
+                if cur is None and v != tgt:
+                    continue
+            picked.append(r)
+            if tgt is None:
+                covered = True   # latest-tracking: newest release only
+                break
+            if cur is None:
+                covered = True   # the target release itself
+                break
+        if covered or len(releases) < per_page:
+            covered = covered or len(releases) < per_page
+            break
+    incomplete = not covered
     if not picked:
         return {"priority": "unknown",
                 "priority_detail": "no matching release notes found"}
@@ -554,10 +618,12 @@ def _release_priority(repo, current_tag, target_tag):
     else:
         out["model_status"] = "ok"
         out["model_summary"] = mv["summary"]
-        out["model_evidence"] = mv["evidence"] or None
+        out["model_evidence"] = mv.get("evidence") or None
         if mv["severe"] and out["priority"] != "high":
             out["priority"] = "high"
             out["model_upgraded"] = True
+    if incomplete and out["priority"] != "high":
+        out["priority"] = "unknown"
     url = picked[0].get("html_url") or ""
     out["release_url"] = url if url.startswith("https://github.com/") else None
     out["release_tag"] = picked[0].get("tag_name")
@@ -570,7 +636,10 @@ def _release_priority(repo, current_tag, target_tag):
     if out["priority"] == "high" and not bits:
         bits.append("security release")
     detail = ", ".join(bits) or "no security signals in notes"
-    if out.get("model_upgraded"):
+    if incomplete and out["priority"] == "unknown":
+        detail = ("release-notes history incomplete (too many releases "
+                  "or a fetch failed); priority cannot be confirmed")
+    elif out.get("model_upgraded"):
         detail = "model-upgraded: severe issue in notes, no advisory ID"
     elif out.get("model_status") == "unavailable":
         detail += " (model check unavailable)"
@@ -749,13 +818,16 @@ def _collect():
              "advisory_count": c["update"].get("advisory_count"),
              "max_cvss": c["update"].get("max_cvss"),
              "detail": c["update"].get("priority_detail"),
+             "model_summary": c["update"].get("model_summary"),
+             # Legacy alias: older consumers read "summary".
              "summary": c["update"].get("model_summary"),
              "evidence": c["update"].get("model_evidence"),
              "model_upgraded": c["update"].get("model_upgraded"),
              "model_status": c["update"].get("model_status"),
              "release_url": c["update"].get("release_url")}
             for c in containers
-            if c["update"].get("state") in ("update", "repushed")],
+            if c["update"].get("state") in ("update", "repushed")
+            and c["update"].get("priority") == "high"],
         "host": _host_rows(pkgs, apt["pending"]), "packages": pkgs,
         "suricata_rules": rules_mtime,
     }

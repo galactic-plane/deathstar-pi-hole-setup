@@ -135,6 +135,7 @@
         "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh",
         "bridge/app.py",
         "bridge/cast-volume.sh",
+        "bridge/cleanup.py",
         "bridge/eye.py",
         "bridge/eye_cleanup.py",
         "bridge/model_idle.py",

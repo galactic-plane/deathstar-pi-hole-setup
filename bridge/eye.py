@@ -262,14 +262,32 @@ def _log(msg):
 
 def _read_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        st = json.loads(STATE_FILE.read_text())
     except Exception:
         return {}
+    return st if isinstance(st, dict) else {}
 
 def _write_state(st):
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st))
-    tmp.replace(STATE_FILE)
+    # Unique tmp per process/thread: Bridge and watchdog cron share
+    # this file, and a shared tmp name lets concurrent writers
+    # clobber each other's replace.
+    tmp = STATE_FILE.with_name("%s.%d.%d.tmp" % (
+        STATE_FILE.name, os.getpid(), threading.get_ident()))
+    try:
+        tmp.write_text(json.dumps(st))
+        tmp.replace(STATE_FILE)
+    except Exception:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+def _as_float(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 def touch(kind="activity"):
     now = time.time()
@@ -288,16 +306,26 @@ def unload_vision(reason="exit"):
     return _release_florence(reason)
 
 def end_session(reason="exit"):
-    with _state_lock:
-        st = _read_state()
-        _write_state({"active": False, "ended": time.time(), "reason": reason})
+    was_active = False
+    state_ok = True
+    try:
+        with _state_lock:
+            st = _read_state()
+            was_active = bool(st.get("active"))
+            _write_state({"active": False, "ended": time.time(),
+                          "reason": reason})
+    except Exception as e:
+        # Still unload below; report ended=False so the watchdog
+        # keeps retrying until the state write lands.
+        state_ok = False
+        _log("session end state write failed (%s): %s" % (reason, e))
     unloaded = unload_vision(reason)
     # Release ONNX session too; recreated lazily on next start.
     global _sess
     with _sess_lock:
         _sess = None
-    _log("session ended (%s), was_active=%s" % (reason, bool(st.get("active"))))
-    return {"ok": True, "ended": True, "unloaded": unloaded}
+    _log("session ended (%s), was_active=%s" % (reason, was_active))
+    return {"ok": state_ok, "ended": state_ok, "unloaded": unloaded}
 
 def cleanup_idle(idle_seconds=None):
     """Watchdog: if Eye session idle too long, unload + clear. Cron-safe."""
@@ -306,16 +334,15 @@ def cleanup_idle(idle_seconds=None):
     if not st.get("active"):
         return {"ok": True, "action": "none", "reason": "no active session"}
     now = time.time()
-    last = st.get("last_activity") or st.get("started") or 0
+    last = _as_float(st.get("last_activity")) or _as_float(st.get("started"))
     # A describe in flight heartbeats from client; also honour busy stamp.
-    busy_until = st.get("describe_until") or 0
+    busy_until = _as_float(st.get("describe_until"))
     if now < busy_until:
         return {"ok": True, "action": "none", "reason": "describe in flight"}
     idle = now - last
     if idle < idle_seconds:
         return {"ok": True, "action": "none", "idle_s": round(idle)}
     _log("idle cleanup: %.0fs idle (limit %ss)" % (idle, idle_seconds))
-    out = None
     try:
         # Florence lives in the Bridge process; ask it (localhost auth
         # bypass) to end the session so the session memory is released.
@@ -326,10 +353,27 @@ def cleanup_idle(idle_seconds=None):
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             out = json.loads(r.read())
-        _log("idle cleanup via Bridge: %s" % out)
     except Exception as e:
-        _log("idle cleanup via Bridge failed (%s); clearing state" % e)
-        out = end_session("idle-timeout")
+        # Do NOT clear state here: end_session() in this cron process
+        # would only flip active to false, release nothing in the
+        # Bridge, and defeat every later retry -- leaking Florence
+        # if the Bridge was merely hung/restarting. Leave the session
+        # active so the next watchdog run retries; if the Bridge is
+        # truly dead its models died with it and the first run after
+        # it returns clears the stale session.
+        _log("idle cleanup via Bridge failed (%s); "
+             "leaving session active for retry" % e)
+        return {"ok": False, "action": "deferred",
+                "reason": "bridge unreachable; session left active",
+                "idle_s": round(idle)}
+    if not isinstance(out, dict) or not out.get("ok") \
+            or not out.get("ended", True):
+        _log("idle cleanup via Bridge not confirmed: %s; "
+             "leaving session active for retry" % (out,))
+        return {"ok": False, "action": "deferred",
+                "reason": "bridge did not confirm session end",
+                "idle_s": round(idle)}
+    _log("idle cleanup via Bridge: %s" % out)
     out["action"] = "cleaned"; out["idle_s"] = round(idle)
     return out
 
@@ -471,42 +515,56 @@ def describe(data_url, label, confidence):
         return {"ok": False, "busy": True,
                 "error": "Core busy examining another object \u2014 "
                          "try again in a few seconds."}
-    # Florence takes ~14 s and the busy lock serializes calls, so
-    # ~4/min is the natural ceiling; 30/min in its own bucket only
-    # stops abuse, never normal tapping.
-    ok, retry = _rate_ok("describe", limit=30)
-    if not ok:
-        _describe_lock.release()
-        return {"ok": False, "retry_after": retry,
-                "error": "Describe rate limited \u2014 retry in %ds." % retry}
-    with _state_lock:
-        st=_read_state(); st["describe_until"]=time.time()+240; _write_state(st)
+    # The lock is released in the outer finally, unconditionally:
+    # a state-write failure (stamp or clear) must never leak it, or
+    # every later describe reports busy until the Bridge restarts.
+    # The describe_until clear is still attempted before release so
+    # the next describe/watchdog never sees a stale busy stamp from
+    # a finished call.
     try:
-        t0 = time.time()
-        img, raw = _decode(data_url, max_bytes=2000000)
-        label = str(label or "object")[:60]
-        fl = _get_florence()
-        text, feats = fl.run(img, "caption")
-        text = re.sub(r"<loc_\d+>", "", text or "").strip()
-        if not text:
-            raise ValueError("empty vision response")
-        phrase = None
-        if time.time() - t0 < 60:
+        # Florence takes ~14 s and the busy lock serializes calls, so
+        # ~4/min is the natural ceiling; 30/min in its own bucket only
+        # stops abuse, never normal tapping.
+        ok, retry = _rate_ok("describe", limit=30)
+        if not ok:
+            return {"ok": False, "retry_after": retry,
+                    "error": "Describe rate limited \u2014 retry in %ds." % retry}
+        try:
+            with _state_lock:
+                st = _read_state()
+                st["describe_until"] = time.time() + 240
+                _write_state(st)
+            t0 = time.time()
+            img, raw = _decode(data_url, max_bytes=2000000)
+            label = str(label or "object")[:60]
+            fl = _get_florence()
+            text, feats = fl.run(img, "caption")
+            text = re.sub(r"<loc_\d+>", "", text or "").strip()
+            if not text:
+                raise ValueError("empty vision response")
+            phrase = None
+            if time.time() - t0 < 60:
+                try:
+                    dense, _ = fl.run(img, "dense", feats=feats)
+                    phrase = _dense_phrase(dense)
+                except Exception as e:
+                    _log("dense region caption failed: %s" % e)
+            return {"ok": True, "label": label, "confidence": confidence,
+                    "description": text, "phrase": phrase,
+                    "model": VISION_MODEL,
+                    "ms": round((time.time() - t0) * 1000)}
+        except Exception as e:
+            return {"ok": False, "error": "vision model unavailable: %s" % e,
+                    "label": str(label or "object")[:60],
+                    "fallback": "Detected as %s. The vision model could not "
+                                "examine it right now." % str(label or "object")[:60]}
+        finally:
             try:
-                dense, _ = fl.run(img, "dense", feats=feats)
-                phrase = _dense_phrase(dense)
+                with _state_lock:
+                    st = _read_state()
+                    st.pop("describe_until", None)
+                    _write_state(st)
             except Exception as e:
-                _log("dense region caption failed: %s" % e)
-        return {"ok": True, "label": label, "confidence": confidence,
-                "description": text, "phrase": phrase,
-                "model": VISION_MODEL,
-                "ms": round((time.time() - t0) * 1000)}
-    except Exception as e:
-        return {"ok": False, "error": "vision model unavailable: %s" % e,
-                "label": str(label or "object")[:60],
-                "fallback": "Detected as %s. The vision model could not "
-                            "examine it right now." % str(label or "object")[:60]}
+                _log("describe_until clear failed: %s" % e)
     finally:
-        with _state_lock:
-            st=_read_state(); st.pop("describe_until",None); _write_state(st)
         _describe_lock.release()

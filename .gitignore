@@ -100,6 +100,7 @@ bridge/*
 !bridge/README.md
 !bridge/app.py
 !bridge/cast-volume.sh
+!bridge/cleanup.py
 !bridge/eye.py
 !bridge/eye_cleanup.py
 !bridge/index.html
