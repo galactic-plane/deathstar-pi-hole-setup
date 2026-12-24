@@ -91,3 +91,17 @@ etc-dnsmasq.d/
 
 # Vader/Copilot communication folder (local only)
 vader/
+
+# Death Star Bridge (bridge/): only the reviewed source is tracked. Everything else in the Pi's
+# ~/network-dashboard stays on the Pi: passkey and session files, the backdoor token, CA and server
+# keys and certificates, API keys and passwords, caches, activity state, logs, MP3s, the model
+# assets (eye-assets/) and .bak files
+bridge/*
+!bridge/README.md
+!bridge/eye.py
+!bridge/eye_cleanup.py
+!bridge/index.html
+!bridge/model_idle.py
+!bridge/reactor.py
+!bridge/restart.sh
+!bridge/versions_tab.py

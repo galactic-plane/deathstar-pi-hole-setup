@@ -66,6 +66,12 @@ source <(cut_fn restore_rpi_connect)
 source <(cut_fn remove_suricata_cron_jobs)
 # shellcheck disable=SC1090
 source <(cut_fn remove_monitoring_stack)
+# What a removal records as unfinished
+REMOVAL_INCOMPLETE=()
+for fn in mark_incomplete category_incomplete print_incomplete project_leftovers remove_cleanup_file; do
+    # shellcheck disable=SC1090
+    source <(cut_fn "${fn}")
+done
 # The writers of the two cron jobs: the removal is tested on exactly what setup.sh and update.sh install
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
@@ -442,17 +448,23 @@ pi_layout() {
 # full_removal: a plan with every item enabled, executed. The backups are found wherever the code looks for them.
 # CLOBBER makes the edit of cmdline.txt destroy it; FAIL_SUDO is a pattern of sudo commands that fail;
 # PARTIAL_TEE is one for the tee calls that write all but their last line and then fail;
-# REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout
+# REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout.
+# LEFT_CONTAINERS_OF and LEFT_VOLUMES_OF name a compose project that keeps one; DOCKER_DOWN makes Docker
+# unreachable; DOCKER_FAIL is a pattern of docker commands that fail; CRON_UNREADABLE makes crontab -l fail;
+# KEEP_PATH is a pattern of paths rm cannot remove; NO_ANSIBLE and NO_MONITORING leave them out;
+# DPKG_EXTRA names one more installed package; STATE_IN_HOME puts setup's state file where cleanup removes it
 full_removal() {
     local home="${T_TMP}/rm-home"
     rm -rf "${home}"
     mkdir -p "${home}/pi-hole" "${home}/internet-monitoring" "${home}/internet-pi" "${home}/.ansible"
     : >"${home}/pi-hole/docker-compose.yml"
+    [[ -z "${NO_MONITORING:-}" ]] || rmdir "${home}/internet-monitoring"
     : >"${CALLS}"
     (
         cd "${T_TMP}/rm-cwd" || exit 1
         export HOME="${home}" DS_CONFIG_DIR="${home}" DS_INTERNET_PI_DIR="${home}/internet-pi" DS_STATE_FILE="${home}/state"
         export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}"
+        [[ -z "${STATE_IN_HOME:-}" ]] || export DS_STATE_FILE="${home}/.deathstar_setup_state"
         if [[ -n "${PREV_TARGET-multi-user.target}" ]]; then
             printf 'PI5_PREV_TARGET=%s\n' "${PREV_TARGET-multi-user.target}" >"${DS_STATE_FILE}"
         fi
@@ -480,15 +492,47 @@ full_removal() {
                 "$@"
             fi
         }
-        docker() { echo "docker $*" >>"${CALLS}"; }
+        docker() {
+            echo "docker $*" >>"${CALLS}"
+            if [[ -n "${DOCKER_DOWN:-}" && ( "$1" == "ps" || "$1" == "volume" ) ]]; then
+                return 1
+            fi
+            # shellcheck disable=SC2053  # DOCKER_FAIL is a pattern
+            if [[ -n "${DOCKER_FAIL:-}" && "$*" == ${DOCKER_FAIL} ]]; then
+                return 1
+            fi
+            case "$*" in
+                "ps -a --filter label=com.docker.compose.project=${LEFT_CONTAINERS_OF:-none} "*) echo "leftover-1" ;;
+                "volume ls -q --filter label=com.docker.compose.project=${LEFT_VOLUMES_OF:-none}") echo "leftover_data" ;;
+                *) ;;
+            esac
+        }
+        rm() {
+            # shellcheck disable=SC2053  # KEEP_PATH is a pattern
+            if [[ -n "${KEEP_PATH:-}" && "${*: -1}" == ${KEEP_PATH} ]]; then
+                return 1
+            fi
+            command rm "$@"
+        }
         systemctl() { echo "systemctl $*" >>"${CALLS}"; }
-        crontab() { echo "no crontab for user" >&2; return 1; }
+        crontab() {
+            if [[ -n "${CRON_UNREADABLE:-}" ]]; then
+                echo "crontab: you (user) are not allowed to use this program" >&2
+            else
+                echo "no crontab for user" >&2
+            fi
+            return 1
+        }
         pip3() { echo "pip3 $*" >>"${CALLS}"; }
-        dpkg() { printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite; }
+        dpkg() {
+            printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite
+            [[ -z "${DPKG_EXTRA:-}" ]] || printf 'ii  %s  1.0  arm64  test\n' "${DPKG_EXTRA}"
+        }
         groups() { echo "user sudo docker"; }
         hostname() { echo "deathstar-core"; }
         sleep() { :; }
         ansible() { :; }
+        [[ -z "${NO_ANSIBLE:-}" ]] || unset -f ansible
         compgen() {
             [[ -n "${REAL_BOOT_SEARCH:-}" || "$*" != *".txt.backup."* ]] || return 0
             builtin compgen "$@"
@@ -826,4 +870,125 @@ REAL_BOOT_SEARCH=1 full_removal
 t_eq "a replaced list keeps the earlier names and adds the new one" \
     "$(sort -u "${BOOT}/cmdline.txt.restored-backups")" \
     "$(printf 'cmdline.txt.backup.%s\n' 20251201 20260101 20260201 20260301)"
+
+#===============================================================================
+t_section "exit 0 only when everything selected was removed or restored"
+#===============================================================================
+# incomplete <what> <line the output must have>: the last full_removal (RUN_MAIN) says so and exits 1
+incomplete() {
+    local out
+    out="$(<"${T_TMP}/removal.out")"
+    t_eq "$1: the script exits 1" "${REMOVAL_RC}" 1
+    t_has "$1: it says what is left" "${out}" "$2"
+    t_has "$1: the last message says it is incomplete" "${out}" "Death Star Pi removal is INCOMPLETE"
+    t_lacks "$1: it does not claim success" "${out}" "executed successfully"
+}
+
+pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 full_removal
+t_eq "a complete removal exits 0" "${REMOVAL_RC}" 0
+t_has "and says so" "$(<"${T_TMP}/removal.out")" "removal plan executed successfully"
+t_not "and removes the setup state file" test -e "${T_TMP}/rm-home/.deathstar_setup_state"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_CONTAINERS_OF=pi-hole full_removal
+incomplete "a Pi-hole container left" "Pi-hole: containers leftover-1 still there"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_VOLUMES_OF=starlink-exporter full_removal
+incomplete "a volume of a stack with no directory left" "Starlink Monitoring: volumes leftover_data still there"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_CONTAINERS_OF=internet-monitoring full_removal
+incomplete "a monitoring container left" "Internet Monitoring: containers leftover-1 still there"
+t_has "the summary names it too" "$(<"${T_TMP}/removal.out")" "These monitoring containers are still there: leftover-1"
+
+pi_layout plain
+RUN_MAIN=1 DOCKER_DOWN=1 full_removal
+incomplete "Docker unreachable" "Pi-hole: Docker is not reachable"
+
+pi_layout plain
+RUN_MAIN=1 KEEP_PATH='*/pi-hole' full_removal
+incomplete "a service directory that stays" "rm-home/pi-hole is still there"
+
+pi_layout plain
+RUN_MAIN=1 KEEP_PATH='*/internet-pi' full_removal
+incomplete "internet-pi that stays" "Internet-pi repository:"
+
+pi_layout plain
+RUN_MAIN=1 CRON_UNREADABLE=1 full_removal
+incomplete "an unreadable crontab" "Suricata cron jobs: the crontab could not be read"
+
+pi_layout plain
+RUN_MAIN=1 CRON_UNREADABLE=1 NO_MONITORING=1 full_removal
+incomplete "cron jobs of an earlier run, directory already gone" "Suricata cron jobs: the crontab could not be read"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='cp *config.txt.backup.20251201 *' full_removal
+incomplete "a boot file copy that fails" "config.txt was not restored"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='tee *config.txt.restored-backups*' REAL_BOOT_SEARCH=1 full_removal
+incomplete "used copies that cannot be recorded" "the used copies of config.txt could not be recorded"
+
+pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 FAIL_SUDO='systemctl set-default *' full_removal
+incomplete "a boot target that stays" "the boot target was not restored to multi-user.target"
+t_ok "the state file that holds the old target is kept" test -f "${T_TMP}/rm-home/.deathstar_setup_state"
+
+pi_layout plain
+rm -f "${BOOT}/config.txt.backup.20251201"
+RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+incomplete "a boot file without a copy keeps setup's setting" "config.txt has no pre-setup copy and still holds gpu_mem=16"
+RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+t_eq "the next run takes it out and exits 0" "${REMOVAL_RC}" 0
+t_eq "config.txt no longer holds it" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
+
+pi_layout encrypted
+CLOBBER=yes
+full_removal
+CLOBBER=""
+t_has "a cmdline.txt put back because it lost root= is listed as incomplete" "$(<"${T_TMP}/removal.out")" \
+    "Pi 5: cmdline.txt lost its root= setting while setup's settings were taken out"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='hostnamectl *' full_removal
+incomplete "a hostname that stays" "Hostname: still deathstar-core"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='sed -i s/deathstar-core/*' full_removal
+incomplete "/etc/hosts that cannot be edited" "so the hostname was not changed"
+t_not "the hostname is not changed, so a later run retries both" grep -q '^sudo hostnamectl' "${CALLS}"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt remove -y vim' full_removal
+incomplete "a package that stays" "Package vim: apt could not remove it"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt-get purge *' full_removal
+incomplete "a Docker purge that fails" "Docker: apt-get could not purge its packages"
+
+pi_layout plain
+RUN_MAIN=1 DPKG_EXTRA=docker.io full_removal
+incomplete "a distribution Docker package" "Docker: a Docker package is still installed"
+
+pi_layout plain
+RUN_MAIN=1 DOCKER_FAIL='image prune *' full_removal
+incomplete "a prune that fails" "Docker cleanup: a prune failed"
+
+pi_layout plain
+RUN_MAIN=1 NO_ANSIBLE=1 full_removal
+incomplete "Ansible files with no ansible command" "rm-home/.ansible is still there"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='gpasswd *' full_removal
+incomplete "a docker group membership that stays" "Docker group:"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt remove -y rpi-connect-lite' full_removal
+incomplete "Raspberry Pi Connect that stays" "rpi-connect-lite could not be removed"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='reboot' full_removal
+incomplete "a reboot that fails" "Reboot: sudo reboot failed"
 t_finish

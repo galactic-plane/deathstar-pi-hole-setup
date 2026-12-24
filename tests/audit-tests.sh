@@ -36,7 +36,7 @@ export FAKE_STATE="${T_TMP}/state"
 export HOME="${T_TMP}/home"
 export DS_AUDIT_ROOT="${T_TMP}/root"
 t_fake_commands sudo systemctl sshd dpkg-query pgrep ps vcgencmd smartctl nvme rpi-eeprom-update systemd-analyze docker ufw \
-    "${UNLOCK_FAKES[@]}"
+    crontab "${UNLOCK_FAKES[@]}"
 
 # shellcheck disable=SC1091
 source "${T_PI}/pi-audit.sh"
@@ -1183,6 +1183,37 @@ t_lacks "no ps: no claim about copies" "${OUT}" "Bridge process"
 t_lacks "and no copies counted" "${OUT}" "copies of the Bridge"
 t_lacks "and no warning about the process" "${OUT}" "no Python process"
 rm -rf "${DS_AUDIT_ROOT}/proc"
+
+#===============================================================================
+t_section "the Bridge: its port in a UFW port list"
+#===============================================================================
+bridge_reset
+HIDDEN="openssl"
+bridge_ps " 1234 python3         /usr/bin/python3 ${BRIDGE_APP}"
+# bridge_rule <rule line of ufw status>
+bridge_rule() {
+    ufw_status "$1"
+    run check_bridge
+}
+for rule in "8443/tcp                   ALLOW       Anywhere" \
+    "8443,8080/tcp              ALLOW       Anywhere" \
+    "8080,8443/tcp              ALLOW       192.0.2.0/24" \
+    "8443,8080/tcp (v6)         ALLOW       Anywhere (v6)" \
+    "8000:9000/tcp              ALLOW       Anywhere" \
+    "22,8443/tcp on tailscale0  LIMIT IN    Anywhere" \
+    "8443                       ALLOW       Anywhere"; do
+    bridge_rule "${rule}"
+    t_has "allowed: ${rule%% *}" "${OUT}" "[PASS] UFW allows the Bridge port 8443"
+done
+for rule in "8080,18443/tcp             ALLOW       Anywhere" \
+    "8443/udp                   ALLOW       Anywhere" \
+    "8443,8080/udp              ALLOW       Anywhere" \
+    "8080,8444/tcp              ALLOW       Anywhere" \
+    "8443,8080/tcp              DENY        Anywhere" \
+    "8443,8080/tcp              ALLOW OUT   Anywhere"; do
+    bridge_rule "${rule}"
+    t_has "not allowed: ${rule}" "${OUT}" "[WARN] UFW is active but has no allow rule for the Bridge port 8443"
+done
 eval "${BRIDGE_FNS}"
 
 #===============================================================================
@@ -1209,6 +1240,136 @@ put "${DS_AUDIT_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf" "X11Forwarding no
     check_ssh_x11
 ) >"${T_TMP}/out" 2>&1
 t_has "50-cloud.conf is read first, so its yes wins" "$(<"${T_TMP}/out")" "[WARN] SSH X11 forwarding is on"
+
+#===============================================================================
+t_section "local AI, Tor and the network scan"
+#===============================================================================
+OPTIONAL_FNS=$(declare -f listen_addrs http_body)
+listen_addrs() { cat "${FAKE_STATE}/ss.$1" 2>/dev/null || true; }
+http_body() { cat "${FAKE_STATE}/body" 2>/dev/null || true; }
+# Built here, so that no real-looking tailnet address is written into the repository
+TS4="100.$((64)).0.7"
+TS6="[fd7a:115c:a1e$((0))::7]"
+optional_checks() {
+    check_local_ai
+    check_tor
+    check_netscan
+}
+
+reset
+BRIDGE_DIR="${HOME}/network-dashboard"
+NETSCAN_DIR="${HOME}/netscan"
+run optional_checks
+for part in "Ollama" "The Bridge's Reactor Core tab" "The Bridge's Eye tab" "The Eye's model files" \
+    "A local-AI Bridge tab to watch, or its idle watchdog," "Tor" "The nightly network scan"; do
+    t_has "absent by choice: ${part}" "${OUT}" "[INFO] ${part} not found - optional, so its absence is not a problem"
+done
+counts "nothing optional installed" 0 0 0
+
+# optional_live: the layer as the live Pi runs it
+optional_live() {
+    local file
+    reset
+    state enabled.ollama.service enabled
+    state active.ollama.service active
+    state ss.11434 "127.0.0.1:11434"
+    state body '{"models":[{"name":"qwen3:4b-instruct-2507-q4_K_M","model":"qwen3:4b-instruct-2507-q4_K_M"}]}'
+    put "${BRIDGE_DIR}/index.html" '<button data-tab="reactor">R</button><button data-tab="eye">E</button>'
+    put "${BRIDGE_DIR}/reactor.py" "# reactor"
+    put "${BRIDGE_DIR}/eye.py" "# eye"
+    while IFS= read -r file; do
+        put "${BRIDGE_DIR}/${file}" "model"
+    done <<<"${EYE_ASSETS}"
+    state crontab "* * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py >>${BRIDGE_DIR}/eye-cleanup.log 2>&1
+0 3 * * * ${NETSCAN_DIR}/nightly-scan.sh"
+    state enabled.tor.service enabled
+    state active.tor.service active
+    state active.tor@default.service active
+    state ss.9050 "127.0.0.1:9050
+[::1]:9050
+${TS4}:9050
+${TS6}:9050"
+    put "${DS_AUDIT_ROOT}/etc/tor/torrc" "SocksPort 127.0.0.1:9050
+#ORPort 9001
+ORPort 0"
+    put "${NETSCAN_DIR}/scans/scan-20260101.xml" "<nmaprun/>"
+}
+
+optional_live
+run optional_checks
+t_lacks "the live layer: no warning" "${OUT}" "[WARN]"
+t_lacks "the live layer: no failure" "${OUT}" "[FAIL]"
+counts "the live layer" 12 0 0
+
+optional_live
+state ss.11434 "0.0.0.0:11434"
+run check_local_ai
+t_has "Ollama beyond localhost fails" "${OUT}" "[FAIL] Ollama is reachable beyond localhost (0.0.0.0:11434)"
+optional_live
+state body '{"models":[{"name":"other:latest"}]}'
+run check_local_ai
+t_has "a missing model warns" "${OUT}" "[WARN] Ollama does not have the model qwen3:4b-instruct-2507-q4_K_M"
+optional_live
+state active.ollama.service inactive
+state ss.11434 ""
+run check_local_ai
+t_has "a stopped Ollama warns" "${OUT}" "[WARN] ollama.service is inactive and enabled"
+t_has "and its bind is not claimed" "${OUT}" "[WARN] Nothing listens on port 11434"
+optional_live
+rm -f "${FAKE_STATE}/enabled.ollama.service" "${FAKE_STATE}/ss.11434"
+run check_local_ai
+t_has "Reactor Core without Ollama warns" "${OUT}" "[WARN] The Bridge has Reactor Core, but Ollama is not installed"
+
+optional_live
+rm -f "${BRIDGE_DIR}/eye-assets/florence2-base/tokenizer.json"
+run check_local_ai
+t_has "a missing Eye model file is named" "${OUT}" "[WARN] The Eye's model files are incomplete, missing: eye-assets/florence2-base/tokenizer.json"
+optional_live
+rm -f "${BRIDGE_DIR}/eye.py"
+run check_local_ai
+t_has "a tab without its module warns" "${OUT}" "[WARN] The Bridge's page has the Eye tab, but eye.py is missing"
+
+optional_live
+state crontab "# * * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py"
+run check_local_ai
+t_has "a commented-out watchdog does not count" "${OUT}" "[WARN] No idle watchdog cron job (eye_cleanup.py)"
+: >"${FAKE_STATE}/crontab.readfail"
+run check_local_ai
+t_has "an unreadable crontab is only noted" "${OUT}" "[INFO] Could not read the crontab, so the idle watchdog was not checked"
+t_lacks "and not warned about" "${OUT}" "No idle watchdog"
+
+for addr in "0.0.0.0:9050" "192.0.2.10:9050" "[::]:9050" "*:9050"; do
+    optional_live
+    state ss.9050 "127.0.0.1:9050
+${addr}"
+    run check_tor
+    t_has "Tor on ${addr} fails" "${OUT}" "[FAIL] Tor's SOCKS port 9050 is reachable beyond localhost and the tailnet: ${addr}"
+done
+for line in "ORPort 9001" "  dirport 9030" "ExitRelay 1"; do
+    optional_live
+    put "${DS_AUDIT_ROOT}/etc/tor/torrc" "${line}"
+    run check_tor
+    t_has "a relay line fails: ${line}" "${OUT}" "[FAIL] Tor is configured as a relay"
+done
+optional_live
+state active.tor.service inactive
+state active.tor@default.service inactive
+state ss.9050 ""
+run check_tor
+t_has "a stopped Tor warns" "${OUT}" "[WARN] Tor is installed but not running"
+t_has "and its bind is not claimed" "${OUT}" "[WARN] Nothing listens on Tor's SOCKS port 9050"
+
+optional_live
+touch -d "5 days ago" "${NETSCAN_DIR}/scans/scan-20260101.xml"
+run check_netscan
+t_has "an old scan warns" "${OUT}" "[WARN] The last network scan is 5 days old"
+optional_live
+rm -f "${NETSCAN_DIR}"/scans/*
+state crontab "17 3 * * * /usr/bin/something"
+run check_netscan
+t_has "an unscheduled scan warns" "${OUT}" "[WARN] No cron job runs netscan/nightly-scan.sh"
+t_has "and no results warn" "${OUT}" "[WARN] No scan results in ${NETSCAN_DIR}/scans"
+eval "${OPTIONAL_FNS}"
 
 #===============================================================================
 t_section "disk encryption: an encrypted root as it should be"

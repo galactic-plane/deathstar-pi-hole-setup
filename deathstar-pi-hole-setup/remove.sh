@@ -257,8 +257,10 @@ FING_CONTAINER="FingAgent"
 MONITORING_PROJECT="internet-monitoring"
 # Set by remove_monitoring_stack: removed, incomplete or unchecked
 MONITORING_REMOVAL_RESULT=""
-# Set by remove_pi5_optimizations when a list of used boot copies cannot be read: the run then exits 1
-PI5_REMOVAL_INCOMPLETE=false
+# Exit contract: 0 only when everything selected was removed or restored. Whatever was not is listed
+# here as "category|what", and the run then exits 1. Categories: services, infrastructure, system,
+# packages, cleanup and reboot
+REMOVAL_INCOMPLETE=()
 
 # Hardware detection (with better error handling)
 if [[ -f /proc/device-tree/model ]]; then
@@ -289,6 +291,66 @@ print_warning() {
 
 print_error() {
     rich_status "$1" "error"
+}
+
+mark_incomplete() {
+    REMOVAL_INCOMPLETE+=("$1|$2")
+}
+
+category_incomplete() {
+    local entry
+    for entry in "${REMOVAL_INCOMPLETE[@]}"; do
+        [[ "${entry}" != "$1|"* ]] || return 0
+    done
+    return 1
+}
+
+print_incomplete() {
+    local entry
+    echo -e "${YELLOW}⚠️  Not removed or restored:${NC}"
+    for entry in "${REMOVAL_INCOMPLETE[@]}"; do
+        echo "     • ${entry#*|}"
+    done
+}
+
+# The containers and volumes of compose project $1 that are still there, one line per kind.
+# Returns 2 when Docker is installed but cannot be asked
+project_leftovers() {
+    local containers volumes
+    command -v docker >/dev/null 2>&1 || return 0
+    containers=$(docker ps -a --filter "label=com.docker.compose.project=$1" --format '{{.Names}}' 2>/dev/null) || return 2
+    volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$1" 2>/dev/null) || return 2
+    [[ -z "${containers}" ]] || echo "containers ${containers//$'\n'/ }"
+    [[ -z "${volumes}" ]] || echo "volumes ${volumes//$'\n'/ }"
+    return 0
+}
+
+# Run after every removal step, so that a removal of Docker itself counts: what the plan selected for
+# removal must really be gone, whether or not this run found its directory
+verify_removals() {
+    local config_file="$1" i dir left rc
+    local -a children=(pi_hole internet_monitoring shelly_monitoring starlink_monitoring airgradient_monitoring)
+    local -a stacks=(pi-hole internet-monitoring shelly-plug-prometheus starlink-exporter airgradient-prometheus)
+    local -a names=("Pi-hole" "Internet Monitoring" "Shelly Plug Monitoring" "Starlink Monitoring" "AirGradient Monitoring")
+    for i in "${!children[@]}"; do
+        service_removal_enabled "${config_file}" "${children[i]}" || continue
+        dir="${CONFIG_DIR}/${stacks[i]}"
+        if [[ -e "${dir}" || -L "${dir}" ]]; then
+            mark_incomplete services "${names[i]}: ${dir} is still there"
+        fi
+        rc=0
+        left=$(project_leftovers "${stacks[i]}") || rc=$?
+        if [[ ${rc} -ne 0 ]]; then
+            mark_incomplete services "${names[i]}: Docker is not reachable, so its containers and volumes could not be checked"
+        elif [[ -n "${left}" ]]; then
+            mark_incomplete services "${names[i]}: ${left//$'\n'/ and } still there (docker rm -f, docker volume rm)"
+        fi
+    done
+    if { is_removal_enabled "${config_file}" ".infrastructure" ||
+        is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo"; } &&
+        [[ -e "${INTERNET_PI_DIR}" || -L "${INTERNET_PI_DIR}" ]]; then
+        mark_incomplete infrastructure "Internet-pi repository: ${INTERNET_PI_DIR} is still there"
+    fi
 }
 
 # Function to check if directory exists
@@ -911,7 +973,12 @@ execute_removal_plan() {
         fi
         
         if is_removal_enabled "${config_file}" ".services" || is_removal_enabled "${config_file}" ".services.children.internet_monitoring"; then
-            [[ "${MONITORING_INSTALLED}" == "true" ]] && remove_monitoring_stack
+            if [[ "${MONITORING_INSTALLED}" == "true" ]]; then
+                remove_monitoring_stack
+            else
+                # Cron jobs an earlier, unfinished removal left behind
+                remove_suricata_cron_jobs "${CONFIG_DIR}/${MONITORING_PROJECT}"
+            fi
         fi
         
         if is_removal_enabled "${config_file}" ".services" || is_removal_enabled "${config_file}" ".services.children.shelly_monitoring"; then
@@ -936,16 +1003,23 @@ execute_removal_plan() {
         if is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo"; then
             if [[ "${INTERNET_PI_INSTALLED}" == "true" ]]; then
                 print_status "🗑️ Removing internet-pi repository..."
-                rm -rf "${INTERNET_PI_DIR}"
-                print_success "✅ Removed internet-pi repository"
+                if rm -rf "${INTERNET_PI_DIR}"; then
+                    print_success "✅ Removed internet-pi repository"
+                else
+                    print_warning "⚠️ Could not remove the internet-pi repository"
+                fi
             fi
         fi
         
         # Docker cleanup
         if is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.cleanup_resources"; then
-# shellcheck disable=SC2312
-            if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
-                cleanup_docker
+            if command -v docker >/dev/null 2>&1; then
+                if docker ps >/dev/null 2>&1; then
+                    cleanup_docker
+                elif ! is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely"; then
+                    print_warning "⚠️ Docker is not reachable - unused Docker resources were not cleaned up"
+                    mark_incomplete infrastructure "Docker cleanup: Docker is not reachable"
+                fi
             fi
         fi
         
@@ -1002,6 +1076,8 @@ execute_removal_plan() {
         echo
         perform_final_cleanup
     fi
+
+    verify_removals "${config_file}"
 }
 
 # Helper functions to check if categories have any removals
@@ -1045,30 +1121,43 @@ unlock_safe_autoremove() {
 remove_docker_non_interactive() {
     if command -v docker >/dev/null 2>&1; then
         print_status "🗑️ Removing Docker completely..."
+        local before=${#REMOVAL_INCOMPLETE[@]} dir packages
         
         # Stop Docker service
         sudo systemctl stop docker
         sudo systemctl disable docker
         
         # Remove Docker packages
-        sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ||
+            mark_incomplete infrastructure "Docker: apt-get could not purge its packages"
         unlock_safe_autoremove sudo apt-get autoremove -y
         
         # Remove Docker directories
-        sudo rm -rf /var/lib/docker
-        sudo rm -rf /var/lib/containerd
-        sudo rm -rf /etc/docker
-        
-        print_success "✅ Docker completely removed"
+        for dir in /var/lib/docker /var/lib/containerd /etc/docker; do
+            sudo rm -rf "${dir}" || mark_incomplete infrastructure "Docker: ${dir} could not be removed"
+        done
+
+        # A distribution package (docker.io) is not among the names purged above
+        packages=$(dpkg -l 2>/dev/null) || packages=""
+        if grep -qE '^ii[[:space:]]+(docker\.io|docker-ce|containerd\.io)(:[a-z0-9]+)?[[:space:]]' <<<"${packages}"; then
+            mark_incomplete infrastructure "Docker: a Docker package is still installed (dpkg -l 'docker*' 'containerd*')"
+        fi
+
+        if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
+            print_success "✅ Docker completely removed"
+        else
+            print_warning "⚠️ Docker was not completely removed"
+        fi
     fi
 }
 
 remove_ansible_non_interactive() {
+    local venv_dir="${HOME}/.local/venv-ansible" before=${#REMOVAL_INCOMPLETE[@]} leftover packages ran=false
     if command -v ansible >/dev/null 2>&1; then
         print_status "🗑️ Removing Ansible..."
+        ran=true
         
         # Remove virtual environment first (new installation method)
-        local venv_dir="${HOME}/.local/venv-ansible"
         if [[ -d "${venv_dir}" ]]; then
             print_status "🐍 Removing Ansible virtual environment..."
             rm -rf "${venv_dir}"
@@ -1076,18 +1165,37 @@ remove_ansible_non_interactive() {
         fi
         
         # Remove symlinks
-        sudo rm -f /usr/local/bin/ansible /usr/local/bin/ansible-playbook /usr/local/bin/ansible-galaxy 2>/dev/null || true
+        sudo rm -f /usr/local/bin/ansible /usr/local/bin/ansible-playbook /usr/local/bin/ansible-galaxy 2>/dev/null ||
+            mark_incomplete infrastructure "Ansible: its links in /usr/local/bin could not be removed"
         
         # Remove Ansible collections
         [[ -d "${HOME}/.ansible" ]] && rm -rf "${HOME}/.ansible"
         
         # Remove pip installations
-        pip3 uninstall -y ansible ansible-core 2>/dev/null || pip3 uninstall --break-system-packages -y ansible ansible-core 2>/dev/null || true
+        if command -v pip3 >/dev/null 2>&1 &&
+            ! pip3 uninstall -y ansible ansible-core 2>/dev/null &&
+            ! pip3 uninstall --break-system-packages -y ansible ansible-core 2>/dev/null; then
+            mark_incomplete infrastructure "Ansible: pip3 could not uninstall it"
+        fi
         
         # Remove system packages
         sudo apt remove -y ansible ansible-core python3-resolvelib 2>/dev/null || true
         unlock_safe_autoremove sudo apt autoremove -y 2>/dev/null || true
-        
+        packages=$(dpkg -l 2>/dev/null) || packages=""
+        if grep -qE '^ii[[:space:]]+ansible(-core)?(:[a-z0-9]+)?[[:space:]]' <<<"${packages}"; then
+            mark_incomplete infrastructure "Ansible: its system package is still installed (sudo apt remove ansible ansible-core)"
+        fi
+    fi
+
+    for leftover in "${venv_dir}" "${HOME}/.ansible"; do
+        if [[ -e "${leftover}" ]]; then
+            mark_incomplete infrastructure "Ansible: ${leftover} is still there (rm -rf ${leftover})"
+        fi
+    done
+
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -ne ${before} ]]; then
+        print_warning "⚠️ Ansible was not completely removed"
+    elif [[ "${ran}" == "true" ]]; then
         print_success "✅ Ansible removed"
     fi
 }
@@ -1106,33 +1214,59 @@ remove_system_packages_non_interactive() {
     fi
     
     # Remove packages that exist
+    local before=${#REMOVAL_INCOMPLETE[@]}
     for package in "${packages_to_remove[@]}"; do
         local dpkg_check
         dpkg_check=$(dpkg -l) || true
         if echo "${dpkg_check}" | grep -q "^ii.*${package}"; then
             print_status "Removing ${package}..."
-            sudo apt remove -y "${package}" 2>/dev/null || true
+            if ! sudo apt remove -y "${package}" 2>/dev/null; then
+                print_warning "⚠️ Could not remove ${package}"
+                mark_incomplete packages "Package ${package}: apt could not remove it"
+            fi
         fi
     done
     
     unlock_safe_autoremove sudo apt autoremove -y || true
-    print_success "✅ Additional packages removed"
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
+        print_success "✅ Additional packages removed"
+    else
+        print_warning "⚠️ Some additional packages were not removed"
+    fi
+}
+
+# Removes a file of the final cleanup; ($2) is printed when it was there and is gone
+remove_cleanup_file() {
+    [[ -f "$1" ]] || return 0
+    if rm -f "$1"; then
+        [[ -z "${2:-}" ]] || print_success "$2"
+    else
+        print_warning "⚠️ Could not remove $1"
+        mark_incomplete cleanup "$1 is still there"
+    fi
 }
 
 perform_final_cleanup() {
     print_status "🧹 Performing final cleanup..."
+    local before=${#REMOVAL_INCOMPLETE[@]}
     
-    # Remove Death Star setup state and config files
-    [[ -f "${HOME}/.deathstar_setup_state" ]] && rm -f "${HOME}/.deathstar_setup_state" && print_success "✅ Removed setup state file"
-    [[ -f "${HOME}/.deathstar_config" ]] && rm -f "${HOME}/.deathstar_config" && print_success "✅ Removed setup config file"
+    # Remove Death Star setup state and config files. An unfinished restore reads the state file (the
+    # boot target, Raspberry Pi Connect), so it stays for the run that finishes the removal
+    if [[ ${before} -gt 0 && -f "${HOME}/.deathstar_setup_state" ]]; then
+        print_warning "⚠️ Kept ${HOME}/.deathstar_setup_state: a later run needs it to finish this removal"
+        mark_incomplete cleanup "Setup state file: kept for the run that finishes the removal"
+    else
+        remove_cleanup_file "${HOME}/.deathstar_setup_state" "✅ Removed setup state file"
+    fi
+    remove_cleanup_file "${HOME}/.deathstar_config" "✅ Removed setup config file"
     
     # Remove temporary installation files
-    [[ -f "get-docker.sh" ]] && rm -f get-docker.sh && print_success "✅ Removed Docker installation script"
-    [[ -f "${HOME}/get-docker.sh" ]] && rm -f "${HOME}/get-docker.sh" && print_success "✅ Removed Docker installation script from home"
+    remove_cleanup_file "get-docker.sh" "✅ Removed Docker installation script"
+    remove_cleanup_file "${HOME}/get-docker.sh" "✅ Removed Docker installation script from home"
     
     # Remove configuration files
-    [[ -f "${INTERNET_PI_DIR}/inventory.ini" ]] && rm -f "${INTERNET_PI_DIR}/inventory.ini"
-    [[ -f "${INTERNET_PI_DIR}/config.yml" ]] && rm -f "${INTERNET_PI_DIR}/config.yml"
+    remove_cleanup_file "${INTERNET_PI_DIR}/inventory.ini"
+    remove_cleanup_file "${INTERNET_PI_DIR}/config.yml"
     
     # Keep the compose definition and credentials of any service the user chose to keep.
     local stack child i
@@ -1144,6 +1278,7 @@ perform_final_cleanup() {
             stack="${stacks[i]}"
             rm -f "${CONFIG_DIR}/${stack}/docker-compose.yml" "${CONFIG_DIR}/${stack}/.env" || {
                 print_warning "Could not remove leftover configuration from ${CONFIG_DIR}/${stack}"
+                mark_incomplete cleanup "Leftover configuration in ${CONFIG_DIR}/${stack}"
             }
         fi
     done
@@ -1154,11 +1289,20 @@ perform_final_cleanup() {
         local ls_output
         ls_output=$(ls -A "${REPO_BASE}" 2>/dev/null) || true
         if [[ -z "${ls_output}" ]]; then
-            rmdir "${REPO_BASE}" 2>/dev/null && print_success "✅ Removed empty Repo directory"
+            if rmdir "${REPO_BASE}" 2>/dev/null; then
+                print_success "✅ Removed empty Repo directory"
+            else
+                print_warning "⚠️ Could not remove the empty directory ${REPO_BASE}"
+                mark_incomplete cleanup "Empty directory ${REPO_BASE} is still there"
+            fi
         fi
     fi
     
-    print_success "✅ Final cleanup completed"
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then
+        print_success "✅ Final cleanup completed"
+    else
+        print_warning "⚠️ Final cleanup is incomplete"
+    fi
 }
 
 # The one note about the hardening: it is not undone, and the summary says so
@@ -1186,7 +1330,11 @@ show_removal_summary() {
     
     # Check what was actually removed and show appropriate messages
     if is_removal_enabled "${config_file}" ".services" || has_service_removals "${config_file}"; then
-        echo -e "  ✅ Services processed according to configuration"
+        if category_incomplete services; then
+            echo -e "  ${YELLOW}⚠️  Services processed, but parts of them were not removed (listed below)${NC}"
+        else
+            echo -e "  ✅ Services processed according to configuration"
+        fi
         ((removed_items++))
 
         case "${MONITORING_REMOVAL_RESULT}" in
@@ -1212,27 +1360,48 @@ show_removal_summary() {
     fi
     
     if is_removal_enabled "${config_file}" ".infrastructure" || has_infrastructure_removals "${config_file}"; then
-        echo -e "  ✅ Infrastructure components processed"
+        if category_incomplete infrastructure; then
+            echo -e "  ${YELLOW}⚠️  Infrastructure components processed, but parts of them were not removed${NC}"
+        else
+            echo -e "  ✅ Infrastructure components processed"
+        fi
         ((removed_items++))
     fi
     
     if is_removal_enabled "${config_file}" ".system_modifications" || has_system_modification_removals "${config_file}"; then
-        echo -e "  ✅ System modifications processed"
+        if category_incomplete system; then
+            echo -e "  ${YELLOW}⚠️  System modifications processed, but parts of them were not restored${NC}"
+        else
+            echo -e "  ✅ System modifications processed"
+        fi
         ((removed_items++))
     fi
     
     if is_removal_enabled "${config_file}" ".system_packages"; then
-        echo -e "  ✅ System packages removed"
+        if category_incomplete packages; then
+            echo -e "  ${YELLOW}⚠️  Some system packages were not removed${NC}"
+        else
+            echo -e "  ✅ System packages removed"
+        fi
         ((removed_items++))
     fi
     
     if is_removal_enabled "${config_file}" ".cleanup_files"; then
-        echo -e "  ✅ Cleanup files removed"
+        if category_incomplete cleanup; then
+            echo -e "  ${YELLOW}⚠️  Some cleanup files were not removed${NC}"
+        else
+            echo -e "  ✅ Cleanup files removed"
+        fi
         ((removed_items++))
     fi
     
     if [[ ${removed_items} -eq 0 ]]; then
         echo -e "  ${YELLOW}ℹ️  No items were processed (configuration may have all items disabled)${NC}"
+    fi
+    
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -gt 0 ]]; then
+        echo
+        print_incomplete
     fi
     
     echo
@@ -1366,7 +1535,10 @@ remove_suricata_cron_jobs() {
     local -a lines=() keep=()
 
     command -v crontab >/dev/null 2>&1 || return 0
-    errfile="$(mktemp)" || return 0
+    errfile="$(mktemp)" || {
+        mark_incomplete services "Suricata cron jobs: not checked (no temporary file)"
+        return 0
+    }
     text="$(crontab -l 2>"${errfile}")" || rc=$?
     err="$(<"${errfile}")"
     rm -f "${errfile}"
@@ -1376,6 +1548,7 @@ remove_suricata_cron_jobs() {
         if [[ "${err,,}" != *"no crontab for"* ]]; then
             print_warning "⚠️ Could not read your crontab, so the Suricata cron jobs were left in place"
             print_status "💡 Remove the lines under '${marker} ...' yourself with: crontab -e"
+            mark_incomplete services "Suricata cron jobs: the crontab could not be read (crontab -e)"
         fi
         return 0
     fi
@@ -1405,6 +1578,7 @@ remove_suricata_cron_jobs() {
     backup="${DS_BACKUP_DIR:-${HOME}/.deathstar-backups}/crontab.$(date +%Y%m%d-%H%M%S)"
     if ! mkdir -p "$(dirname "${backup}")" || ! (umask 077; printf '%s\n' "${text}" >"${backup}"); then
         print_warning "⚠️ Could not save your crontab first, so the Suricata cron jobs were left in place: crontab -e"
+        mark_incomplete services "Suricata cron jobs: the crontab could not be saved first (crontab -e)"
         return 0
     fi
     if [[ "${#keep[@]}" -eq 0 ]]; then
@@ -1413,6 +1587,7 @@ remove_suricata_cron_jobs() {
         printf '%s\n' "${keep[@]}" | crontab -
     fi || {
         print_warning "⚠️ Could not remove the Suricata cron jobs (they point into ${dir}): crontab -e"
+        mark_incomplete services "Suricata cron jobs: still in the crontab (crontab -e)"
         return 0
     }
     print_success "✅ Removed the ${removed} Suricata cron job(s) that setup added (the crontab before: ${backup})"
@@ -1445,22 +1620,28 @@ remove_monitoring_stack() {
     fi
 
     # "down" errors are not shown above, so check that nothing of the project is left
+    local rc=0 line
     if ! command -v docker >/dev/null 2>&1; then
         MONITORING_REMOVAL_RESULT="removed"
-    elif docker ps >/dev/null 2>&1; then
-        leftovers=$(docker ps -a --filter "label=com.docker.compose.project=${MONITORING_PROJECT}" --format '{{.Names}}' 2>/dev/null) || leftovers=""
-        if [[ -z "${leftovers}" ]]; then
-            MONITORING_REMOVAL_RESULT="removed"
-            print_success "✅ ${SECURITY_SERVICES_TEXT} are removed together with the monitoring stack"
-        else
-            MONITORING_REMOVAL_RESULT="incomplete"
-            leftovers="${leftovers//$'\n'/ }"
-            print_warning "⚠️ These monitoring containers are still there: ${leftovers}"
-            print_status "💡 Remove them with: docker rm -f ${leftovers}"
-        fi
-    else
+        return 0
+    fi
+    leftovers=$(project_leftovers "${MONITORING_PROJECT}") || rc=$?
+    if [[ ${rc} -ne 0 ]]; then
         MONITORING_REMOVAL_RESULT="unchecked"
         print_warning "⚠️ Docker is not reachable - could not confirm that ${SECURITY_SERVICES_TEXT} are stopped"
+    elif [[ -z "${leftovers}" ]]; then
+        MONITORING_REMOVAL_RESULT="removed"
+        print_success "✅ ${SECURITY_SERVICES_TEXT} are removed together with the monitoring stack"
+    else
+        MONITORING_REMOVAL_RESULT="incomplete"
+        while IFS= read -r line; do
+            print_warning "⚠️ These monitoring ${line%% *} are still there: ${line#* }"
+            if [[ "${line}" == containers* ]]; then
+                print_status "💡 Remove them with: docker rm -f ${line#* }"
+            else
+                print_status "💡 Remove them with: docker volume rm ${line#* }"
+            fi
+        done <<<"${leftovers}"
     fi
 
     print_status "ℹ️  Left in place: ${LEFT_IN_PLACE_TEXT}"
@@ -1481,12 +1662,14 @@ cleanup_docker() {
             print_success "✅ Cleaned up unused images, volumes and build cache"
         else
             print_warning "⚠️ Some Docker cleanup operations may have failed"
+            mark_incomplete infrastructure "Docker cleanup: a prune failed"
         fi
     # Remove all unused containers, networks, images, and build cache
     elif docker system prune -af --volumes 2>/dev/null; then
         print_success "✅ Cleaned up all unused Docker resources"
     else
         print_warning "⚠️ Some Docker cleanup operations may have failed"
+        mark_incomplete infrastructure "Docker cleanup: the prune failed"
     fi
     
     # Show remaining Docker usage
@@ -1502,12 +1685,20 @@ restore_hostname() {
     if [[ "${current_hostname}" == "${NEW_HOSTNAME}" ]]; then
         print_status "🏷️ Restoring hostname from ${NEW_HOSTNAME} to ${ORIGINAL_HOSTNAME}..."
         
-        # Change hostname back
-        sudo hostnamectl set-hostname "${ORIGINAL_HOSTNAME}"
-        
-        # Update hosts file - remove Death Star entries
+        # /etc/hosts first: if either step fails, the hostname is still ${NEW_HOSTNAME}, so a later run retries
         print_status "📝 Cleaning up /etc/hosts file..."
-        sudo sed -i "s/${NEW_HOSTNAME}/${ORIGINAL_HOSTNAME}/g" /etc/hosts 2>/dev/null || true
+        if ! sudo sed -i "s/${NEW_HOSTNAME}/${ORIGINAL_HOSTNAME}/g" /etc/hosts; then
+            print_error "Could not clean up /etc/hosts; the hostname is left as ${NEW_HOSTNAME}"
+            mark_incomplete system "Hostname: /etc/hosts still names ${NEW_HOSTNAME}, so the hostname was not changed"
+            return
+        fi
+
+        # Change hostname back
+        if ! sudo hostnamectl set-hostname "${ORIGINAL_HOSTNAME}"; then
+            print_error "Could not restore the hostname to ${ORIGINAL_HOSTNAME}"
+            mark_incomplete system "Hostname: still ${NEW_HOSTNAME}"
+            return
+        fi
         
         # Remove any Death Star specific entries that may have been added
         local pi_ip
@@ -1575,6 +1766,7 @@ retire_boot_backups() {
         ! sudo mv -f "${staged}" "${list}"; then
         [[ -z "${staged}" ]] || sudo rm -f "${staged}" || true
         print_error "Could not record the used backups of ${file##*/}; ${original} has been kept"
+        mark_incomplete system "Pi 5: the used copies of ${file##*/} could not be recorded (${original##*/} kept)"
         return 1
     fi
     if sudo rm -f "${original}"; then
@@ -1587,6 +1779,7 @@ remove_pi5_optimizations() {
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         print_status "🔧 Removing Pi 5 optimizations..."
         local boot="${DS_BOOT_DIR:-/boot/firmware}" encrypted=false name
+        local before=${#REMOVAL_INCOMPLETE[@]}
         # shellcheck disable=SC2310  # the answer is only recorded
         if ds_unlock_is_encrypted; then
             encrypted=true
@@ -1627,6 +1820,7 @@ remove_pi5_optimizations() {
                 cmdline_restored=true
             else
                 print_error "Could not restore ${original_cmdline_backup}; it has been kept"
+                mark_incomplete system "Pi 5: cmdline.txt was not restored from ${original_cmdline_backup##*/}"
             fi
         fi
         
@@ -1637,6 +1831,7 @@ remove_pi5_optimizations() {
                 config_restored=true
             else
                 print_error "Could not restore ${original_config_backup}; it has been kept"
+                mark_incomplete system "Pi 5: config.txt was not restored from ${original_config_backup##*/}"
             fi
         fi
         
@@ -1663,6 +1858,7 @@ remove_pi5_optimizations() {
                     print_success "✅ Boot target restored to: ${prev_target}"
                 else
                     print_error "Could not restore the previous boot target: ${prev_target}"
+                    mark_incomplete system "Pi 5: the boot target was not restored to ${prev_target}"
                 fi
             else
                 print_status "ℹ️  Boot target already set to: ${current_target}"
@@ -1691,8 +1887,12 @@ remove_pi5_optimizations() {
                 print_status "ℹ️  cmdline.txt was restored by an earlier removal; left as it is"
             elif grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt"; then
                 print_status "📝 Removing memory cgroups from boot configuration..."
-                sudo sed -i 's/ cgroup_memory=1 cgroup_enable=memory//g' "${boot}/cmdline.txt"
-                print_success "✅ Memory cgroups configuration removed"
+                if sudo sed -i 's/ cgroup_memory=1 cgroup_enable=memory//g' "${boot}/cmdline.txt"; then
+                    print_success "✅ Memory cgroups configuration removed"
+                else
+                    print_error "Could not edit ${boot}/cmdline.txt"
+                    mark_incomplete system "Pi 5: the memory cgroup settings are still in cmdline.txt"
+                fi
             fi
             
             # Remove GPU memory optimization (handle both old and new patterns)
@@ -1702,17 +1902,29 @@ remove_pi5_optimizations() {
                 print_status "ℹ️  config.txt was restored by an earlier removal; left as it is"
             elif grep -q "^gpu_mem=16$" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization..."
-                sudo sed -i '/^gpu_mem=16$/d' "${boot}/config.txt"
-                print_success "✅ GPU memory configuration restored to default"
+                if sudo sed -i '/^gpu_mem=16$/d' "${boot}/config.txt"; then
+                    print_success "✅ GPU memory configuration restored to default"
+                else
+                    print_error "Could not edit ${boot}/config.txt"
+                    mark_incomplete system "Pi 5: gpu_mem=16 is still in config.txt"
+                fi
                 elif grep -q "gpu_mem=16" "${boot}/config.txt"; then
                 print_status "🎮 Removing GPU memory optimization (legacy pattern)..."
-                sudo sed -i '/gpu_mem=16/d' "${boot}/config.txt"
-                print_success "✅ GPU memory configuration restored to default"
+                if sudo sed -i '/gpu_mem=16/d' "${boot}/config.txt"; then
+                    print_success "✅ GPU memory configuration restored to default"
+                else
+                    print_error "Could not edit ${boot}/config.txt"
+                    mark_incomplete system "Pi 5: gpu_mem=16 is still in config.txt"
+                fi
             fi
             # The kernel command line of an encrypted root must still name it
             if [[ "${encrypted}" == "true" && -f "${boot}/cmdline.txt" ]] && ! grep -q 'root=' "${boot}/cmdline.txt"; then
-                sudo cp "${boot}/cmdline.txt.pre-remove" "${boot}/cmdline.txt"
-                print_error "❌ cmdline.txt lost its root= setting, so the copy from before was put back"
+                if sudo cp "${boot}/cmdline.txt.pre-remove" "${boot}/cmdline.txt"; then
+                    print_error "❌ cmdline.txt lost its root= setting, so the copy from before was put back"
+                else
+                    print_error "❌ cmdline.txt lost its root= setting and the copy from before could not be put back: fix it before a reboot"
+                fi
+                mark_incomplete system "Pi 5: cmdline.txt lost its root= setting while setup's settings were taken out"
             fi
         else
             # Clean up backup files after successful restoration
@@ -1725,6 +1937,18 @@ remove_pi5_optimizations() {
             if [[ "${config_restored}" == "true" ]]; then
                 retire_boot_backups "${boot}/config.txt" "${original_config_backup}"
             fi
+
+            # With no pre-setup copy of one file, only the other was restored: the next run takes out the rest
+            if [[ -z "${original_cmdline_backup}" && "${encrypted}" != "true" && "${cmdline_unknown}" != "true" &&
+                ! -e "${boot}/cmdline.txt.restored-backups" ]] &&
+                grep -q "cgroup_memory=1 cgroup_enable=memory" "${boot}/cmdline.txt" 2>/dev/null; then
+                mark_incomplete system "Pi 5: cmdline.txt has no pre-setup copy and still holds the memory cgroup settings"
+            fi
+            if [[ -z "${original_config_backup}" && "${encrypted}" != "true" && "${config_unknown}" != "true" &&
+                ! -e "${boot}/config.txt.restored-backups" ]] &&
+                grep -q "gpu_mem=16" "${boot}/config.txt" 2>/dev/null; then
+                mark_incomplete system "Pi 5: config.txt has no pre-setup copy and still holds gpu_mem=16"
+            fi
         fi
         
         # Remove PADD alias
@@ -1733,12 +1957,18 @@ remove_pi5_optimizations() {
             # Remove PADD alias and comment
             sed -i '/# Pi-hole PADD.*alias/d' "${HOME}/.bashrc" 2>/dev/null || true
             sed -i '/alias padd=/d' "${HOME}/.bashrc" 2>/dev/null || true
-            print_success "✅ PADD alias removed"
+            if grep -q "alias padd=" "${HOME}/.bashrc" 2>/dev/null; then
+                mark_incomplete system "PADD alias: still in ${HOME}/.bashrc"
+            else
+                print_success "✅ PADD alias removed"
+            fi
         fi
         
         if [[ "${cmdline_unknown}" == "true" || "${config_unknown}" == "true" ]]; then
             print_warning "⚠️ Pi 5 removal is incomplete: fix the list of used copies named above, then run the removal again"
-            PI5_REMOVAL_INCOMPLETE=true
+            mark_incomplete system "Pi 5: a list of used boot file copies could not be read"
+        elif [[ ${#REMOVAL_INCOMPLETE[@]} -ne ${before} ]]; then
+            print_warning "⚠️ Pi 5 removal is incomplete (see above), then run the removal again"
         else
             print_success "✅ Pi 5 optimizations removed"
         fi
@@ -1771,6 +2001,7 @@ read_setup_fact() {
 # Function to restore RPI Connect configuration
 restore_rpi_connect() {
     print_status "🔄 Restoring RPI Connect configuration..."
+    local before=${#REMOVAL_INCOMPLETE[@]}
     
     # What setup recorded: whether Connect was asked for, and what was installed before.
     # "legacy" is a state file from before Connect became opt-in: it gets the old behaviour.
@@ -1801,6 +2032,7 @@ restore_rpi_connect() {
             print_success "✅ Successfully removed rpi-connect-lite package"
         else
             print_warning "⚠️  Failed to remove rpi-connect-lite package"
+            mark_incomplete system "Raspberry Pi Connect: rpi-connect-lite could not be removed"
         fi
     else
         print_status "ℹ️  rpi-connect-lite package not found"
@@ -1811,9 +2043,13 @@ restore_rpi_connect() {
     systemctl_output=$(systemctl list-unit-files) || true
     if [[ "${lite_originally_installed}" != "true" ]] && echo "${systemctl_output}" | grep -q "rpi-connect-lite\.service"; then
         print_status "🛑 Stopping and disabling rpi-connect-lite service..."
-        sudo systemctl stop rpi-connect-lite.service 2>/dev/null || true
-        sudo systemctl disable rpi-connect-lite.service 2>/dev/null || true
-        print_success "✅ rpi-connect-lite service stopped and disabled"
+        if sudo systemctl stop rpi-connect-lite.service 2>/dev/null &&
+            sudo systemctl disable rpi-connect-lite.service 2>/dev/null; then
+            print_success "✅ rpi-connect-lite service stopped and disabled"
+        else
+            print_warning "⚠️  Could not stop and disable the rpi-connect-lite service"
+            mark_incomplete system "Raspberry Pi Connect: rpi-connect-lite.service is not stopped and disabled"
+        fi
     fi
 
     # Only install standard rpi-connect if it was originally installed
@@ -1836,13 +2072,16 @@ restore_rpi_connect() {
                             print_status "ℹ️  Service will start automatically on next boot"
                         else
                             print_warning "⚠️  Failed to enable rpi-connect service"
+                            mark_incomplete system "Raspberry Pi Connect: rpi-connect.service is not enabled"
                         fi
                     fi
                 else
                     print_warning "⚠️  Failed to restore rpi-connect package"
+                    mark_incomplete system "Raspberry Pi Connect: the rpi-connect package was not restored"
                 fi
             else
                 print_warning "⚠️  Failed to update package lists"
+                mark_incomplete system "Raspberry Pi Connect: the rpi-connect package was not restored (apt update failed)"
             fi
         else
             print_status "ℹ️  rpi-connect package already installed"
@@ -1855,8 +2094,12 @@ restore_rpi_connect() {
                 is_enabled_result=$(systemctl is-enabled rpi-connect.service 2>/dev/null) || is_enabled_result=""
                 if [[ "${is_enabled_result}" != "enabled" ]]; then
                     print_status "🚀 Enabling rpi-connect service..."
-                    sudo systemctl enable rpi-connect.service 2>/dev/null || true
-                    print_success "✅ rpi-connect service enabled"
+                    if sudo systemctl enable rpi-connect.service 2>/dev/null; then
+                        print_success "✅ rpi-connect service enabled"
+                    else
+                        print_warning "⚠️  Failed to enable rpi-connect service"
+                        mark_incomplete system "Raspberry Pi Connect: rpi-connect.service is not enabled"
+                    fi
                 else
                     print_status "ℹ️  rpi-connect service already enabled"
                 fi
@@ -1869,7 +2112,11 @@ restore_rpi_connect() {
         fi
     fi
     
-    print_success "✅ RPI Connect configuration restored"
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -ne ${before} ]]; then
+        print_warning "⚠️ RPI Connect configuration is not fully restored (see above)"
+    else
+        print_success "✅ RPI Connect configuration restored"
+    fi
 }
 
 # Function to remove PADD from containers
@@ -1878,11 +2125,18 @@ remove_padd() {
     
     # Check if Pi-hole container exists and is running
 # shellcheck disable=SC2312
-    if command -v docker >/dev/null 2>&1 && docker ps -q --filter "name=pihole" | grep -q .; then
+    if command -v docker >/dev/null 2>&1 && docker ps -q --filter "name=^pihole$" 2>/dev/null | grep -q .; then
         print_status "📊 Removing PADD from Pi-hole container..."
         # PADD is typically just a script, removing it by deleting downloaded files
-        docker exec pihole bash -c "rm -f /usr/local/bin/padd.sh /root/padd.sh 2>/dev/null || true" 2>/dev/null || true
-        print_success "✅ PADD removed from Pi-hole container"
+        if docker exec pihole bash -c "rm -f /usr/local/bin/padd.sh /root/padd.sh 2>/dev/null || true" 2>/dev/null; then
+            print_success "✅ PADD removed from Pi-hole container"
+        else
+            print_warning "⚠️ Could not remove PADD from the Pi-hole container"
+            mark_incomplete system "PADD: still in the Pi-hole container"
+        fi
+    elif command -v docker >/dev/null 2>&1 && ! docker ps >/dev/null 2>&1; then
+        print_warning "⚠️ Docker is not reachable - PADD in the Pi-hole container was not checked"
+        mark_incomplete system "PADD: Docker is not reachable, so the Pi-hole container was not checked"
     fi
     
     # Remove PADD alias from bashrc if it exists (covering all Pi models)
@@ -1891,7 +2145,11 @@ remove_padd() {
         # Remove PADD alias and comment
         sed -i '/# Pi-hole PADD.*alias/d' "${HOME}/.bashrc" 2>/dev/null || true
         sed -i '/alias padd=/d' "${HOME}/.bashrc" 2>/dev/null || true
-        print_success "✅ PADD alias removed"
+        if grep -q "alias padd=" "${HOME}/.bashrc" 2>/dev/null; then
+            mark_incomplete system "PADD alias: still in ${HOME}/.bashrc"
+        else
+            print_success "✅ PADD alias removed"
+        fi
     fi
 }
 
@@ -1901,9 +2159,13 @@ remove_docker_group() {
     groups_output=$(groups "${USER}") || true
     if echo "${groups_output}" | grep -q docker; then
         print_status "🔧 Removing ${USER} from docker group..."
-        sudo gpasswd -d "${USER}" docker
-        print_success "✅ Removed ${USER} from docker group"
-        print_warning "⚠️ You may need to log out and log back in for this to take effect"
+        if sudo gpasswd -d "${USER}" docker; then
+            print_success "✅ Removed ${USER} from docker group"
+            print_warning "⚠️ You may need to log out and log back in for this to take effect"
+        else
+            print_warning "⚠️ Could not remove ${USER} from the docker group"
+            mark_incomplete system "Docker group: ${USER} is still a member (sudo gpasswd -d ${USER} docker)"
+        fi
     else
         print_status "ℹ️  User ${USER} is not in docker group"
     fi
@@ -1920,7 +2182,10 @@ finish_removal() {
 
 safe_reboot() {
     ds_unlock_update_verify || exit 1
-    sudo reboot
+    if ! sudo reboot; then
+        print_error "Could not reboot"
+        mark_incomplete reboot "Reboot: sudo reboot failed"
+    fi
 }
 
 # Main removal function
@@ -2095,10 +2360,18 @@ main() {
     
     # Success message
     echo
-    print_success "🎉 Death Star Pi Removal Plan Executed!"
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -eq 0 ]]; then
+        print_success "🎉 Death Star Pi Removal Plan Executed!"
+    else
+        print_warning "⚠️ Death Star Pi removal plan ran, but the removal is incomplete"
+    fi
     echo
     echo -e "${BLUE}════════════════════════════════════════════════════════════════${NC}"
-    echo -e "${BLUE}                  💀 REMOVAL PLAN COMPLETED 💀                  ${NC}"
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -eq 0 ]]; then
+        echo -e "${BLUE}                  💀 REMOVAL PLAN COMPLETED 💀                  ${NC}"
+    else
+        echo -e "${BLUE}                  ⚠️  REMOVAL INCOMPLETE  ⚠️                   ${NC}"
+    fi
     echo -e "${BLUE}════════════════════════════════════════════════════════════════${NC}"
     echo
     
@@ -2159,11 +2432,15 @@ main() {
         print_status "ℹ️  Configuration file not found (already cleaned up)"
     fi
     
+    # Automation must be able to tell that part of the removal is still to be done
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}⚠️  Death Star Pi removal is INCOMPLETE: not everything selected was removed or restored.${NC}"
+        print_incomplete
+        echo -e "${YELLOW}Fix what is listed, then run ./remove.sh again and select those items again.${NC}"
+        exit 1
+    fi
     echo -e "${GREEN}Death Star Pi removal plan executed successfully! ⭐${NC}"
     echo -e "${GREEN}Configuration file cleaned up - will be regenerated fresh next time. 🌟${NC}"
-
-    # Automation must be able to tell that part of the removal is still to be done
-    [[ "${PI5_REMOVAL_INCOMPLETE}" != "true" ]] || exit 1
 }
 
 # Run main function

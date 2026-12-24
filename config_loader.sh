@@ -374,6 +374,12 @@ get_validation_files() {
                 echo "deathstar-pi-hole-setup/lib/security_stack.sh"
                 echo "deathstar-pi-hole-setup/lib/stack_hardening.sh"
                 echo "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh"
+                echo "bridge/eye.py"
+                echo "bridge/eye_cleanup.py"
+                echo "bridge/model_idle.py"
+                echo "bridge/reactor.py"
+                echo "bridge/restart.sh"
+                echo "bridge/versions_tab.py"
                 ;;
             "required_files")
                 echo "LICENSE"

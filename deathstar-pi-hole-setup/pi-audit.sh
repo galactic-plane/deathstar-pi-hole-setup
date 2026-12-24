@@ -9,14 +9,20 @@
 #              but never judged: it is the owner's own switch) and Unbound,
 #              Prometheus, Grafana and the node exporter, the security
 #              services (Suricata, ntopng, Alertmanager, ntfy), the Fing
-#              agent, the Death Star Bridge, the system hardening (persistent
+#              agent, the Death Star Bridge, the optional local-AI layer
+#              (Ollama bound to localhost and its model, the Bridge's Reactor
+#              Core and Eye tabs, The Eye's model files, the idle watchdog),
+#              the optional Tor SOCKS proxy (bound to localhost and the
+#              tailnet, client-only) and nightly network scan (scheduled and
+#              recent), the system hardening (persistent
 #              journal, console autologin and NOPASSWD sudo, Raspberry Pi
 #              Connect, a stale firewall rule for port 3000, SSH X11
 #              forwarding, ModemManager), the disk encryption (on an
 #              encrypted root: the LUKS container and crypttab, the initramfs
 #              hooks and what the boot image holds, the EEPROM boot order and
 #              the pi-backup account), Tailscale (exit node, devices offline)
-#              and OS updates.
+#              and OS updates. An optional part that is not there is noted,
+#              not judged.
 #
 #              It changes nothing: no restarts, no configuration, firewall or
 #              file changes, and it writes no files (to count the authorized
@@ -140,6 +146,25 @@ BRIDGE_HOST="bridge.empire"
 BRIDGE_ANNOUNCE_PATH="/cast-announce.mp3"
 BRIDGE_AUTH_STATUS_PATH="/auth/status"
 CERT_WARN_DAYS=30
+# The local-AI layer the Bridge uses (optional, never installed by this repository): Ollama with
+# the one model Reactor Core and the release-notes classifier ask, the model files of The Eye
+# under the Bridge's directory, and the idle watchdog's cron job
+OLLAMA_PORT=11434
+OLLAMA_MODEL="qwen3:4b-instruct-2507-q4_K_M"
+EYE_ASSETS="eye-assets/yolo11n.onnx
+eye-assets/florence2-base/onnx/vision_encoder_quantized.onnx
+eye-assets/florence2-base/onnx/encoder_model_quantized.onnx
+eye-assets/florence2-base/onnx/embed_tokens_quantized.onnx
+eye-assets/florence2-base/onnx/decoder_model_merged_quantized.onnx
+eye-assets/florence2-base/tokenizer.json
+eye-assets/florence2-base/config.json
+eye-assets/florence2-base/added_tokens.json"
+# Optional too: a client-only Tor SOCKS proxy and the nightly network scan
+TOR_SOCKS_PORT=9050
+NETSCAN_DIR="${DS_AUDIT_NETSCAN_DIR:-${HOME}/netscan}"
+NETSCAN_MAX_AGE_DAYS=2
+# A tailnet address: Tailscale's IPv4 range (CGNAT) or its IPv6 prefix
+TAILNET_ADDR_RE='^(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|\[?fd7a:115c:a1e[0]:)'
 # Tailnet devices that are switched off on purpose, comma separated, named as in the
 # offline warning (the live Pi's: stormtrooper). One that is offline is reported as
 # expected, not as a warning.
@@ -547,8 +572,9 @@ END { print value }
 # The inbound ALLOW and LIMIT rules of "ufw status" (stdin) that open the port named by the
 # awk variable "port": it counts as a whole word in the To column, alone or in a list
 # (3000,9050/tcp), not as part of 13000. With kind=range it is the rules that open it through
-# a range (3000:3010/tcp, 2000:3000/tcp) instead. Forwarded and outbound rules (ALLOW FWD,
-# ALLOW OUT) are about other traffic. Prints each rule on one line.
+# a range (3000:3010/tcp, 2000:3000/tcp) instead. With proto set, a rule for another protocol
+# (proto=tcp skips 8443/udp) does not count. Forwarded and outbound rules (ALLOW FWD, ALLOW
+# OUT) are about other traffic. Prints each rule on one line.
 # shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
 UFW_PORT_AWK='
 {
@@ -563,6 +589,7 @@ UFW_PORT_AWK='
     }
     if (n == 0) next
     spec = t[n]
+    if (proto != "" && spec ~ /\// && spec !~ ("/" proto "$")) next
     sub(/\/.*$/, "", spec)
     m = split(spec, p, ",")
     for (j = 1; j <= m; j++) {
@@ -591,9 +618,10 @@ Usage: pi-audit.sh [OPTIONS]
 
 Options:
   --security   Only the security services (Unbound, Suricata, ntopng,
-               Alertmanager, ntfy), the Fing agent, the Bridge, the system
-               hardening checks (journal, autologin, Raspberry Pi Connect,
-               firewall, SSH, ModemManager) and the disk encryption
+               Alertmanager, ntfy), the Fing agent, the Bridge, the optional
+               local AI, Tor and network scan, the system hardening checks
+               (journal, autologin, Raspberry Pi Connect, firewall, SSH,
+               ModemManager) and the disk encryption
   --no-color   Plain output (always plain when not run in a terminal)
   -h, --help   Show this help
 
@@ -1933,7 +1961,7 @@ check_bridge_login() {
 }
 
 check_bridge() {
-    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out pid_list lan_addr login_addr
+    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out bridge_rules pid_list lan_addr login_addr
     local -a all_pids=()
     section "Death Star Bridge"
     if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
@@ -2045,12 +2073,260 @@ check_bridge() {
     if have ufw && have sudo; then
         ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
         if [[ "${ufw_out}" == *"Status: active"* ]]; then
-            if grep -qE "(^|[[:space:]])${BRIDGE_HTTPS_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"${ufw_out}"; then
+            # Alone, in a list (8443,8080/tcp) or in a range (8000:9000/tcp)
+            bridge_rules=$(awk -v port="${BRIDGE_HTTPS_PORT}" -v proto=tcp "${UFW_PORT_AWK}" <<<"${ufw_out}")
+            bridge_rules+=$(awk -v port="${BRIDGE_HTTPS_PORT}" -v proto=tcp -v kind=range "${UFW_PORT_AWK}" <<<"${ufw_out}")
+            if [[ -n "${bridge_rules}" ]]; then
                 pass "UFW allows the Bridge port ${BRIDGE_HTTPS_PORT}"
             else
                 warn "UFW is active but has no allow rule for the Bridge port ${BRIDGE_HTTPS_PORT}"
                 fix "Re-add the rule you use, for example: sudo ufw allow from <your LAN> to any port ${BRIDGE_HTTPS_PORT} proto tcp"
             fi
+        fi
+    fi
+}
+
+#===============================================================================
+# Local AI, Tor and the network scan
+#===============================================================================
+# None of these is installed by this repository. What is not there was left out by choice and is
+# only noted; what is there is checked read-only.
+
+absent() {
+    note "$1 not found - optional, so its absence is not a problem"
+}
+
+# The user's crontab without comment lines; CRONTAB_READ is false when it cannot be read
+CRONTAB_TEXT=""
+CRONTAB_READ=false
+load_crontab() {
+    local out rc=0
+    CRONTAB_TEXT="" CRONTAB_READ=false
+    have crontab || return 0
+    out=$(crontab -l 2>&1) || rc=$?
+    if ((rc != 0)); then
+        # Only "no crontab for <user>" means an empty one
+        if [[ "${out,,}" == *"no crontab for"* ]]; then
+            CRONTAB_READ=true
+        fi
+        return 0
+    fi
+    CRONTAB_READ=true
+    CRONTAB_TEXT=$(grep -vE '^[[:space:]]*#' <<<"${out}" || true)
+}
+
+# A unit's enablement as systemctl says it, empty when there is no such unit
+unit_enablement() {
+    local state
+    have systemctl || return 0
+    state=$(systemctl is-enabled "$1" 2>/dev/null) || true
+    if [[ "${state}" != "not-found" ]]; then
+        printf '%s' "${state}"
+    fi
+}
+
+check_ollama() {
+    local enabled active addrs body
+    enabled=$(unit_enablement ollama.service)
+    addrs=$(listen_addrs "${OLLAMA_PORT}")
+    if [[ -z "${enabled}" && -z "${addrs}" ]]; then
+        if [[ -f "${BRIDGE_DIR}/reactor.py" ]]; then
+            warn "The Bridge has Reactor Core, but Ollama is not installed: its chat and the release-notes classifier cannot run"
+            fix "Rebuild Ollama as the repository's docs/pi/README.md describes (Local AI)"
+        else
+            absent "Ollama"
+        fi
+        return 0
+    fi
+    if [[ -n "${enabled}" ]]; then
+        active=$(systemctl is-active ollama.service 2>/dev/null) || true
+        if [[ "${active}" == "active" && "${enabled}" == "enabled" ]]; then
+            pass "ollama.service is active and enabled at boot"
+        else
+            warn "ollama.service is ${active:-unknown} and ${enabled}: expected active and enabled"
+            fix "sudo systemctl enable --now ollama.service"
+        fi
+    fi
+    if [[ -z "${addrs}" ]]; then
+        warn "Nothing listens on port ${OLLAMA_PORT} (or ss is missing), so Ollama's bind address was not confirmed"
+        fix "sudo systemctl status ollama; ss -ltn 'sport = :${OLLAMA_PORT}'"
+        return 0
+    fi
+    if loopback_only "${OLLAMA_PORT}"; then
+        pass "Ollama listens on localhost only (port ${OLLAMA_PORT})"
+    else
+        fail "Ollama is reachable beyond localhost (${addrs//$'\n'/ }): it has no login"
+        fix "Set OLLAMA_HOST=127.0.0.1:${OLLAMA_PORT} in the unit, then: sudo systemctl daemon-reload && sudo systemctl restart ollama"
+    fi
+    body=$(http_body "http://127.0.0.1:${OLLAMA_PORT}/api/tags")
+    if [[ "${body}" == *"\"${OLLAMA_MODEL}\""* ]]; then
+        pass "Ollama has the model ${OLLAMA_MODEL}"
+    elif [[ "${body}" == *'"models"'* ]]; then
+        warn "Ollama does not have the model ${OLLAMA_MODEL} that Reactor Core and the classifier use"
+        fix "ollama pull ${OLLAMA_MODEL}"
+    else
+        warn "Could not list Ollama's models (http://127.0.0.1:${OLLAMA_PORT}/api/tags)"
+        fix "curl -s http://127.0.0.1:${OLLAMA_PORT}/api/tags"
+    fi
+}
+
+# A Bridge tab and its module: the page is read from disk, nothing is requested
+check_bridge_tab() {
+    local title="$1" tab="$2" module="$3" page=false code=false
+    if grep -q "data-tab=\"${tab}\"" "${BRIDGE_DIR}/index.html" 2>/dev/null; then
+        page=true
+    fi
+    if [[ -f "${BRIDGE_DIR}/${module}" ]]; then
+        code=true
+    fi
+    case "${page} ${code}" in
+        "true true") pass "The Bridge has the ${title} tab (${module})" ;;
+        "false false") absent "The Bridge's ${title} tab" ;;
+        *)
+            if [[ "${page}" == "true" ]]; then
+                warn "The Bridge's page has the ${title} tab, but ${module} is missing"
+            else
+                warn "The Bridge has ${module}, but its page has no ${title} tab"
+            fi
+            fix "Restore ${BRIDGE_DIR}/index.html and ${module} from the repository's bridge/ folder or your backup"
+            ;;
+    esac
+}
+
+check_eye_assets() {
+    local file missing=""
+    if [[ ! -f "${BRIDGE_DIR}/eye.py" && ! -d "${BRIDGE_DIR}/eye-assets" ]]; then
+        absent "The Eye's model files"
+        return 0
+    fi
+    while IFS= read -r file; do
+        if [[ ! -s "${BRIDGE_DIR}/${file}" ]]; then
+            missing+=" ${file}"
+        fi
+    done <<<"${EYE_ASSETS}"
+    if [[ -z "${missing}" ]]; then
+        pass "The Eye's model files are present (YOLO11n and Florence-2)"
+    else
+        warn "The Eye's model files are incomplete, missing:${missing}"
+        fix "Fetch them again into ${BRIDGE_DIR}/eye-assets (docs/pi/README.md, Local AI)"
+    fi
+}
+
+check_idle_watchdog() {
+    if [[ ! -f "${BRIDGE_DIR}/reactor.py" && ! -f "${BRIDGE_DIR}/eye.py" ]]; then
+        absent "A local-AI Bridge tab to watch, or its idle watchdog,"
+        return 0
+    fi
+    load_crontab
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the idle watchdog was not checked"
+    elif grep -q 'eye_cleanup\.py' <<<"${CRONTAB_TEXT}"; then
+        pass "The idle watchdog cron job is present (eye_cleanup.py)"
+    else
+        warn "No idle watchdog cron job (eye_cleanup.py) in this user's crontab: idle models stay loaded"
+        fix "Add it back with crontab -e: * * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py >>${BRIDGE_DIR}/eye-cleanup.log 2>&1"
+    fi
+}
+
+check_local_ai() {
+    section "Local AI (optional)"
+    check_ollama
+    check_bridge_tab "Reactor Core" reactor reactor.py
+    check_bridge_tab "Eye" eye eye.py
+    check_eye_assets
+    check_idle_watchdog
+}
+
+check_tor() {
+    local enabled addrs addr scope="" file relay="" active instance
+    section "Tor proxy (optional)"
+    enabled=$(unit_enablement tor.service)
+    addrs=$(listen_addrs "${TOR_SOCKS_PORT}")
+    if [[ -z "${enabled}" && -z "${addrs}" ]]; then
+        absent "Tor"
+        return 0
+    fi
+    active=$(systemctl is-active tor.service 2>/dev/null) || true
+    instance=$(systemctl is-active tor@default.service 2>/dev/null) || true
+    if [[ "${instance}" == "active" || "${active}" == "active" ]]; then
+        pass "Tor is active"
+    else
+        warn "Tor is installed but not running"
+        fix "sudo systemctl enable --now tor"
+    fi
+
+    if [[ -z "${addrs}" ]]; then
+        warn "Nothing listens on Tor's SOCKS port ${TOR_SOCKS_PORT} (or ss is missing)"
+        fix "ss -ltn 'sport = :${TOR_SOCKS_PORT}'; grep -i socksport /etc/tor/torrc"
+    else
+        while IFS= read -r addr; do
+            case "${addr}" in
+                127.* | "[::1]:"*) ;;
+                *)
+                    if [[ ! "${addr}" =~ ${TAILNET_ADDR_RE} ]]; then
+                        scope+=" ${addr}"
+                    fi
+                    ;;
+            esac
+        done <<<"${addrs}"
+        if [[ -z "${scope}" ]]; then
+            pass "Tor's SOCKS port ${TOR_SOCKS_PORT} listens on localhost and the tailnet only"
+        else
+            fail "Tor's SOCKS port ${TOR_SOCKS_PORT} is reachable beyond localhost and the tailnet:${scope}"
+            fix "Bind SocksPort to 127.0.0.1 and the tailnet address only in /etc/tor/torrc, then: sudo systemctl restart tor"
+        fi
+    fi
+
+    if [[ ! -r "${AUDIT_ROOT}/etc/tor/torrc" ]]; then
+        note "Could not read /etc/tor/torrc, so the client-only setup was not checked"
+        return 0
+    fi
+    for file in "${AUDIT_ROOT}/etc/tor/torrc" "${AUDIT_ROOT}"/etc/tor/torrc.d/*; do
+        if [[ -r "${file}" ]]; then
+            relay+=$(grep -iE '^[[:space:]]*((ORPort|DirPort)[[:space:]]+[^0[:space:]]|ExitRelay[[:space:]]+1)' "${file}" || true)
+        fi
+    done
+    if [[ -z "${relay}" ]]; then
+        pass "Tor is client-only: torrc configures no relay (no ORPort, DirPort or ExitRelay)"
+    else
+        fail "Tor is configured as a relay (ORPort, DirPort or ExitRelay in torrc); it should be client-only"
+        fix "Remove those lines from /etc/tor/torrc, then: sudo systemctl restart tor"
+    fi
+}
+
+check_netscan() {
+    local scan newest=0 mtime days
+    section "Network scan (optional)"
+    load_crontab
+    if [[ ! -d "${NETSCAN_DIR}" ]] && ! grep -q 'netscan/' <<<"${CRONTAB_TEXT}"; then
+        absent "The nightly network scan"
+        return 0
+    fi
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the scan's schedule was not checked"
+    elif grep -q 'netscan/nightly-scan\.sh' <<<"${CRONTAB_TEXT}"; then
+        pass "The nightly network scan is scheduled (netscan/nightly-scan.sh)"
+    else
+        warn "No cron job runs netscan/nightly-scan.sh in this user's crontab"
+        fix "Add it back with crontab -e, for example: 0 3 * * * ${NETSCAN_DIR}/nightly-scan.sh"
+    fi
+    for scan in "${NETSCAN_DIR}"/scans/scan-*.xml; do
+        if [[ -f "${scan}" ]] && mtime=$(stat -c %Y "${scan}" 2>/dev/null) && ((mtime > newest)); then
+            newest=${mtime}
+        fi
+    done
+    if ((newest == 0)); then
+        warn "No scan results in ${NETSCAN_DIR}/scans"
+        fix "Run it by hand to see why: ${NETSCAN_DIR}/nightly-scan.sh"
+    else
+        local age
+        age=$(($(date +%s || true) - newest))
+        days=$((age / 86400))
+        if ((days <= NETSCAN_MAX_AGE_DAYS)); then
+            pass "The last network scan is recent ($(duration_text "${age}" || true) old)"
+        else
+            warn "The last network scan is ${days} days old"
+            fix "Run it by hand to see why: ${NETSCAN_DIR}/nightly-scan.sh"
         fi
     fi
 }
@@ -2854,7 +3130,7 @@ main() {
         USE_COLOR=true
     fi
     if [[ "${SECURITY_ONLY}" == "true" ]]; then
-        scope="security services, Fing agent, Bridge, system hardening and disk encryption"
+        scope="security services, Fing agent, Bridge, local AI, Tor, network scan, system hardening and disk encryption"
     fi
     now=$(date '+%Y-%m-%d %H:%M:%S')
     printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
@@ -2870,6 +3146,9 @@ main() {
     check_security_services
     check_fing
     check_bridge
+    check_local_ai
+    check_tor
+    check_netscan
     check_system_hardening
     check_encryption
     if [[ "${SECURITY_ONLY}" != "true" ]]; then
