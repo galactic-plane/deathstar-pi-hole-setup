@@ -7,13 +7,17 @@
 #              Docker's inventory fails, marks the model busy only under its
 #              lock, reads release notes to the end of the list (else unknown),
 #              caches a model verdict per release notes; the image monitoring
-#              never reads a repush, a missing scan or a lagging browser as fine;
-#              and the server gives each announcement its own file (Cleanup has
-#              its own suite, cleanup-tests.sh).
+#              never reads a failed run, a failed database update, a repush, a
+#              missing or old report or a lagging browser as fine, and tells
+#              Fing and ntopng drift apart from unknown; both model calls ask
+#              for two threads; the server gives each announcement its own file
+#              and a client stalled in the TLS handshake blocks no other
+#              (Cleanup has its own suite, cleanup-tests.sh).
 #
 #              The Bridge's Python files are copied to a scratch directory, with
 #              HOME there too. GitHub, Ollama, Docker and the Cast device are
-#              stand-ins; the announcement test serves on a free localhost port.
+#              stand-ins; the announcement and HTTPS tests serve on free
+#              localhost ports, the HTTPS one with a throwaway openssl certificate.
 #
 # Usage: ./tests/bridge-tests.sh   (run by integrity-check.sh)
 #
@@ -63,6 +67,7 @@ import image_monitor as monitor
 
 subprocess.run = refuse
 import app
+import reactor
 import versions_tab as v
 
 real_apt_pending = v._apt_pending
@@ -90,10 +95,13 @@ check("a failed Docker inventory keeps the old cache", v.CACHE_FILE.read_text(),
 check("and says why", "docker" in (v._STATE["error"] or ""), True)
 
 
+sent = []
+
+
 def model_says(severe, quote=""):
     verdict = {"severe_security_issue": severe, "summary": "a summary", "evidence_quote": quote}
     body = json.dumps({"message": {"content": json.dumps(verdict)}}).encode()
-    return lambda req, timeout=None: io.BytesIO(body)
+    return lambda req, timeout=None: sent.append(json.loads(req.data)) or io.BytesIO(body)
 
 
 # The classifier's busy marker is set and cleared while the model lock is held
@@ -106,6 +114,11 @@ v._model_classify("routine fixes", "busy-marker")
 check("the busy marker is set and cleared under the model lock", stamps,
       [("set", True), ("clear", True)])
 v.model_idle.touch = lambda source, busy_seconds=0: True
+
+# Under the unit's CPU quota Ollama's default thread count crawls: both callers ask for two
+check("the classifier runs the model on two threads", sent[-1]["options"].get("num_thread"), 2)
+answer = reactor._chat("how is the reactor?", [])
+check("and so does Reactor chat", (answer["ok"], sent[-1]["options"].get("num_thread")), (True, 2))
 
 
 def release(tag, body="routine fixes", prerelease=False):
@@ -213,8 +226,10 @@ check("no scan on record is unknown, not all-clear",
 repushed = [{"name": "suricata", "image": "jasonish/suricata:8.0.9",
              "update": {"state": "repushed", "priority": "unknown"}}]
 check("a same-tag repush is unknown, to be inspected",
-      kinds(v._security_items(repushed, {}, {"manifest": None, "scan": {"images": []}, "scan_stale": False,
-                                             "scan_age_seconds": 1})), ["repushed:unknown"])
+      kinds(v._security_items(repushed, {}, {"manifest": None, "scan_stale": False, "scan_age_seconds": 1,
+                                             "scan": {"grype_db_updated": True,
+                                                      "images": [{"name": "x", "role": "running"}]}})),
+      ["repushed:unknown"])
 real_run = v._run
 v._run = lambda cmd, timeout=20: "firefox/stable 162.0-1 arm64 [upgradable from: 161.0-1]"
 real_apt = real_apt_pending()["pending"]
@@ -235,6 +250,142 @@ monitor.run = lambda cmd, timeout=600: dpkg if cmd[-1] == "firefox" else subproc
 monitor.http_json = lambda url, timeout=15: {"LATEST_FIREFOX_VERSION": "162.0.2"}
 check("Firefox behind Mozilla needs a security check",
       [b["state"] for b in monitor.host_browsers()], ["security-check-required"])
+
+# A run that cannot list Docker keeps the earlier reports and marks them; it never writes an all-clear
+dash = pathlib.Path.home() / "network-dashboard"
+dash.mkdir()
+monitor.SCAN = pathlib.Path.home() / "image-scan"
+monitor.MANIFEST = dash / "local_images_manifest.json"
+monitor.SUMMARY = dash / "image_scan_summary.json"
+monitor.log = lambda msg: None
+sys.argv = ["image_monitor.py", "daily"]
+docker = {}
+monitor.run = lambda cmd, timeout=600: docker.get(
+    " ".join(cmd[:3]), subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon"))
+monitor.MANIFEST.write_text(json.dumps({"generated_at": 111, "entries": [{"key": "kept"}], "host_browsers": []}))
+monitor.SUMMARY.write_text(json.dumps({"generated_at": 111, "grype_db_updated": True, "images": [{"name": "kept"}]}))
+rc = monitor.main()
+m, s = (json.loads(p.read_text()) for p in (monitor.MANIFEST, monitor.SUMMARY))
+check("Docker down: the run fails", rc, 2)
+check("the earlier findings and their dates stand",
+      (m["generated_at"], m["entries"], s["generated_at"], s["images"]),
+      (111, [{"key": "kept"}], 111, [{"name": "kept"}]))
+check("and both reports say the inventory failed",
+      ["docker ps failed" in r.get("inventory_error", {}).get("detail", "") for r in (m, s)], [True, True])
+monitor.MANIFEST.unlink()
+monitor.SUMMARY.unlink()
+rc = monitor.main()
+s = json.loads(monitor.SUMMARY.read_text())
+check("with no earlier report the empty one is marked too",
+      (rc, s["images"], "inventory_error" in s), (2, [], True))
+docker["docker ps -aq"] = subprocess.CompletedProcess([], 0, "a\nb\n", "")
+docker["docker inspect a"] = subprocess.CompletedProcess(
+    [], 0, json.dumps([{"Name": "/a", "Image": "sha256:a", "Config": {"Image": "a:1"}}]), "")
+monitor.MANIFEST.unlink()
+rc = monitor.main()
+check("a partial inventory is refused",
+      (rc, "1 of 2" in json.loads(monitor.MANIFEST.read_text()).get("inventory_error", {}).get("detail", "")),
+      (2, True))
+
+# A known-exploited CVE with no fix stays listed, whatever its severity
+found = monitor.summarize(
+    {"key": "k", "name": "n", "ref": "r", "role": "running", "image_id": "sha256:1"}, "sbom.json",
+    {"matches": [{"vulnerability": {"id": "CVE-1", "severity": "Low", "fix": {"state": "not-fixed"},
+                                    "knownExploited": [{}]}, "artifact": {"name": "p", "version": "1"}}]})
+check("an unfixable known-exploited CVE is listed",
+      ([t["id"] for t in found["top"]], found.get("kev_unfixable_ids")), (["CVE-1"], ["CVE-1"]))
+
+
+def monitoring(scan=None, manifest=None, **kw):
+    clean = {"name": "x", "role": "running", "fixable_critical": 0, "fixable_high": 0, "kev": 0}
+    return dict({"manifest": manifest or {"entries": []},
+                 "scan": dict({"grype_db_updated": True, "images": [clean]}, **(scan or {})),
+                 "scan_stale": False, "scan_age_seconds": 1, "manifest_stale": False}, **kw)
+
+
+def security(**kw):
+    return kinds(v._security_items([], {}, monitoring(**kw)))
+
+
+exploited = {"name": "x", "role": "running", "fixable_critical": 0, "fixable_high": 0,
+             "kev": 1, "kev_ids": ["CVE-1"], "kev_unfixable_ids": ["CVE-1"]}
+check("an unfixable KEV reaches the Security tab", security(scan={"images": [exploited]}), ["cve:high"])
+check("so does a failed Grype database update",
+      security(scan={"grype_db_updated": False}), ["grype-db:unknown"])
+check("and a failed run, however fresh the kept findings",
+      security(scan={"inventory_error": {"detail": "docker down"}}), ["inventory-error:unknown"])
+v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - 49 * 3600, "entries": []}))
+v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True,
+                                   "images": [{"name": "x", "role": "running"}]}))
+check("an old manifest is unknown", kinds(v._security_items([], {}, v._monitoring())), ["manifest-stale:unknown"])
+drifted = lambda days: {"entries": [{"name": "ntopng", "ref": "ntopng-arm64:latest", "role": "running",
+                                     "upstream": {"state": "drift", "behind_days": days}}]}
+check("an ntopng more than 7 days behind ntop is high",
+      (security(manifest=drifted(7)), security(manifest=drifted(8))),
+      (["upstream-drift:unknown"], ["upstream-drift:high"]))
+v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time(), "entries": [{
+    "name": "ntopng", "container": "ntopng", "repo": "ntopng-arm64", "ref": "ntopng-arm64:latest",
+    "role": "running", "upstream": {"state": "drift", "behind_days": 8}}]}))
+row = v._overlay_monitoring({"containers": [{"name": "ntopng", "container": "ntopng",
+                                             "image": "ntopng-arm64:latest", "update": {"state": "local"}}],
+                             "apt": {}})["containers"][0]["update"]
+check("and its Versions row says so", (row["state"], row.get("priority")), ("update", "high"))
+
+# ntop_upstream: how far behind, and since when the same drift has been seen
+monitor.http_text = lambda url, timeout=15: (
+    "Package: ntopng\nVersion: 7.1.261223-1\nPackage: ntopng-data\nVersion: 7.1.261223\n"
+    "Package: ndpi\nVersion: 6.1\n")
+built = {"base_digest": None, "labels": {"com.deathstar.ntopng.version": "7.1.261213-1",
+                                         "com.deathstar.ntopng-data.version": "7.1.261213",
+                                         "com.deathstar.ndpi.version": "6.1"}}
+seen = monitor.ntop_upstream(built)
+check("the build's age behind the index is counted", (seen["state"], seen.get("behind_days")), ("drift", 10))
+again = monitor.ntop_upstream(built, dict(seen, drift_since=time.time() - 3 * 86400 - 60))
+check("an unfixed drift keeps its first-seen date", "first seen 3 day(s) ago" in again["detail"], True)
+
+# Fing: the running image's ID is not the registry digest, so identity is layers plus RepoDigest
+registry = "sha256:" + "d" * 64
+monitor.hub_digest = lambda repo, tag: (registry, None)
+fing = {"ref": "fing/fing-agent:latest", "layers": ["l1", "l2"]}
+pair = [dict(fing, role="running", image_id="sha256:" + "e" * 64, repo_digests=[]),
+        dict(fing, role="reference", image_id="sha256:" + "f" * 64,
+             repo_digests=["fing/fing-agent@" + registry])]
+check("matching layers and RepoDigest are current, not drift for ever",
+      monitor.fing_upstream(pair[0], pair)["state"], "current")
+bare = dict(entry, key="running|y", repo_digests=[], warnings=[])
+monitor.check_upstream([bare], {})
+check("an image with no RepoDigest is unknown, not drifted", bare["upstream"]["state"], "unknown")
+
+# The Versions tab proves Fing by its layers too, and never calls a different image local
+asked = []
+v._app_versions = lambda: {}
+v._check_image = lambda ref, digest, has, created=None: asked.append(digest) or {"state": "current"}
+running_fing = json.dumps([{"Name": "/FingAgent", "Image": "sha256:run", "State": {"Status": "running"},
+                            "Config": {"Image": "fing/fing-agent:latest"}}])
+
+
+def fing_row(tagged_layers):
+    images = {"sha256:run": [{"Id": "sha256:run", "RootFS": {"Layers": ["l1"]}}],
+              "fing/fing-agent:latest": [{"Id": "sha256:tag", "RootFS": {"Layers": tagged_layers},
+                                          "RepoDigests": ["fing/fing-agent@" + registry]}]}
+
+    def run(cmd, timeout=20):
+        if cmd[1] == "ps":
+            return "f"
+        if cmd[1] == "inspect":
+            return running_fing
+        if cmd[1:3] == ["image", "inspect"]:
+            return json.dumps(images.get(cmd[3], []))
+        return ""
+    v._run = run
+    return v._containers()[0][0]["update"]["state"]
+
+
+real_run = v._run
+check("the Versions tab compares the tagged image's digest", (fing_row(["l1"]), asked[-1:]),
+      ("current", [registry]))
+check("different layers are unknown", fing_row(["l2"]), "unknown")
+v._run = real_run
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0
@@ -242,5 +393,84 @@ t_eq "the Python checks ran to the end" "$?" 0
 while IFS=$'\t' read -r name got want; do
     t_eq "${name}" "${got}" "${want}"
 done <"${T_TMP}/results"
+
+# The Bridge started as it starts on the Pi (own ports on localhost, a throwaway certificate, no
+# refresh): one client that stalls in the TLS handshake must not stop HTTPS for everyone else
+if command -v openssl >/dev/null 2>&1; then
+    HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_TMP}/bridge" >"${T_TMP}/tls" <<'PY'
+import http.client
+import pathlib
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+here = pathlib.Path(sys.argv[1]).resolve()
+subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                "-keyout", str(here / "key.pem"), "-out", str(here / "cert.pem")], check=True, capture_output=True)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+http_port, https_port = free_port(), free_port()
+source = (here / "app.py").read_text()
+main = '\nif __name__ == "__main__":\n'
+for old, new in (("\nPORT = 8080\n", "\nPORT = %d\n" % http_port),
+                 ("\nHTTPS_PORT = 8443\n", "\nHTTPS_PORT = %d\n" % https_port),
+                 ('"0.0.0.0"', '"127.0.0.1"'),
+                 (main, "\nrefresh = refresher = lambda: None\nCAST_AVAILABLE = False" + main)):
+    assert old in source, old
+    source = source.replace(old, new)
+(here / "app_tls_test.py").write_text(source)
+log = here / "app_tls_test.log"
+server = subprocess.Popen([sys.executable, str(here / "app_tls_test.py")],
+                          stdout=log.open("w"), stderr=subprocess.STDOUT)
+try:
+    deadline = time.time() + 30
+    while "(https)" not in log.read_text() and time.time() < deadline:
+        time.sleep(0.1)
+    stalled = []
+    opened = time.time()
+    for _ in range(20):
+        try:
+            stalled.append(socket.create_connection(("127.0.0.1", https_port), timeout=1))
+        except OSError:
+            pass  # refused or dropped because the accept queue is full
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=context, timeout=5)
+        conn.request("GET", "/auth/status")
+        status = conn.getresponse().status
+    except OSError as e:
+        status = type(e).__name__
+    print("HTTPS answers while 20 clients stall in the handshake", (len(stalled), status), (20, 200), sep="\t")
+    stalled[0].settimeout(25)
+    try:
+        data = stalled[0].recv(1)
+    except ConnectionResetError:
+        data = b""
+    except socket.timeout:
+        data = "still open"
+    print("and a stalled one is dropped after the handshake timeout",
+          (data, 5 <= time.time() - opened <= 20), (b"", True), sep="\t")
+finally:
+    server.kill()
+    server.wait()
+print("done", "yes", "yes", sep="\t")
+PY
+    t_eq "the HTTPS checks ran to the end" "$?" 0
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/tls"
+else
+    t_skip "HTTPS with stalled clients" "openssl is missing"
+fi
 
 t_finish

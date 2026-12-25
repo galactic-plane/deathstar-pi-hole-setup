@@ -2501,6 +2501,15 @@ def live(items):
     return [i for i in items or [] if isinstance(i, dict) and i.get("role") in ("running", "cron")]
 
 
+# A run that failed keeps the previous report (or writes an empty one) and marks it
+def failed_run(report, data):
+    mark = data.get("inventory_error")
+    if mark is None:
+        return []
+    detail = mark.get("detail") if isinstance(mark, dict) else mark
+    return [("inventory_error", report, detail or "no detail")]
+
+
 now = float(sys.argv[3])
 
 state, scan = load(sys.argv[1])
@@ -2508,7 +2517,10 @@ try:
     records = []
     if scan is not None:
         records.append(("scan_age", age_of(scan)))
-        if scan.get("grype_db_updated") is not True:
+        records += failed_run("summary", scan)
+        # the empty report of a failed first run never got as far as the database
+        never_ran = "inventory_error" in scan and "grype_db_updated" not in scan
+        if scan.get("grype_db_updated") is not True and not never_ran:
             records.append(("db_failed",))
         images = live(scan.get("images"))
         records.append(("scanned", len(images)))
@@ -2530,6 +2542,7 @@ try:
     records = []
     if manifest is not None:
         records.append(("manifest_age", age_of(manifest)))
+        records += failed_run("manifest", manifest)
         records.append(("listed", len(live(manifest.get("entries")))))
         for entry in live(manifest.get("entries")):
             name = entry.get("name") or entry.get("ref") or "?"
@@ -2579,11 +2592,12 @@ check_image_scan_schedule() {
 
 # The Bridge's image scan and local-images manifest, as its Security tab reads them: fixable
 # critical and high CVEs and known-exploited ones warn, and whatever could not be proven either way
-# (no scan, an old one, a failed one, upstream drift) warns as unknown, never as an all-clear
+# (no scan, an old one, a failed one or a failed run, upstream drift) warns as unknown, never as an
+# all-clear
 check_image_scan() {
     local summary="${BRIDGE_DIR}/image_scan_summary.json" manifest="${BRIDGE_DIR}/local_images_manifest.json"
     local facts kind a b c d now limit age=""
-    local summary_state="" manifest_state="" scanned=0 findings=0 problems=0 drift=0
+    local summary_state="" manifest_state="" scanned=0 findings=0 problems=0 drift=0 unproven=""
     section "Image CVE scan (optional)"
     load_crontab
     if [[ ! -f "${IMAGE_SCAN_DIR}/image_monitor.py" && ! -e "${summary}" && ! -e "${manifest}" ]] &&
@@ -2614,6 +2628,14 @@ check_image_scan() {
                 fi
                 ;;
             scan_age) age="${a}" ;;
+            inventory_error)
+                # a Docker failure marks both reports with the same error: say it once
+                if [[ -z "${unproven}" ]]; then
+                    warn "The image monitor's last run failed (${b}) - any earlier results are kept, but the current state is unknown, not all-clear"
+                    fix "Check docker ps, then run it again: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/monitor.log)"
+                fi
+                unproven+=" ${a}"
+                ;;
             db_failed)
                 problems=$((problems + 1))
                 warn "Grype's vulnerability database was not updated by the last scan - newer CVEs are unknown"
@@ -2623,7 +2645,7 @@ check_image_scan() {
             scan_error)
                 problems=$((problems + 1))
                 warn "${a}: the CVE scan failed - its state is unknown (${b})"
-                fix "See ${IMAGE_SCAN_DIR}/logs/cron.log, then run it again: ${rerun}"
+                fix "See ${IMAGE_SCAN_DIR}/logs/monitor.log, then run it again: ${rerun}"
                 ;;
             cve)
                 findings=$((findings + 1))
@@ -2648,7 +2670,7 @@ check_image_scan() {
                 fi
                 ;;
             listed)
-                if [[ "${a}" -eq 0 ]]; then
+                if [[ "${a}" -eq 0 && "${unproven}" != *manifest* ]]; then
                     drift=$((drift + 1))
                     warn "The local-images manifest lists no running or cron image - upstream state is unknown"
                     fix "Check docker ps, then run it again: ${rerun}"
@@ -2687,7 +2709,9 @@ check_image_scan() {
             fix "Run it again: ${rerun}"
         elif ((age > limit)); then
             warn "The last image CVE scan is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - CVE state is unknown, not all-clear"
-            fix "Run it now: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/cron.log)"
+            fix "Run it now: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/monitor.log)"
+        elif [[ "${unproven}" == *summary* ]]; then
+            :
         elif [[ "${scanned}" -eq 0 ]]; then
             warn "The last image CVE scan covered no running or cron image (was Docker down?) - CVE state is unknown"
             fix "Check docker ps, then run it again: ${rerun}"
@@ -2695,7 +2719,7 @@ check_image_scan() {
             pass "No fixable critical or high CVE and no known-exploited one in the ${scanned} running and cron images (scanned $(duration_text "$((age < 0 ? 0 : age))" || true) ago)"
         fi
     fi
-    if [[ "${manifest_state}" == "ok" && "${drift}" -eq 0 ]]; then
+    if [[ "${manifest_state}" == "ok" && "${drift}" -eq 0 && "${unproven}" != *manifest* ]]; then
         pass "The local-images manifest reports no upstream drift, repush, old image or browser to check"
     fi
 }

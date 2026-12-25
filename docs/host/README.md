@@ -295,6 +295,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Docker with the Compose plugin** to render `docker-compose.security.yml`, and to run `unbound-checkconf` from the pinned `klutchell/unbound` image when that image is already present (the check never pulls it). A few unit tests that exercise Docker are skipped, with a warning, without it
 - **`python3`**: compiles `lib/rich_helper.py` in the syntax check; the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it (the Pi's own scripts use it for that merge too)
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
+- **`openssl`**: the Bridge suite makes a throwaway certificate with it for its HTTPS check (skipped without it)
 - **Python 3** with `rich`: formatted output
 
 A missing optional tool turns its check into a warning ("skipped"); it is never a failure, except for `python3`, which the unit tests need.
@@ -312,7 +313,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
 | Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
-| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap and the rollback images, the firewall preservation, system hardening (the image scan's cron jobs included), Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the Bridge's Cleanup, Versions tab, image-monitoring rules and announcements, the unlock guard of an encrypted root, and this script itself |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap and the rollback images, the firewall preservation, system hardening (the image scan's cron jobs included), Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the Bridge's Cleanup, Versions tab, image monitor, model calls, announcements and HTTPS handshake, the unlock guard of an encrypted root, and this script itself |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |

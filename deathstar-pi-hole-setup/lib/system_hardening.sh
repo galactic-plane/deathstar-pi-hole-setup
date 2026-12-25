@@ -1671,9 +1671,9 @@ ds_sys_image_monitor_upkeep() {
 
     entry="nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${script}'"
     new="# deathstar-pi-hole-setup: image CVE scan, daily (lib/system_hardening.sh)"$'\n'
-    new+="23 5 * * 1-6 ${entry} daily >>'${dir}/logs/cron.log' 2>&1"$'\n'
+    new+="23 5 * * 1-6 ${entry} daily >>'${dir}/logs/monitor.log' 2>&1"$'\n'
     new+="# deathstar-pi-hole-setup: image CVE scan, weekly fresh SBOMs (lib/system_hardening.sh)"$'\n'
-    new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/cron.log' 2>&1"$'\n'
+    new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/monitor.log' 2>&1"$'\n'
     existing="${DSY_CRONTAB_TEXT}"
     backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)"
     if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${existing}" >"${backup}") && \

@@ -423,10 +423,10 @@ image_env
 scan_upkeep
 t_eq "deployed: succeeds" "${SCAN_RC}" 0
 t_ok "the daily job runs Monday to Saturday at 05:23" grep -qxF \
-    "23 5 * * 1-6 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' daily >>'${HOME}/image-scan/logs/cron.log' 2>&1" \
+    "23 5 * * 1-6 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' daily >>'${HOME}/image-scan/logs/monitor.log' 2>&1" \
     "${FAKE_STATE}/crontab"
 t_ok "the weekly job runs Sunday at 05:43" grep -qxF \
-    "43 5 * * 0 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' weekly >>'${HOME}/image-scan/logs/cron.log' 2>&1" \
+    "43 5 * * 0 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' weekly >>'${HOME}/image-scan/logs/monitor.log' 2>&1" \
     "${FAKE_STATE}/crontab"
 t_ok "the log folder the jobs write to exists" test -d "${HOME}/image-scan/logs"
 t_eq "one write" "$(scan_writes)" 1

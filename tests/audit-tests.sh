@@ -1682,6 +1682,39 @@ else
     t_has "an empty manifest (Docker was down) is unknown" "${OUT}" "[WARN] The local-images manifest lists no running or cron image"
     t_lacks "not a clean manifest" "${OUT}" "[PASS] The local-images manifest"
 
+    # A run that failed (Docker down) marks the reports it kept, as image_monitor.py writes them
+    MARK='"inventory_error": {"at": 1, "detail": "InventoryError: docker ps failed (rc=1)"}'
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - 3600)), \"grype_db_updated\": true, ${MARK}, \"images\": [{\"name\":\"FingAgent\",\"role\":\"running\",\"fixable_critical\":19,\"fixable_high\":348,\"kev\":1}]}"
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"entries\": [{\"name\":\"pihole\",\"role\":\"running\",\"upstream\":{\"state\":\"current\"}}], \"host_browsers\": []}"
+    image_scan
+    t_has "a failed run is unknown, however fresh the kept reports" "${OUT}" "[WARN] The image monitor's last run failed (InventoryError: docker ps failed (rc=1))"
+    t_has "the kept findings still warn" "${OUT}" "[WARN] FingAgent: 19 fixable critical"
+    t_has "the fix names the monitor's log" "${OUT}" "${IMAGE_SCAN_DIR}/logs/monitor.log"
+    t_lacks "the kept manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+    counts "a failed run: once for both reports, plus the finding (the schedule passes)" 1 2 0
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"images\": [], \"totals_running_cron\": {}}"
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"entries\": [], \"host_browsers\": []}"
+    image_scan
+    t_has "a failed first run is unknown" "${OUT}" "[WARN] The image monitor's last run failed"
+    t_lacks "it never reached the database" "${OUT}" "Grype's vulnerability database"
+    t_lacks "and nothing is passed" "${OUT}" "[PASS] No fixable critical"
+    counts "a failed first run warns once" 1 1 0
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - 3600)), \"grype_db_updated\": true, ${MARK}, \"images\": [{\"name\":\"pihole\",\"role\":\"running\",\"fixable_critical\":0,\"fixable_high\":0,\"kev\":0}]}"
+    image_scan
+    t_has "a failed scan alone still warns" "${OUT}" "[WARN] The image monitor's last run failed"
+    t_lacks "its kept clean result is not an all-clear" "${OUT}" "[PASS] No fixable critical"
+    t_has "the manifest written by that run still passes" "${OUT}" "[PASS] The local-images manifest reports no upstream drift"
+
     scan_pi
     state crontab "23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
     image_scan
