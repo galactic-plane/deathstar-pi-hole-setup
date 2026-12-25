@@ -10,8 +10,9 @@
 #              never reads a failed run, a failed database update, a repush, a
 #              missing or old report or a lagging browser as fine, and tells
 #              Fing and ntopng drift apart from unknown; an older manifest never
-#              replaces a fresher proven verdict, a stale one never reads
-#              current, and a label-less ntopng is read without being started; both
+#              replaces a fresher proven verdict, a stale or error-marked one
+#              never reads current, not from a cached payload and not in
+#              Reactor, and a label-less ntopng is read without being started; both
 #              model calls ask for two threads; the server gives each announcement
 #              its own file and a client stalled in the TLS handshake blocks no
 #              other (Cleanup has its own suite, cleanup-tests.sh).
@@ -416,13 +417,13 @@ check("a tagged Fing image that is not running is judged alone",
 HOUR = 3600
 
 
-def overlaid(manifest_age, upstream, row, versions_age=HOUR, marked=False, entry=None, extra=None):
+def overlaid(manifest_age, upstream, row, versions_age=HOUR, failed_ago=None, entry=None, extra=None):
     now = time.time()
     e = dict({"name": "ntopng", "container": "ntopng", "repo": "ntopng-arm64", "ref": "ntopng-arm64:latest",
               "role": "running", "upstream": dict(upstream, checked_at=now - manifest_age)}, **(entry or {}))
     report = {"generated_at": now - manifest_age, "entries": [e]}
-    if marked:
-        report["inventory_error"] = {"detail": "docker down"}
+    if failed_ago is not None:
+        report["inventory_error"] = {"at": now - failed_ago, "detail": "docker down"}
     v.MANIFEST_FILE.write_text(json.dumps(report))
     c = dict({"name": "ntopng", "container": "ntopng", "image": "ntopng-arm64:latest", "update": row},
              **(extra or {}))
@@ -454,7 +455,7 @@ check("the limit is 48 hours",
       [row_state(overlaid(h * HOUR, {"state": "current"}, {"state": "local"})) for h in (47, 49)],
       ["current", "unknown"])
 check("so is a stale manifest marked by a failed run",
-      row_state(overlaid(49 * HOUR, {"state": "current"}, {"state": "local"}, marked=True)), "unknown")
+      row_state(overlaid(49 * HOUR, {"state": "current"}, {"state": "local"}, failed_ago=0)), "unknown")
 check("a manifest of the image before a rebuild is unknown",
       [row_state(overlaid(HOUR, {"state": "current"}, {"state": "local"}, entry={"created": "A"},
                           extra={"created": now_running})) for now_running in ("A", "B")], ["current", "unknown"])
@@ -464,6 +465,98 @@ report["generated_at"] = report["entries"][0]["upstream"]["checked_at"] = time.t
 v.MANIFEST_FILE.write_text(json.dumps(report))
 check("a cached ntopng row turns unknown when its manifest goes stale",
       row_state(v._overlay_monitoring(cached)), "unknown")
+
+# P1: a manifest a failed run marked holds the previous run's entries, however young its timestamp
+fing_manifest = dict(fing_entry, name="FingAgent", container="FingAgent")
+fing_container = {"name": "Fing", "container": "FingAgent", "image": "fing/fing-agent:latest"}
+identified = dict(fing_container, identity="layers match")
+
+
+def verdicts(data):
+    why = "could not prove the Docker inventory (docker down)"
+    row, image = data["containers"][0]["update"], data["local_images"][0]["upstream"]
+    return (row["state"], image["state"], why in (row.get("detail") or ""), why in (image.get("detail") or ""),
+            kinds(data["security_updates"]))
+
+
+unproven = ("unknown", "unknown", True, True, ["inventory-error:unknown", "upstream-unknown:unknown"])
+check("a marked manifest under 48 h old: ntopng is unknown, with the failure",
+      verdicts(overlaid(2 * HOUR, {"state": "current"}, {"state": "local"}, failed_ago=HOUR)), unproven)
+check("and so is Fing when Docker Hub gave no answer",
+      verdicts(overlaid(2 * HOUR, {"state": "current"}, {"state": "error"}, failed_ago=HOUR, entry=fing_manifest,
+                        extra=identified)), unproven)
+check("Fing's identity proof stands only from a check made after the failed run",
+      [row_state(overlaid(4 * HOUR, {"state": "current"}, {"state": "current"}, versions_age=age,
+                          failed_ago=2 * HOUR, entry=fing_manifest, extra=identified))
+       for age in (HOUR, 3 * HOUR)], ["current", "unknown"])
+clean_scan = v.SCAN_FILE.read_text()
+v.SCAN_FILE.write_text(json.dumps(dict(json.loads(clean_scan), inventory_error={"detail": "scan failed"})))
+check("a failed scan alone leaves a fresh manifest's verdicts",
+      verdicts(overlaid(HOUR, {"state": "current"}, {"state": "local"})),
+      ("current", "current", False, False, ["inventory-error:unknown"]))
+v.SCAN_FILE.write_text(clean_scan)
+
+
+# P2: a payload cached while the manifest was fresh, read again after the manifest changed
+def aged(report):
+    report["generated_at"] = time.time() - 49 * HOUR
+    for e in report["entries"]:
+        e["upstream"]["checked_at"] = report["generated_at"]
+    return report
+
+
+def failed(report):
+    return dict(report, inventory_error={"at": time.time(), "detail": "docker down"})
+
+
+changes = [("49 h old", aged), ("marked", failed), ("old and empty", lambda r: aged(dict(r, entries=[]))),
+           ("emptied by a failed run", lambda r: failed(dict(r, entries=[]))), ("gone", lambda r: None)]
+
+
+def reread(change, row, **kw):
+    cached = json.loads(json.dumps(overlaid(HOUR, {"state": "current"}, row, **kw)))
+    report = change(json.loads(v.MANIFEST_FILE.read_text()))
+    if report is None:
+        v.MANIFEST_FILE.unlink()
+    else:
+        v.MANIFEST_FILE.write_text(json.dumps(report))
+    data = v._overlay_monitoring(cached)
+    return row_state(data), any(i["kind"] == "upstream-unknown" for i in data["security_updates"])
+
+
+for label, change in changes:
+    check("cached manifest current, manifest %s: ntopng and Fing are unknown" % label,
+          [reread(change, {"state": "local"}),
+           reread(change, {"state": "unknown"}, entry=fing_manifest, extra=fing_container)],
+          [("unknown", True), ("unknown", True)])
+check("a fresh manifest still reads current from the cache",
+      reread(lambda r: r, {"state": "local"}), ("current", False))
+check("Fing proven by the Versions check itself stays current when the manifest ages or goes",
+      [reread(change, {"state": "current"}, entry=fing_manifest, extra=identified)[0]
+       for change in (aged, lambda r: None)], ["current", "current"])
+
+# Reactor reads through the same overlay, not the verdicts baked into versions_cache.json
+v.start_refresh = lambda: False
+
+
+def reactor_reads(change):
+    v.CACHE_FILE.write_text(json.dumps(overlaid(HOUR, {"state": "current"}, {"state": "local"})))
+    v.MANIFEST_FILE.write_text(json.dumps(change(json.loads(v.MANIFEST_FILE.read_text()))))
+    v._STATE["data"] = None
+    return reactor._cmd_versions({}).split()[-1], reactor._cmd_security({})
+
+
+check("Reactor /versions: current only while the manifest is fresh and unmarked",
+      [reactor_reads(change)[0] for change in (lambda r: r, aged, failed)], ["current", "unknown", "unknown"])
+
+
+def drifted_since(report):
+    report["entries"][0]["upstream"].update(state="drift", behind_days=8)
+    return report
+
+
+check("Reactor /security lists a drift the cache never saw",
+      "SECURITY  ntopng" in reactor_reads(drifted_since)[1], True)
 
 # C: an ntopng with no version labels has them read from its dpkg status, in a container never started
 status = "".join("Package: %s\nStatus: install ok installed\nVersion: %s\n\n" % p for p in (
