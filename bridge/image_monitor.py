@@ -58,9 +58,26 @@ def run(cmd, timeout=600):
                           timeout=timeout, env=ENV)
 
 
-def docker_json(args):
+class InventoryError(RuntimeError):
+    """Docker inventory could not be proven; never write an all-clear."""
+
+
+def docker_json(args, required=False):
     r = run(["docker"] + args, timeout=60)
-    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    if r.returncode != 0 or not r.stdout.strip():
+        if required:
+            raise InventoryError(
+                "docker %s failed (rc=%s): %s" % (
+                    " ".join(args[:2]), r.returncode,
+                    (r.stderr or r.stdout or "").strip()[-300:]))
+        return []
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        if required:
+            raise InventoryError("docker %s returned invalid JSON"
+                                 % " ".join(args[:2]))
+        return []
 
 
 def http_text(url, timeout=15):
@@ -130,10 +147,36 @@ KNOWN = {
 
 def inventory():
     """Entries for running containers, cron images, and every image on disk."""
-    containers = docker_json(["inspect"] +
-                             run(["docker", "ps", "-aq"], 30).stdout.split())
-    all_ids = run(["docker", "images", "-q", "--no-trunc"], 30).stdout.split()
-    images = {im["Id"]: im for im in docker_json(["image", "inspect"] + all_ids)}
+    # Fail loud: Docker down/empty must not become a fresh empty
+    # manifest+summary that reads as "no findings" (same rule as
+    # versions_tab._containers). main() preserves the previous
+    # reports and marks them with inventory_error instead.
+    ps = run(["docker", "ps", "-aq"], 30)
+    if ps.returncode != 0:
+        raise InventoryError("docker ps failed (rc=%s): %s" % (
+            ps.returncode, (ps.stderr or ps.stdout or "").strip()[-300:]))
+    container_ids = ps.stdout.split()
+    if not container_ids:
+        raise InventoryError("docker ps returned no containers; "
+                             "inventory is unknown, not empty-and-clear")
+    containers = docker_json(["inspect"] + container_ids, required=True)
+    if len(containers) != len(container_ids):
+        raise InventoryError("docker inspect returned %d of %d containers"
+                             % (len(containers), len(container_ids)))
+    img_ls = run(["docker", "images", "-q", "--no-trunc"], 30)
+    if img_ls.returncode != 0:
+        raise InventoryError("docker images failed (rc=%s): %s" % (
+            img_ls.returncode,
+            (img_ls.stderr or img_ls.stdout or "").strip()[-300:]))
+    all_ids = img_ls.stdout.split()
+    if not all_ids:
+        raise InventoryError("docker images returned no images; "
+                             "inventory is unknown, not empty-and-clear")
+    images = {im["Id"]: im for im in
+              docker_json(["image", "inspect"] + all_ids, required=True)}
+    if not set(all_ids) <= set(images):
+        raise InventoryError("docker image inspect missed %d image(s)"
+                             % len(set(all_ids) - set(images)))
     # Cron/ephemeral images referenced from netscan scripts.
     cron_refs = set()
     for p in list((HOME / "netscan").glob("*.sh")):
@@ -245,6 +288,12 @@ def inventory():
                     "reference" if t == "fing/fing-agent:latest" else
                     "local" if repo == "ntopng-arm64" else "unused")
             add(im["Id"], t, role)
+    running = [e for e in entries if e["role"] == "running"]
+    if len(running) != len(containers):
+        raise InventoryError(
+            "inventory built %d running entries for %d containers; "
+            "refusing to publish a partial inventory"
+            % (len(running), len(containers)))
     return entries
 
 
@@ -268,7 +317,7 @@ def check_upstream(entries, prev):
                                  "detail": "rollback tag kept on the Pi; not a registry tag",
                                  "checked_at": time.time()}
             elif repo == "ntopng-arm64":
-                e["upstream"] = ntop_upstream(e)
+                e["upstream"] = ntop_upstream(e, old_up)
             elif repo == "fing/fing-agent":
                 e["upstream"] = fing_upstream(e, entries)
             elif e["kind"] == "local-build" and not e["repo_digests"]:
@@ -280,7 +329,21 @@ def check_upstream(entries, prev):
                 for d in e["repo_digests"]:
                     if "@" in d:
                         local = d.split("@", 1)[1]
-                local = e["pinned_digest"] or local or e["image_id"]
+                local = e["pinned_digest"] or local
+                if not local:
+                    # Classic image store: image_id is the config digest,
+                    # the registry digest is the manifest/index digest.
+                    # Comparing them reads as perpetual drift (Fing's
+                    # running image is the live example); without a
+                    # RepoDigest identity is unknown, not drifted.
+                    e["upstream"] = {
+                        "state": "unknown",
+                        "detail": "no RepoDigest on disk, so the local "
+                                  "image cannot be compared with the "
+                                  "registry manifest digest",
+                        "remote_digest": digest, "remote_pushed": pushed,
+                        "checked_at": time.time()}
+                    continue
                 up = {"remote_digest": digest, "remote_pushed": pushed,
                       "local_digest": local, "checked_at": time.time()}
                 # Same tag, remote digest changed since last manifest and
@@ -316,8 +379,25 @@ def check_upstream(entries, prev):
     return entries
 
 
-def ntop_upstream(e):
-    """Compare baked-in .deb versions with the ntop packages index."""
+def _ntop_version_date(version):
+    """ntopng 7.1.261223-30841 is built 2026-12-23 (YYMMDD stamp)."""
+    m = re.search(r"\.(\d{2})(\d{2})(\d{2})(?:-|$)", version or "")
+    if not m:
+        return None
+    try:
+        return datetime(2000 + int(m.group(1)), int(m.group(2)),
+                        int(m.group(3)), tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def ntop_upstream(e, old_up=None):
+    """Compare baked-in .deb versions with the ntop packages index.
+
+    The running image is a local build with no registry upstream, so
+    this index comparison is the only upstream check it gets: drift
+    here must warn, and a build more than 7 days behind the index is
+    escalated by the Security tab (behind_days / drift_since)."""
     want = {"ntopng": e["labels"].get("com.deathstar.ntopng.version"),
             "ntopng-data": e["labels"].get("com.deathstar.ntopng-data.version"),
             "ndpi": e["labels"].get("com.deathstar.ndpi.version")}
@@ -347,44 +427,90 @@ def ntop_upstream(e):
     if drift:
         detail = "ntop packages index is newer: " + ", ".join(
             "%s %s -> %s" % (k, v[0], v[1]) for k, v in drift.items())
+        inst_date = _ntop_version_date(want.get("ntopng"))
+        latest_date = _ntop_version_date(latest.get("ntopng"))
+        behind_days = (int((latest_date - inst_date) / 86400)
+                       if inst_date and latest_date
+                       and latest_date > inst_date else None)
+        # First time this exact drift was seen, carried across runs so
+        # a drift that sits unfixed ages visibly even when the version
+        # stamps cannot be parsed.
+        old_up = old_up or {}
+        drift_since = (old_up.get("drift_since")
+                       if old_up.get("state") == "drift"
+                       and old_up.get("latest") == {k: latest.get(k) for k in want}
+                       and old_up.get("drift_since") else time.time())
+        seen_days = int((time.time() - drift_since) / 86400)
+        if behind_days is not None:
+            detail += "; upstream build is %d day(s) newer" % behind_days
+        if seen_days > 0:
+            detail += "; drift first seen %d day(s) ago" % seen_days
         return {"state": "drift", "detail": detail + base_note,
                 "installed": want, "latest": {k: latest.get(k) for k in want},
+                "behind_days": behind_days, "drift_since": drift_since,
                 "checked_at": time.time()}
-    if not all(latest.get(k) for k in want):
+    if not all(want.get(k) and latest.get(k) for k in want):
         return {"state": "unknown",
-                "detail": "ntop packages index incomplete" + base_note,
+                "detail": "ntop version labels or packages index incomplete; "
+                          "upstream state unknown" + base_note,
                 "installed": want, "checked_at": time.time()}
     state = "drift" if base_note.startswith("; debian") else "current"
     return {"state": state,
             "detail": ("ntop .debs match packages.ntop.org index "
                        "(ntopng %s)" % want["ntopng"]) + base_note,
             "installed": want, "latest": {k: latest.get(k) for k in want},
-            "checked_at": time.time()}
+            "behind_days": 0, "checked_at": time.time()}
+
+def _entry_digests(e):
+    return {d.split("@", 1)[1] for d in (e.get("repo_digests") or [])
+            if "@" in d}
 
 
 def fing_upstream(e, entries):
-    """Fing identity by layer/digest match, not by assuming local."""
+    """Fing identity by layers + RepoDigest, never by image ID.
+
+    On the classic image store the running Fing image has no
+    RepoTags/RepoDigests and its Id is the config digest, while
+    fing/fing-agent:latest on disk carries the registry manifest
+    digest in RepoDigests (its Id may or may not equal that digest).
+    Comparing Ids therefore reads as perpetual drift. Identity is:
+    running layers == tagged layers, and the Docker Hub digest ==
+    a tagged RepoDigest (or the tagged Id, when that is the manifest
+    digest). Identical layers + matching RepoDigest = current."""
     digest, pushed = hub_digest("fing/fing-agent", "latest")
-    tagged = [x for x in entries if x["ref"] == "fing/fing-agent:latest"
-              and x["role"] != "running"]
-    layer_match = bool(tagged and e["layers"]
-                       and tagged[0]["layers"] == e["layers"])
+    tagged = next((x for x in entries
+                   if x["ref"] == "fing/fing-agent:latest"
+                   and x["role"] == "reference"), None)
+    running = next((x for x in entries
+                    if x["ref"] == "fing/fing-agent:latest"
+                    and x["role"] == "running"), None)
+    if tagged is None:
+        return {"state": "unknown",
+                "detail": "no fing/fing-agent:latest reference image on "
+                          "disk, so the running image's identity cannot "
+                          "be proven by layers",
+                "remote_digest": digest, "remote_pushed": pushed,
+                "layer_match": False, "checked_at": time.time()}
+    layer_match = bool(running and running.get("layers")
+                       and running["layers"] == tagged.get("layers"))
     identity = ("running image layers exactly match fing/fing-agent:latest "
                 "on disk" if layer_match else
                 "running image layers do NOT match the tagged fing image")
-    tagged_id = tagged[0]["image_id"] if tagged else None
-    if digest and tagged_id and digest == tagged_id:
+    tagged_digests = _entry_digests(tagged)
+    if tagged.get("image_id"):
+        tagged_digests.add(tagged["image_id"])
+    if not digest:
+        state, detail = "unknown", identity + "; registry gave no digest"
+    elif digest in tagged_digests:
         state = "current" if layer_match else "drift"
-        detail = identity + "; Docker Hub latest digest matches the tagged image"
-    elif digest:
+        detail = (identity + "; Docker Hub latest digest matches the "
+                  "tagged image's RepoDigest")
+    else:
         state = "drift"
         detail = identity + "; Docker Hub latest has moved since the local pull"
-    else:
-        state, detail = "unknown", identity + "; registry gave no digest"
     return {"state": state, "detail": detail, "remote_digest": digest,
             "remote_pushed": pushed, "layer_match": layer_match,
             "checked_at": time.time()}
-
 
 def host_browsers():
     """Firefox/Chromium: apt suite is not named *-security, so check Mozilla."""
@@ -431,12 +557,17 @@ def tool_version(name):
 
 
 def scan(entries, fresh_sbom):
+    if not any(e.get("role") in ("running", "cron") for e in entries):
+        raise InventoryError("scan would cover no running/cron image; "
+                             "refusing to write an empty all-clear summary")
     (SCAN / "sbom").mkdir(parents=True, exist_ok=True)
     log("grype db update")
     r = run(LOW + [str(BIN / "grype"), "db", "update"], timeout=900)
     db_ok = r.returncode == 0
+    db_error = None
     if not db_ok:
-        log("grype db update failed: " + (r.stderr or r.stdout)[-300:])
+        db_error = (r.stderr or r.stdout or "grype db update failed").strip()[-300:]
+        log("grype db update failed: " + db_error)
     results = []
     for e in entries:
         if not e.get("image_id"):
@@ -477,11 +608,14 @@ def scan(entries, fresh_sbom):
         "tools": {"syft": tool_version("syft"), "grype": tool_version("grype"),
                   "trivy": "not installed (second vuln DB; Syft+Grype cover this)"},
         "grype_db_updated": db_ok,
+        "grype_db_error": db_error,
         "images": results,
         "totals_running_cron": {
             "fixable_critical": sum(x["fixable_critical"] for x in live),
             "fixable_high": sum(x["fixable_high"] for x in live),
             "kev": sum(x["kev"] for x in live),
+            "kev_unfixable": sum(len(x.get("kev_unfixable_ids") or [])
+                                 for x in live),
             "images_with_fixable_high_or_critical":
                 sum(1 for x in live if x["fixable_critical"] or x["fixable_high"]),
             "scan_errors": sum(1 for x in live if x.get("error")),
@@ -502,7 +636,7 @@ def summarize(e, sbom, data):
     out["sbom"] = str(sbom)
     counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
     fixable = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
-    top, kev_ids = [], set()
+    top, kev_ids, kev_unfixable_ids = [], set(), set()
     for m in data.get("matches") or []:
         v = m.get("vulnerability") or {}
         sev = (v.get("severity") or "").capitalize()
@@ -515,16 +649,24 @@ def summarize(e, sbom, data):
         kev = v.get("knownExploited") or []
         if kev:
             kev_ids.add(v.get("id"))
-        if is_fixable and sev in ("Critical", "High"):
+            if not is_fixable:
+                kev_unfixable_ids.add(v.get("id"))
+        # A known-exploited CVE is listed even with no fix available
+        # and whatever its severity: "no fix yet" is exactly when it
+        # must not disappear from the Security tab.
+        if kev or (is_fixable and sev in ("Critical", "High")):
             art = m.get("artifact") or {}
             top.append({"id": v.get("id"), "severity": sev,
                         "package": art.get("name"),
                         "installed": art.get("version"),
                         "fixed_in": (fix.get("versions") or [None])[0],
+                        "fixable": is_fixable,
                         "kev": bool(kev)})
     # De-dupe identical id+package rows, critical first.
     seen, dedup = set(), []
-    for t in sorted(top, key=lambda x: (x["severity"] != "Critical", x["id"] or "")):
+    for t in sorted(top, key=lambda x: (not x["kev"],
+                                        x["severity"] != "Critical",
+                                        x["id"] or "")):
         k = (t["id"], t["package"], t["installed"])
         if k not in seen:
             seen.add(k)
@@ -534,6 +676,7 @@ def summarize(e, sbom, data):
                fixable_high=fixable["High"],
                fixable_medium=fixable["Medium"],
                kev=len(kev_ids), kev_ids=sorted(x for x in kev_ids if x),
+               kev_unfixable_ids=sorted(x for x in kev_unfixable_ids if x),
                top=dedup[:12], top_total=len(dedup))
     distro = ((data.get("source") or {}).get("target") or {})
     out["distro"] = distro.get("distro") if isinstance(distro, dict) else None
@@ -564,7 +707,29 @@ def main():
         prev = json.loads(MANIFEST.read_text())
     except Exception:
         pass
-    entries = check_upstream(inventory(), prev)
+    try:
+        entries = check_upstream(inventory(), prev)
+    except Exception as ex:
+        # Docker down / partial inventory: keep the previous reports
+        # (their findings and original timestamps stand) and stamp
+        # them inventory_error so the Security tab and audit warn
+        # unknown immediately. Never overwrite with a fresh empty
+        # report. With no previous report, write an explicitly
+        # error-marked empty stub, which readers treat as unknown.
+        detail = "%s: %s" % (type(ex).__name__, ex)
+        log("inventory failed, preserving previous reports: " + detail)
+        mark = {"at": time.time(), "detail": detail}
+        for path, stub in ((MANIFEST, {"entries": [], "host_browsers": []}),
+                           (SUMMARY, {"images": [], "totals_running_cron": {}})):
+            try:
+                data = json.loads(path.read_text())
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                data = dict(stub, generated_at=time.time())
+            data["inventory_error"] = mark
+            atomic_json(path, data)
+        return 2
     manifest = {"generated_at": time.time(),
                 "generated_iso": datetime.now(timezone.utc).isoformat(),
                 "entries": entries, "host_browsers": host_browsers(),
@@ -573,7 +738,21 @@ def main():
     atomic_json(MANIFEST, manifest)
     log("manifest: %d entries -> %s" % (len(entries), MANIFEST))
     if mode != "manifest":
-        summary = scan(entries, fresh_sbom=(mode == "weekly"))
+        try:
+            summary = scan(entries, fresh_sbom=(mode == "weekly"))
+        except Exception as ex:
+            detail = "%s: %s" % (type(ex).__name__, ex)
+            log("scan failed, preserving previous summary: " + detail)
+            try:
+                data = json.loads(SUMMARY.read_text())
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                data = {"generated_at": time.time(), "images": [],
+                        "totals_running_cron": {}}
+            data["inventory_error"] = {"at": time.time(), "detail": detail}
+            atomic_json(SUMMARY, data)
+            return 2
         atomic_json(SUMMARY, summary)
         t = summary["totals_running_cron"]
         log("scan done: running+cron fixable critical=%d high=%d kev=%d "

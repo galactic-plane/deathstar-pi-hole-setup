@@ -531,7 +531,7 @@ def _model_classify(text, cache_key):
         "stream": False,
         "format": _MODEL_SCHEMA,
         "keep_alive": "5m",
-        "options": {"temperature": 0, "seed": 42,
+        "options": {"temperature": 0, "seed": 42, "num_thread": 2,
                     "num_ctx": 4096, "num_predict": 220},
         "messages": [{"role": "user",
                       "content": _MODEL_PROMPT % notes}],
@@ -812,18 +812,39 @@ def _containers():
             "_has_digest": bool(digests),
             "_created": im.get("Created"),
             "identity": None,
+            "_identity_unknown": None,
         })
-        if name == "FingAgent" and fing_tagged and \
-                (im.get("RootFS") or {}).get("Layers") == \
-                (fing_tagged.get("RootFS") or {}).get("Layers"):
-            td = fing_tagged.get("RepoDigests") or []
-            rows[-1]["identity"] = ("layers exactly match "
-                                    "fing/fing-agent:latest on disk")
-            if td and "@" in td[0]:
-                rows[-1]["_digest"] = td[0].split("@", 1)[1]
-                rows[-1]["_has_digest"] = True
+        if name == "FingAgent":
+            # Classic image store: running Id is the config digest and
+            # it has no RepoTags/RepoDigests, so identity is proven
+            # only by exact layer match with the tagged image, whose
+            # RepoDigest is the registry manifest digest. Anything
+            # else is unknown -- never "local" and never drift by Id.
+            if fing_tagged and (im.get("RootFS") or {}).get("Layers") and \
+                    (im.get("RootFS") or {}).get("Layers") == \
+                    (fing_tagged.get("RootFS") or {}).get("Layers"):
+                td = fing_tagged.get("RepoDigests") or []
+                rows[-1]["identity"] = ("layers exactly match "
+                                        "fing/fing-agent:latest on disk")
+                if td and "@" in td[0]:
+                    rows[-1]["_digest"] = td[0].split("@", 1)[1]
+                    rows[-1]["_has_digest"] = True
+                else:
+                    rows[-1]["_identity_unknown"] = (
+                        "layers match fing/fing-agent:latest on disk but "
+                        "it carries no RepoDigest to compare with Docker Hub")
+            else:
+                rows[-1]["_identity_unknown"] = (
+                    "running image layers do not match (or there is no) "
+                    "fing/fing-agent:latest reference image on disk; "
+                    "identity unknown")
     # Registry checks in parallel; each is independent and may fail alone.
     def verdict(row):
+        if row.get("_identity_unknown"):
+            return {"state": "unknown", "repo": "fing/fing-agent",
+                    "tag": "latest", "priority": "unknown",
+                    "priority_detail": row["_identity_unknown"],
+                    "detail": row["_identity_unknown"]}
         v = _check_image(row["image"], row["_digest"], row["_has_digest"],
                          created=row.get("_created"))
         if row.get("identity"):
@@ -847,6 +868,7 @@ def _containers():
     for r, v in zip(rows, verdicts):
         r["update"] = v
         r.pop("_digest"), r.pop("_has_digest"), r.pop("_created", None)
+        r.pop("_identity_unknown", None)
     rows.sort(key=lambda r: r["name"].lower())
     used = {c["Image"] for c in cs}
     others = []
@@ -881,8 +903,13 @@ def _monitoring():
     scan = _load_json_file(SCAN_FILE)
     now = time.time()
     scan_age = (now - scan["generated_at"]) if scan and scan.get("generated_at") else None
+    manifest_age = ((now - manifest["generated_at"])
+                    if manifest and manifest.get("generated_at") else None)
     return {"manifest": manifest, "scan": scan, "scan_age_seconds": scan_age,
-            "scan_stale": scan_age is None or scan_age > SCAN_STALE_SECONDS}
+            "scan_stale": scan_age is None or scan_age > SCAN_STALE_SECONDS,
+            "manifest_age_seconds": manifest_age,
+            "manifest_stale": (manifest_age is None
+                               or manifest_age > SCAN_STALE_SECONDS)}
 
 
 def _security_items(containers, apt, mon):
@@ -910,11 +937,37 @@ def _security_items(containers, apt, mon):
                 "model_upgraded": u.get("model_upgraded"),
                 "model_status": u.get("model_status"),
                 "release_url": u.get("release_url")})
+        if u.get("state") == "unknown" and u.get("priority") == "unknown":
+            items.append({"kind": "upstream-unknown", "name": c["name"],
+                          "image": c["image"], "priority": "unknown",
+                          "detail": u.get("priority_detail") or u.get("detail")})
         if u.get("stale_pinned"):
             items.append({"kind": "stale-pinned", "name": c["name"],
                           "image": c["image"], "priority": "unknown",
                           "detail": u.get("detail")})
     scan = mon.get("scan") or {}
+    manifest = mon.get("manifest") or {}
+    # Docker/inventory failure: the monitor preserves the previous
+    # reports and stamps inventory_error. That is unknown right now,
+    # however fresh the preserved findings still look.
+    inv_err = scan.get("inventory_error") or manifest.get("inventory_error")
+    if inv_err:
+        items.append({"kind": "inventory-error", "name": "Image monitor",
+                      "priority": "unknown",
+                      "detail": ("last image-monitor run could not prove "
+                                 "the Docker inventory (%s); previous "
+                                 "findings are preserved, current state "
+                                 "is unknown, not all-clear"
+                                 % (inv_err.get("detail") or "inventory failed"))})
+    if mon.get("manifest_stale"):
+        items.append({"kind": "manifest-stale", "name": "Local-image manifest",
+                      "priority": "unknown",
+                      "detail": ("no local-image manifest on record; upstream "
+                                 "drift state is unknown" if not manifest else
+                                 "local-image manifest is %.1f days old; "
+                                 "upstream drift state is unknown, not "
+                                 "all-clear"
+                                 % ((mon.get("manifest_age_seconds") or 0) / 86400))})
     if mon["scan_stale"]:
         items.append({"kind": "scan-stale", "name": "Image CVE scan",
                       "priority": "unknown",
@@ -922,38 +975,77 @@ def _security_items(containers, apt, mon):
                                  "last image scan is %.1f days old; CVE state "
                                  "is unknown, not all-clear"
                                  % ((mon["scan_age_seconds"] or 0) / 86400))})
-    for im in scan.get("images") or []:
-        if im.get("role") not in ("running", "cron"):
-            continue
+    live_images = [im for im in scan.get("images") or []
+                   if im.get("role") in ("running", "cron")]
+    if scan and not live_images:
+        items.append({"kind": "scan-empty", "name": "Image CVE scan",
+                      "priority": "unknown",
+                      "detail": ("last image scan covered no running/cron "
+                                 "image (was Docker down?); CVE state is "
+                                 "unknown, not all-clear")})
+    if scan and scan.get("grype_db_updated") is not True:
+        items.append({"kind": "grype-db", "name": "Grype vulnerability DB",
+                      "priority": "unknown",
+                      "detail": ("Grype DB update failed on the last scan, "
+                                 "so newer CVEs are unknown (scan ran "
+                                 "against the previous DB)%s"
+                                 % ((": " + str(scan["grype_db_error"])[:200])
+                                    if scan.get("grype_db_error") else ""))})
+    for im in live_images:
         if im.get("error"):
             items.append({"kind": "scan-error", "name": im.get("name"),
                           "image": im.get("ref"), "priority": "unknown",
                           "detail": "CVE scan failed: %s" % im["error"]})
-        elif im.get("fixable_critical") or im.get("fixable_high"):
+        # KEV surfaces regardless of fix availability or severity:
+        # a known-exploited CVE with no fix yet is high priority,
+        # not invisible because fixable counts are zero.
+        if im.get("fixable_critical") or im.get("fixable_high") or im.get("kev"):
             top = ", ".join("%s %s->%s" % (t.get("id"), t.get("package"),
-                                           t.get("fixed_in"))
+                                           t.get("fixed_in") or "no fix")
                             for t in (im.get("top") or [])[:4])
+            kev_ids = im.get("kev_ids") or []
+            unfixable = im.get("kev_unfixable_ids") or []
             items.append({
                 "kind": "cve", "name": im.get("name"), "image": im.get("ref"),
                 "priority": "high",
                 "fixable_critical": im.get("fixable_critical"),
                 "fixable_high": im.get("fixable_high"),
-                "kev": im.get("kev"), "kev_ids": im.get("kev_ids"),
+                "kev": im.get("kev"), "kev_ids": kev_ids,
+                "kev_unfixable_ids": unfixable,
                 "scanned_at": im.get("scanned_at"),
-                "detail": "%d fixable critical, %d fixable high%s%s" % (
+                "detail": "%d fixable critical, %d fixable high%s%s%s" % (
                     im.get("fixable_critical") or 0,
                     im.get("fixable_high") or 0,
-                    ("; %d known-exploited (KEV)" % im["kev"]) if im.get("kev") else "",
+                    ("; %d known-exploited (KEV: %s)"
+                     % (im["kev"], ", ".join(kev_ids) or "?"))
+                    if im.get("kev") else "",
+                    ("; KEV with no fix available: %s"
+                     % ", ".join(unfixable)) if unfixable else "",
                     ("; e.g. " + top) if top else "")})
-    manifest = mon.get("manifest") or {}
+    # Images already flagged as a release/repush from the container
+    # check (ntopng/Fing verdicts are overlaid from the manifest)
+    # must not be duplicated as upstream-drift below.
+    flagged_images = {i.get("image") for i in items
+                      if i["kind"] in ("release", "repushed",
+                                       "upstream-unknown")}
     for e in manifest.get("entries") or []:
         if e.get("role") not in ("running", "cron"):
             continue
         up = e.get("upstream") or {}
-        if up.get("state") in ("drift", "repushed-unknown"):
+        if up.get("state") in ("drift", "repushed-unknown", "unknown",
+                               "local", "local-rollback") \
+                and e.get("ref") not in flagged_images:
+            behind = up.get("behind_days")
+            # ntopng local build >7 days behind the ntop index is
+            # high; other drift is unknown until a human reads what
+            # changed (never guessed normal, never guessed security).
+            priority = ("high" if isinstance(behind, (int, float))
+                        and behind > 7 else "unknown")
             items.append({"kind": "upstream-drift", "name": e.get("name"),
-                          "image": e.get("ref"), "priority": "unknown",
-                          "detail": up.get("detail")})
+                          "image": e.get("ref"), "priority": priority,
+                          "behind_days": behind,
+                          "detail": up.get("detail") or
+                          "upstream state %s" % up.get("state")})
         for w in e.get("warnings") or []:
             if "days old" in w and not any(
                     i["kind"] == "stale-pinned" and i.get("image") == e.get("ref")
@@ -997,7 +1089,8 @@ def _overlay_monitoring(data):
         if im:
             e["scan"] = {k: im.get(k) for k in (
                 "scanned_at", "fixable_critical", "fixable_high",
-                "fixable_medium", "total_matches", "kev", "error")}
+                "fixable_medium", "total_matches", "kev", "kev_ids",
+                "kev_unfixable_ids", "error")}
             e["scan"]["stale"] = mon["scan_stale"]
     for c in data.get("containers") or []:
         im = scan_by_ref.get(c.get("image"))
@@ -1007,16 +1100,63 @@ def _overlay_monitoring(data):
         if im:
             c["scan"] = {k: im.get(k) for k in (
                 "scanned_at", "fixable_critical", "fixable_high",
-                "fixable_medium", "total_matches", "kev", "error")}
+                "fixable_medium", "total_matches", "kev", "kev_ids",
+                "kev_unfixable_ids", "error")}
             c["scan"]["stale"] = mon["scan_stale"]
+    # ntopng (local build) and Fing (classic-store identity) have no
+    # registry verdict of their own in _check_image: their upstream
+    # verdict is the manifest comparison (ntop packages index /
+    # layers+RepoDigest). Overlay it so the Versions row itself
+    # warns when behind instead of reading "local" forever.
+    manifest_by_container = {e.get("container"): e
+                             for e in manifest.get("entries") or []
+                             if e.get("role") == "running"}
+    for c in data.get("containers") or []:
+        e = manifest_by_container.get(c.get("container"))
+        if not e or e.get("repo") not in ("ntopng-arm64", "fing/fing-agent"):
+            continue
+        up = e.get("upstream") or {}
+        state = up.get("state")
+        behind = up.get("behind_days")
+        priority = ("high" if isinstance(behind, (int, float)) and behind > 7
+                    else "unknown")
+        latest = ((up.get("latest") or {}).get("ntopng")
+                  if e.get("repo") == "ntopng-arm64" else None)
+        if state == "current":
+            c["update"] = {"state": "current", "repo": e.get("repo"),
+                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "latest": latest, "behind_days": behind}
+        elif state == "drift":
+            c["update"] = {"state": "update", "repo": e.get("repo"),
+                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "latest": latest, "behind_days": behind,
+                           "priority": priority,
+                           "priority_detail": up.get("detail")}
+        elif state == "repushed-unknown":
+            c["update"] = {"state": "repushed", "repo": e.get("repo"),
+                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "priority": "unknown",
+                           "priority_detail": up.get("detail")}
+        else:
+            c["update"] = {"state": "unknown", "repo": e.get("repo"),
+                           "tag": e.get("tag"),
+                           "detail": up.get("detail") or
+                           "upstream state %s" % state,
+                           "priority": "unknown",
+                           "priority_detail": up.get("detail")}
     data["local_images"] = entries
     data["host_browsers"] = manifest.get("host_browsers") or []
     data["image_scan"] = {
         "generated_at": scan.get("generated_at"),
         "age_seconds": mon["scan_age_seconds"], "stale": mon["scan_stale"],
         "tools": scan.get("tools"), "grype_db_updated": scan.get("grype_db_updated"),
+        "grype_db_error": scan.get("grype_db_error"),
+        "inventory_error": scan.get("inventory_error")
+        or manifest.get("inventory_error"),
         "totals_running_cron": scan.get("totals_running_cron"),
-        "manifest_generated_at": manifest.get("generated_at")}
+        "manifest_generated_at": manifest.get("generated_at"),
+        "manifest_age_seconds": mon.get("manifest_age_seconds"),
+        "manifest_stale": mon.get("manifest_stale")}
     data["security_updates"] = _security_items(
         data.get("containers") or [], data.get("apt") or {}, mon)
     return data

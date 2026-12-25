@@ -374,7 +374,7 @@ def _chat(message, history):
         msgs.append({"role": "user", "content": message})
         payload = {"model": OLLAMA_MODEL, "stream": False,
                    "keep_alive": "5m",
-                   "options": {"temperature": 0.7, "num_ctx": 4096,
+                   "options": {"temperature": 0.7, "num_ctx": 4096, "num_thread": 2,
                                "num_predict": 350},
                    "messages": msgs}
         req = urllib.request.Request(

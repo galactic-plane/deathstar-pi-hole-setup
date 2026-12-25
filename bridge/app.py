@@ -2661,6 +2661,51 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+class BridgeHTTPServer(ThreadingHTTPServer):
+    """HTTP server with a deep accept queue.
+
+    The socketserver default queue is only 5. A burst of browser
+    connections (or a few stalled ones) can fill it, after which new
+    connections time out even though the handler threads are idle.
+    """
+
+    daemon_threads = True
+    request_queue_size = 128
+
+
+class BridgeHTTPSServer(BridgeHTTPServer):
+    """HTTPS server that handshakes in the per-connection thread.
+
+    Wrapping the listening socket makes accept() perform the TLS
+    handshake in the single accept loop: one client that connects and
+    then stalls (flaky remote network, port scan, dead phone) blocks
+    every other HTTPS connection until it goes away. Here the raw
+    socket is accepted first, ThreadingMixIn spawns the connection
+    thread, and only that thread handshakes, with a hard timeout.
+    """
+
+    handshake_timeout = 10
+    connection_timeout = 120
+
+    def __init__(self, server_address, handler_class, ssl_context):
+        self.ssl_context = ssl_context
+        super().__init__(server_address, handler_class)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(self.handshake_timeout)
+            tls_request = self.ssl_context.wrap_socket(request, server_side=True)
+        except Exception as e:
+            print(f"TLS handshake failed from {client_address}: {e}", flush=True)
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        tls_request.settimeout(self.connection_timeout)
+        super().process_request_thread(tls_request, client_address)
+
+
 if __name__ == "__main__":
     threading.Thread(target=refresher, daemon=True).start()
     if CAST_AVAILABLE:
@@ -2672,8 +2717,7 @@ if __name__ == "__main__":
             try:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
-                https = ThreadingHTTPServer(("0.0.0.0", HTTPS_PORT), Handler)
-                https.socket = ctx.wrap_socket(https.socket, server_side=True)
+                https = BridgeHTTPSServer(("0.0.0.0", HTTPS_PORT), Handler, ctx)
                 print(f"Death Star Bridge listening on :{HTTPS_PORT} (https)", flush=True)
                 https.serve_forever()
             except Exception as e:
@@ -2684,6 +2728,6 @@ if __name__ == "__main__":
     # announcements) still reach it at 127.0.0.1:8080, and Cast devices
     # fetch /cast-announce.mp3 over the LAN; _lan_http_blocked refuses
     # every other non-localhost HTTP request.
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = BridgeHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Death Star Bridge listening on :{PORT}", flush=True)
     server.serve_forever()
