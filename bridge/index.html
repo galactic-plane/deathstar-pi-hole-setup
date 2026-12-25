@@ -2892,8 +2892,6 @@ function verBadge(u){
   const labels = {current:"UP TO DATE", update:"UPDATE", repushed:"TAG RE-PUSHED",
     pinned:"DIGEST-PINNED", local:"LOCAL BUILD", error:"COULDN'T CHECK", unknown:"NOT CHECKED"};
   const high = (u.state === "update" || u.state === "repushed") && u.priority === "high";
-  if(u.state === "repushed" && u.priority === "unknown")
-    detail += (detail ? " · " : "") + (u.priority_detail || "priority unknown");
   let label = high ? "SECURITY UPDATE" : (labels[u.state] || esc(u.state));
   let detail = u.detail || "";
   if(u.state === "update" || u.state === "repushed"){
@@ -3025,6 +3023,7 @@ async function fetchVersions(){
 }
 function scanCell(sc){
   if(!sc) return "<span class='ver-badge unknown'>NOT SCANNED</span>";
+  if(sc.unknown) return "<span class='ver-badge unknown'>UNKNOWN — NOT SCANNED</span>" + (sc.error ? "<div class='ver-detail'>" + esc(sc.error) + "</div>" : "");
   if(sc.error) return "<span class='ver-badge unknown'>SCAN FAILED</span><div class='ver-detail'>" + esc(sc.error) + "</div>";
   const bad = (sc.fixable_critical || 0) + (sc.fixable_high || 0);
   const badge = sc.stale ? "<span class='ver-badge unknown'>STALE — UNKNOWN</span>" :
@@ -3071,6 +3070,13 @@ function renderVersions(j){
   const unknownCount = secItems.filter(i => i.priority === "unknown").length;
   const imgScan = d.image_scan || {};
   const scanTotals = imgScan.totals_running_cron || {};
+  // Totals are unknown when a running/cron image changed since the
+  // scan (image_id mismatch): the old counts describe images no
+  // longer running, so the header says unknown, never those counts
+  // and never zeroes in their place.
+  const totalsUnknown = imgScan.totals_unknown === true ||
+    (imgScan.generated_at && !imgScan.totals_running_cron);
+  const totalsMismatch = (imgScan.totals_mismatch || []).filter(Boolean);
   $("versions-summary").textContent = highCount ?
     highCount + " SECURITY ITEM" + (highCount === 1 ? "" : "S") :
     (unknownCount ? unknownCount + " UNKNOWN — CHECK" :
@@ -3082,9 +3088,13 @@ function renderVersions(j){
     kvRow("Container images with something newer", imageUpdates) +
     kvRow("Image CVE scan", imgScan.generated_at ?
       agoStr(imgScan.generated_at) + (imgScan.stale ? " — STALE (unknown, not all-clear)" : "") +
-      " · fixable critical " + (scanTotals.fixable_critical || 0) +
-      ", high " + (scanTotals.fixable_high || 0) +
-      ", KEV " + (scanTotals.kev || 0) : "never — unknown, not all-clear") +
+      (totalsUnknown ?
+        " · totals UNKNOWN — image changed since the scan" +
+        (totalsMismatch.length ? " (" + totalsMismatch.join(", ") + ")" : "") +
+        "; old counts not shown, rescan needed" :
+        " · fixable critical " + (scanTotals.fixable_critical || 0) +
+        ", high " + (scanTotals.fixable_high || 0) +
+        ", KEV " + (scanTotals.kev || 0)) : "never — unknown, not all-clear") +
     kvRow("Security items (high / unknown)", highCount + " / " + unknownCount) +
     kvRow("Reboot required", apt.reboot_required ? "yes" : "no");
 
@@ -3263,7 +3273,7 @@ function gkBytes(n){ if(n===null||n===undefined) return "\u2014"; const u=["B","
 async function fetchGatekeeper(){
   try{
     const r=await fetch("/api/gatekeeper"); const j=await r.json();
-    if(!j.ok){ $("gk-status").textContent="OFFLINE";
+    if(!j.ok){ $("gk-status").textContent=j.configured===false?"NOT CONFIGURED":"OFFLINE";
       $("gk-head").innerHTML="<div class='kv'><span>"+esc(j.error||"unreachable")+"</span><b>\u2014</b></div>"; return; }
     const v=j.vitals||{}, sw=j.software||{}, ts=j.tailscale||{};
     $("gk-status").textContent=j.stale?"STALE":"ONLINE";
@@ -3295,15 +3305,16 @@ async function fetchGatekeeper(){
       ["LAN", (v.ips&&v.ips.eth0)||"\u2014"],
       ["Tailnet", ts.ip||"\u2014"],
       ["Tailscale", (ts.state||"\u2014")+(ts.peers_total!=null?" \u00b7 "+ts.peers_online+"/"+ts.peers_total+" peers online":"")],
-      ["Firewall (UFW)", sw.ufw_active?"active":"INACTIVE"],
+      ["Firewall (UFW)", (sw.ufw_active===true?"active":sw.ufw_active===false?"INACTIVE":"unknown")+(sw.ufw_detail?" \u2014 "+sw.ufw_detail:"")],
       ["SSH", svc.ssh||"\u2014"],["Gatekeeper API", svc["gatekeeper-api"]||"\u2014"],
       ["Unattended upgrades", svc["unattended-upgrades"]||"\u2014"],
 ]);
     const listening = sw.listening || [];
     $("gk-network").innerHTML += "<div class='gk-listening'><span>Listening</span><div>" + (listening.length ? listening.map(x=>"<code>"+esc(x)+"</code>").join("") : "<b>\u2014</b>") + "</div></div>";
-    const ups=sw.upgradable||[];
-    $("gk-updates-count").textContent=ups.length?ups.length+" WAITING":"UP TO DATE";
-    $("gk-updates").innerHTML=(ups.length?gkKv(ups.slice(0,50).map(u=>[u.name,u.candidate||""]))
+    const ups=Array.isArray(sw.upgradable)?sw.upgradable:null;
+    $("gk-updates-count").textContent=ups===null?"UNKNOWN":ups.length?ups.length+" WAITING":"UP TO DATE";
+    $("gk-updates").innerHTML=(ups===null?gkKv([["apt check failed \u2014 update state unknown", sw.apt_error||"\u2014"]])
+      :ups.length?gkKv(ups.slice(0,50).map(u=>[u.name,u.candidate||""]))
       :"<div class='kv'><span>No package updates waiting</span><b>\u2014</b></div>")+
       gkKv([["apt lists age", sw.apt_lists_age_s!=null?uptimeStr(sw.apt_lists_age_s):"\u2014"]]);
   }catch(e){ $("gk-status").textContent="OFFLINE";

@@ -122,6 +122,22 @@ gatekeeper/*
 !gatekeeper/gatekeeper_api.py
 !gatekeeper/gatekeeper-api.service
 
+# Gatekeeper unlock page (gatekeeper/unlock/): the reviewed source and the placeholder example only. The TLS
+# certificate and key, the SSH unlock key, the pinned initramfs host key and local_config.json (the machine
+# addresses) stay on the appliance
+!gatekeeper/unlock/
+gatekeeper/unlock/*
+!gatekeeper/unlock/gatekeeper-unlock.service
+!gatekeeper/unlock/index.html
+!gatekeeper/unlock/local_config.example.json
+!gatekeeper/unlock/three.min.js
+!gatekeeper/unlock/unlock_server.py
+gatekeeper/unlock/*.pem
+gatekeeper/unlock/*.key
+gatekeeper/unlock/id_ed25519*
+gatekeeper/unlock/*known_hosts*
+gatekeeper/unlock/local_config.json
+
 # Image monitoring state (bridge/image_monitor.py): generated on the Pi, never committed
 local_images_manifest.json
 image_scan_summary.json

@@ -211,8 +211,11 @@ def _cmd_security(ctx):
         if not isinstance(c, dict):
             continue
         upd = c.get("update") or {}
-        if upd.get("state") == "unknown" \
-                and upd.get("priority") == "unknown" \
+        # Registry "error" rows (incl. old caches written without a
+        # priority) are unknown here too: a failed check must never
+        # read as an all-clear.
+        if upd.get("state") in ("unknown", "error") \
+                and upd.get("priority") in ("unknown", None) \
                 and c.get("name") not in unknown_names \
                 and c.get("name") not in seen:
             unknowns.append({"name": c.get("name"),
@@ -271,6 +274,8 @@ def _cmd_versions(ctx):
         state = u.get("state") or "?"
         if u.get("priority") == "high":
             state = "SECURITY UPDATE"
+        elif state == "error":
+            state = "unknown (registry error)"
         elif state == "update":
             state = "update (%s)" % (u.get("priority") or "unknown")
         lines.append("%-18s %-42s %s" % (c.get("name", "?"),

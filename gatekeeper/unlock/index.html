@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Gatekeeper — Death Star Unlock</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='38%25' cy='30%25' r='80%25'%3E%3Cstop offset='0' stop-color='%23c9ccd4'/%3E%3Cstop offset='.5' stop-color='%23666c78'/%3E%3Cstop offset='1' stop-color='%23111418'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='29' fill='url(%23g)'/%3E%3Crect x='3' y='30' width='58' height='4' fill='%23090a0c'/%3E%3Ccircle cx='43' cy='23' r='8' fill='%2315171c' stroke='%238a8f98'/%3E%3Ccircle cx='43' cy='23' r='2.6' fill='%23ff2e3f'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="/favicon.svg">
+<meta name="theme-color" content="#000000">
+<style>
+  *{box-sizing:border-box} html,body{margin:0;height:100%;background:radial-gradient(circle at 50% 42%,#06284d 0%,#02142c 42%,#00040d 78%);color:#e8f8ff;
+    font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden}
+  #scene{position:fixed;inset:0}
+  .panel{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(440px,92vw);
+    max-height:94vh;overflow-y:auto;
+    background:rgba(0,18,38,.78);border:1px solid rgba(45,205,255,.72);border-radius:14px;padding:22px 24px;
+    box-shadow:0 0 46px rgba(0,180,255,.34),inset 0 0 26px rgba(0,170,255,.10);backdrop-filter:blur(6px)}
+  h1{margin:0 0 2px;font-size:15px;letter-spacing:.34em;color:#54e7ff;font-weight:700;text-shadow:0 0 14px rgba(0,205,255,.85)}
+  .sub{font-size:12px;letter-spacing:.14em;color:#8fd8ef;margin-bottom:14px;text-transform:uppercase}
+  #state{display:flex;align-items:center;gap:9px;font-size:13px;margin-bottom:14px;color:#d8f6ff}
+  .dot{width:10px;height:10px;border-radius:50%;background:#666;box-shadow:0 0 10px currentColor}
+  .dot.up{background:#22e6ff;color:#22e6ff}.dot.waiting{background:#ffb020;color:#ffb020}
+  .dot.down{background:#ff3b30;color:#ff3b30}
+  label{font-size:11px;letter-spacing:.22em;color:#8fd8ef;text-transform:uppercase}
+  input{width:100%;margin:7px 0 14px;padding:13px 14px;font-size:16px;color:#fff;background:rgba(0,10,24,.88);
+    border:1px solid #176f96;border-radius:9px;outline:none}
+  input:focus{border-color:#43dcff;box-shadow:0 0 0 2px rgba(67,220,255,.34),0 0 18px rgba(0,190,255,.28)}
+  button{width:100%;padding:13px;font-size:14px;font-weight:700;letter-spacing:.26em;cursor:pointer;
+    color:#fff;background:linear-gradient(180deg,#087fb5,#034d7d);border:1px solid #43dcff;box-shadow:0 0 20px rgba(0,180,255,.30);border-radius:9px}
+  button:hover:not(:disabled){background:linear-gradient(180deg,#0aa2dc,#05639b)}
+  button:disabled{opacity:.45;cursor:wait}
+  #msg{min-height:20px;margin-top:12px;font-size:13px;color:#aeefff;text-align:center}
+  .note{margin-top:8px;font-size:11px;color:#6fa9c4;text-align:center;line-height:1.5}
+  .panel{transition:opacity 1.2s ease,transform 1.2s ease,filter 1.2s ease}
+  body.warping .panel{opacity:.88;transform:translate(-50%,-50%) scale(.97);filter:saturate(1.35)}
+  body.warp-exit .panel{opacity:0;transform:translate(-50%,-50%) scale(1.12);filter:blur(5px) brightness(1.8)}
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div class="panel">
+  <h1>GATEKEEPER</h1>
+  <div class="sub">Death Star Core Unlock</div>
+  <div id="state"><span class="dot" id="dot"></span><span id="stateText">Checking core…</span></div>
+  <form id="form" autocomplete="off" method="post" action="/api/unlock">
+    <label for="pass">Passkey</label>
+    <input id="pass" name="gk-passkey" type="password" autocomplete="off" autocapitalize="off"
+           autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore
+           placeholder="Enter passkey" required>
+    <button id="btn" type="submit">UNLOCK THE CORE</button>
+  </form>
+  <div id="msg" role="status"></div>
+  <div class="note">Entered fresh every time. Never saved, logged, or autofilled.</div>
+</div>
+<script src="/three.min.js"></script>
+<script>
+(function(){
+"use strict";
+const pass=document.getElementById('pass'),btn=document.getElementById('btn'),
+      msg=document.getElementById('msg'),dot=document.getElementById('dot'),
+      stateText=document.getElementById('stateText');
+function clearPass(){pass.value='';}
+window.addEventListener('pageshow',clearPass);
+window.addEventListener('pagehide',clearPass);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPass();});
+clearPass();
+
+let coreState='down',warpMode='idle',warpStartedAt=0,redirectTimer=0,upSeenAt=0,submitWarp=false;
+const BRIDGE_URL='https://bridge.empire:8443/';
+function startWarp(reason){
+  if(warpMode==='warping'||warpMode==='exit')return;
+  warpMode='warping';warpStartedAt=performance.now();
+  document.body.classList.add('warping');
+  msg.textContent=reason||'Entering warp…';
+}
+function stopWarp(message){
+  if(warpMode==='exit')return;
+  warpMode='idle';submitWarp=false;
+  document.body.classList.remove('warping');
+  if(message)msg.textContent=message;
+}
+function warpToBridge(){
+  if(warpMode==='exit'||warpMode==='exit-pending')return;
+  const elapsed=performance.now()-warpStartedAt;
+  const wait=Math.max(0,3200-elapsed);
+  warpMode='exit-pending';
+  setTimeout(()=>{
+    warpMode='exit';document.body.classList.add('warp-exit');
+    msg.textContent='Core verified — arriving at the Bridge…';
+    setTimeout(()=>{location.replace(BRIDGE_URL);},650);
+  },wait);
+}
+async function poll(){
+  try{
+    const r=await fetch('/api/status',{cache:'no-store'});
+    const d=await r.json(); coreState=d.state;
+    dot.className='dot '+coreState;
+    stateText.textContent = coreState==='up' ? 'deathstar.core is UP — no unlock needed'
+      : coreState==='waiting' ? 'deathstar.core is WAITING for its passkey'
+      : 'deathstar.core is DOWN — not waiting yet';
+    btn.disabled = coreState!=='waiting'||warpMode!=='idle';
+    if(coreState==='up'){
+      if(!upSeenAt)upSeenAt=performance.now();
+      if(submitWarp){warpToBridge();}
+      else if(warpMode==='idle'&&performance.now()-upSeenAt>=2500){
+        startWarp('Core is up — entering warp to the Bridge…');
+        warpToBridge();
+      }
+    }else{
+      upSeenAt=0;
+      if(warpMode==='exit-pending'&&!submitWarp)stopWarp();
+    }
+  }catch(e){ dot.className='dot down'; stateText.textContent='Gatekeeper status unreachable'; }
+}
+poll(); setInterval(poll,2000);
+
+let firing=0;
+document.getElementById('form').addEventListener('submit',async(ev)=>{
+  ev.preventDefault();
+  const value=pass.value; clearPass();
+  if(!value)return;
+  btn.disabled=true; submitWarp=true; startWarp('Passkey transmitted — entering warp while the core wakes…'); firing=1;
+  try{
+    const r=await fetch('/api/unlock',{method:'POST',cache:'no-store',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({passphrase:value})});
+    const d=await r.json();
+    if(d.ok){
+      firing=2;
+      msg.textContent='Unlock accepted — warping until deathstar.core is verified up…';
+      if(d.state==='up')warpToBridge();
+    }else{
+      firing=0;stopWarp(d.message||d.error||'Unlock failed');
+    }
+  }catch(e){ firing=0;stopWarp('Transmission failed'); }
+  poll();
+});
+
+/* ---- Three.js blue hologram Death Star ---- */
+const container=document.getElementById('scene');
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.setClearColor(0x000000,0);
+container.appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+scene.fog=new THREE.FogExp2(0x00152c,.010);
+const camera=new THREE.PerspectiveCamera(42,innerWidth/innerHeight,.1,200);
+camera.position.set(0,1.05,11.5);
+
+const station=new THREE.Group();scene.add(station);
+const HULL_R=3.35;
+let seed=19770525;
+function rng(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;}
+function glowTexture(){
+  const c=document.createElement('canvas');c.width=c.height=256;
+  const x=c.getContext('2d');
+  const g=x.createRadialGradient(128,128,0,128,128,128);
+  g.addColorStop(0,'rgba(120,240,255,.95)');
+  g.addColorStop(.22,'rgba(0,190,255,.48)');
+  g.addColorStop(.58,'rgba(0,90,220,.16)');
+  g.addColorStop(1,'rgba(0,40,160,0)');
+  x.fillStyle=g;x.fillRect(0,0,256,256);
+  return new THREE.CanvasTexture(c);
+}
+const glowTex=glowTexture();
+const stationGlow=new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex,color:0x009dff,
+  transparent:true,opacity:.62,blending:THREE.AdditiveBlending,depthWrite:false}));
+stationGlow.scale.set(11.5,11.5,1);stationGlow.position.z=-1.4;station.add(stationGlow);
+
+/* translucent hologram volume and fresnel rim */
+const hull=new THREE.Mesh(
+  new THREE.SphereGeometry(HULL_R,96,64),
+  new THREE.MeshBasicMaterial({color:0x02284d,transparent:true,opacity:.34,
+    blending:THREE.AdditiveBlending,depthWrite:false}));
+station.add(hull);
+const rimShell=new THREE.Mesh(
+  new THREE.SphereGeometry(HULL_R*1.045,96,64),
+  new THREE.ShaderMaterial({
+    transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,side:THREE.BackSide,
+    vertexShader:'varying vec3 vN;varying vec3 vV;void main(){vec4 mv=modelViewMatrix*vec4(position,1.0);vN=normalize(normalMatrix*normal);vV=normalize(-mv.xyz);gl_Position=projectionMatrix*mv;}',
+    fragmentShader:'varying vec3 vN;varying vec3 vV;void main(){float f=pow(1.0-abs(dot(normalize(vN),normalize(vV))),2.6);gl_FragColor=vec4(vec3(.05,.72,1.0)*f*1.7,f*.82);}'
+  }));
+station.add(rimShell);
+
+function surface(latDeg,lonDeg,r){
+  const lat=latDeg*Math.PI/180,lon=lonDeg*Math.PI/180;
+  return new THREE.Vector3(
+    r*Math.cos(lat)*Math.sin(lon),
+    r*Math.sin(lat),
+    r*Math.cos(lat)*Math.cos(lon));
+}
+function brokenAt(p){
+  if(p.x<2.18)return false;
+  const edge=(p.x-2.18)/1.25;
+  return rng()<edge*.72;
+}
+function makeLineBuilder(allowBroken){
+  const pos=[],col=[];
+  const base=new THREE.Color(0x19d9ff),bright=new THREE.Color(0xbdf6ff),deep=new THREE.Color(0x007dff);
+  return {
+    add(a,b,brightness){
+      if(!allowBroken&&brokenAt(a.clone().add(b).multiplyScalar(.5)))return;
+      pos.push(a.x,a.y,a.z,b.x,b.y,b.z);
+      const c=brightness>.82?bright:(brightness<.42?deep:base);
+      const k=.28+brightness*.88;
+      col.push(c.r*k,c.g*k,c.b*k,c.r*k,c.g*k,c.b*k);
+    },
+    build(opacity){
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+      g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));
+      return new THREE.LineSegments(g,new THREE.LineBasicMaterial({vertexColors:true,
+        transparent:true,opacity:opacity,blending:THREE.AdditiveBlending,depthWrite:false}));
+    }
+  };
+}
+
+/* latitude / longitude hologram grid */
+const grid=makeLineBuilder();
+for(let lat=-82.5;lat<=82.5;lat+=7.5){
+  for(let lon=-180;lon<180;lon+=3){
+    const a=surface(lat,lon,HULL_R+.012),b=surface(lat,lon+3,HULL_R+.012);
+    grid.add(a,b,.38+Math.max(0,a.z/HULL_R)*.48+(Math.abs(lat)<8?.22:0));
+  }
+}
+for(let lon=-180;lon<180;lon+=7.5){
+  for(let lat=-82.5;lat<82.5;lat+=3){
+    const a=surface(lat,lon,HULL_R+.012),b=surface(lat+3,lon,HULL_R+.012);
+    grid.add(a,b,.34+Math.max(0,a.z/HULL_R)*.50);
+  }
+}
+const gridLines=grid.build(.78);station.add(gridLines);
+
+/* dense rectangular surface panels, like the reference hologram */
+const panels=makeLineBuilder();
+for(let i=0;i<1150;i++){
+  const lat=-79+rng()*158;
+  const lon=-88+rng()*176;
+  const w=2+rng()*8.5,h=1.1+rng()*4.6;
+  const bright=.35+rng()*.65;
+  const corners=[[lat,lon],[lat,lon+w],[lat+h,lon+w],[lat+h,lon]];
+  for(let e=0;e<4;e++){
+    const p=corners[e],q=corners[(e+1)%4],steps=4;
+    for(let s=0;s<steps;s++){
+      const a=surface(p[0]+(q[0]-p[0])*s/steps,p[1]+(q[1]-p[1])*s/steps,HULL_R+.026);
+      const b=surface(p[0]+(q[0]-p[0])*(s+1)/steps,p[1]+(q[1]-p[1])*(s+1)/steps,HULL_R+.026);
+      panels.add(a,b,bright);
+    }
+  }
+}
+const panelLines=panels.build(.58);station.add(panelLines);
+
+/* tiny lit data points across the visible hull */
+(function(){
+  const pos=[];
+  for(let i=0;i<1300;i++){
+    const p=surface(-80+rng()*160,-88+rng()*176,HULL_R+.045);
+    if(brokenAt(p))continue;
+    pos.push(p.x,p.y,p.z);
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  station.add(new THREE.Points(g,new THREE.PointsMaterial({color:0x8df3ff,size:.028,
+    transparent:true,opacity:.82,blending:THREE.AdditiveBlending,depthWrite:false})));
+})();
+
+/* unfinished, dissolving right edge */
+const fragments=makeLineBuilder(true);
+for(let y=-2.86;y<=2.86;y+=.075){
+  const xEdge=Math.sqrt(Math.max(.1,HULL_R*HULL_R-y*y));
+  const rows=y<.15?5:3;
+  for(let i=0;i<rows;i++){
+    if(rng()<.20)continue;
+    const yy=y+(rng()-.5)*.055;
+    const z=.10+rng()*.48;
+    const start=xEdge-.18-rng()*.72;
+    const end=xEdge+.08+rng()*(y<.15?.62:.42);
+    fragments.add(new THREE.Vector3(start,yy,z),
+                  new THREE.Vector3(end,yy+(rng()-.5)*.025,z-.04-rng()*.18),
+                  .58+rng()*.42);
+    if(rng()<.42){
+      fragments.add(new THREE.Vector3(end,yy,z),
+                    new THREE.Vector3(end+(rng()-.5)*.08,yy+.05+rng()*.13,z),
+                    .72+rng()*.28);
+    }
+  }
+}
+const fragmentLines=fragments.build(.92);station.add(fragmentLines);
+
+/* equatorial trench: dark band, bright rails, and dense vertical ticks */
+const trenchBand=new THREE.Mesh(
+  new THREE.CylinderGeometry(HULL_R+.018,HULL_R+.018,.24,160,1,true),
+  new THREE.MeshBasicMaterial({color:0x001b38,transparent:true,opacity:.58,
+    side:THREE.DoubleSide,depthWrite:false}));
+station.add(trenchBand);
+function equatorLine(y,radius,color,opacity){
+  const pts=[];
+  for(let i=0;i<=180;i++){
+    const a=i/180*Math.PI*2;
+    pts.push(new THREE.Vector3(Math.sin(a)*radius,y,Math.cos(a)*radius));
+  }
+  const g=new THREE.BufferGeometry().setFromPoints(pts);
+  return new THREE.Line(g,new THREE.LineBasicMaterial({color:color,transparent:true,
+    opacity:opacity,blending:THREE.AdditiveBlending,depthWrite:false}));
+}
+[.13,.085,-.085,-.13].forEach((y,i)=>{
+  station.add(equatorLine(y,Math.sqrt(HULL_R*HULL_R-y*y)+.035,i%2?0x18d9ff:0xa9f4ff,i%2?.72:.96));
+});
+(function(){
+  const ticks=makeLineBuilder();
+  for(let lon=-180;lon<180;lon+=2){
+    ticks.add(surface(-2.1,lon,HULL_R+.045),surface(2.1,lon,HULL_R+.045),.72);
+  }
+  station.add(ticks.build(.66));
+})();
+
+/* superlaser dish — a shallow, flush hologram recess, not a raised plate.
+   The visible dish eases only ~0.15 units below the hull with a smootherstep
+   profile (zero slope at the floor and at the rim). Past the nominal rim the
+   surface follows the hull sphere itself while its alpha feathers to zero,
+   so there is no hard circular edge and the hull wireframe shows through. */
+const dishDir=new THREE.Vector3(0.38,0.42,0.82).normalize();
+const dishGroup=new THREE.Group();
+dishGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),dishDir);
+const DISH_R=1.02;
+const FEATHER_R=1.16;                                      /* alpha reaches 0 here */
+const RIM_Z=Math.sqrt(HULL_R*HULL_R-DISH_R*DISH_R);        /* nominal rim on hull */
+const CENTER_Z=RIM_Z-0.15;                                  /* shallow bowl floor */
+function smoother(q){q=Math.min(1,Math.max(0,q));return q*q*q*(q*(q*6-15)+10);}
+function dishZ(r){
+  if(r<=DISH_R)return CENTER_Z+(RIM_Z-CENTER_Z)*smoother(r/DISH_R);
+  return Math.sqrt(Math.max(0,HULL_R*HULL_R-r*r))-.004;    /* flush feather skirt */
+}
+const dishDeep=new THREE.Color(0x005a8a),dishMid=new THREE.Color(0x00a6d6),
+      dishEdge=new THREE.Color(0x4ce6ff);
+function dishShade(r){
+  const q=Math.min(1,r/DISH_R);
+  return q<.55?dishDeep.clone().lerp(dishMid,q/.55)
+               :dishMid.clone().lerp(dishEdge,(q-.55)/.45);
+}
+function dishAlpha(r){
+  /* strongest at the floor, already faint at the nominal rim, gone at FEATHER_R */
+  if(r<=DISH_R)return .62-.32*smoother(r/DISH_R);
+  return .30*(1-smoother((r-DISH_R)/(FEATHER_R-DISH_R)));
+}
+/* translucent bowl surface with a per-vertex opacity gradient: the grid and
+   panels behind it remain visible, and the rim dissolves into the hull */
+(function(){
+  const RINGS=36,SEGS=96,pos=[],col=[],idx=[];
+  for(let i=0;i<=RINGS;i++){
+    const r=FEATHER_R*i/RINGS,c=dishShade(r),a=dishAlpha(r);
+    for(let j=0;j<=SEGS;j++){
+      const t=j/SEGS*Math.PI*2;
+      pos.push(Math.cos(t)*r,Math.sin(t)*r,dishZ(r));
+      col.push(c.r,c.g,c.b,a);
+    }
+  }
+  for(let i=0;i<RINGS;i++)for(let j=0;j<SEGS;j++){
+    const a=i*(SEGS+1)+j,b=a+SEGS+1;
+    idx.push(a,b,a+1,b,b+1,a+1);
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('aColor',new THREE.Float32BufferAttribute(col,4));
+  g.setIndex(idx);
+  const bowl=new THREE.Mesh(g,new THREE.ShaderMaterial({
+    transparent:true,side:THREE.DoubleSide,depthWrite:false,
+    vertexShader:'attribute vec4 aColor;varying vec4 vColor;void main(){vColor=aColor;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
+    fragmentShader:'varying vec4 vColor;void main(){gl_FragColor=vColor;}'
+  }));
+  bowl.renderOrder=2;dishGroup.add(bowl);
+})();
+/* concentric rings receding into the bowl; outer rings fade into the hull
+   instead of ending in a bright raised rim */
+[.12,.22,.34,.47,.61,.76,.86,.93,.97,1.005].forEach((r)=>{
+  const q=r/DISH_R,pts=[];
+  for(let s=0;s<=96;s++){
+    const a=s/96*Math.PI*2;
+    pts.push(new THREE.Vector3(Math.cos(a)*r,Math.sin(a)*r,dishZ(r)+.008*(1-q)));
+  }
+  const ring=new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({color:dishShade(r).lerp(new THREE.Color(0xe8fdff),.35+.45*q),
+      transparent:true,opacity:.95-.45*smoother(q),
+      blending:THREE.AdditiveBlending,depthWrite:false}));
+  ring.renderOrder=3;dishGroup.add(ring);
+});
+/* radial spokes following the shallow profile, fading out before the rim */
+(function(){
+  const pos=[],col=[];
+  for(let i=0;i<40;i++){
+    const a=i/40*Math.PI*2;
+    for(let s=0;s<10;s++){
+      const r1=.08+(DISH_R-.08)*s/10,r2=.08+(DISH_R-.08)*(s+1)/10;
+      pos.push(Math.cos(a)*r1,Math.sin(a)*r1,dishZ(r1)+.008*(1-r1/DISH_R),
+               Math.cos(a)*r2,Math.sin(a)*r2,dishZ(r2)+.008*(1-r2/DISH_R));
+      const f1=1-.55*smoother((r1/DISH_R-.62)/.38),
+            f2=1-.55*smoother((r2/DISH_R-.62)/.38);
+      const c1=dishShade(r1).lerp(new THREE.Color(0xd8fbff),.30).multiplyScalar(f1),
+            c2=dishShade(r2).lerp(new THREE.Color(0xd8fbff),.30).multiplyScalar(f2);
+      col.push(c1.r,c1.g,c1.b,c2.r,c2.g,c2.b);
+    }
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));
+  const spokes=new THREE.LineSegments(g,new THREE.LineBasicMaterial({vertexColors:true,
+    transparent:true,opacity:.95,blending:THREE.AdditiveBlending,depthWrite:false}));
+  spokes.renderOrder=3;dishGroup.add(spokes);
+})();
+/* no torus rim: a raised tube is exactly what made the dish read as a plate.
+   The feathered alpha edge above is the rim transition. */
+/* emitter core sits on the shallow bowl floor, at the deepest point */
+const dishCore=new THREE.Mesh(new THREE.SphereGeometry(.085,24,16),
+  new THREE.MeshBasicMaterial({color:0xe8fdff}));
+dishCore.position.z=CENTER_Z+0.025;dishCore.renderOrder=4;dishGroup.add(dishCore);
+const dishGlow=new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex,color:0x00c8ff,
+  transparent:true,opacity:.85,blending:THREE.AdditiveBlending,depthWrite:false}));
+dishGlow.scale.set(1.15,1.15,1);dishGlow.position.z=CENTER_Z+0.07;
+dishGlow.renderOrder=4;dishGroup.add(dishGlow);
+station.add(dishGroup);
+
+/* laser beams — children of the station, welded to the dish: tributaries
+   start on the bowl surface and converge out of the sunken emitter. */
+const beamMat=new THREE.MeshBasicMaterial({color:0x62ecff,transparent:true,opacity:0,
+  blending:THREE.AdditiveBlending,depthWrite:false});
+const beams=new THREE.Group();station.add(beams);
+function makeBeam(from,to,radius){
+  const dir=new THREE.Vector3().subVectors(to,from);
+  const len=dir.length();
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(radius,radius,len,10,1,true),beamMat);
+  m.position.copy(from).addScaledVector(dir,.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),dir.normalize());
+  return m;
+}
+(function buildBeams(){
+  const u=new THREE.Vector3(1,0,0).cross(dishDir).normalize();
+  const v=new THREE.Vector3().crossVectors(dishDir,u).normalize();
+  const core=dishDir.clone().multiplyScalar(CENTER_Z+0.025);
+  const focus=core.clone().addScaledVector(dishDir,2.6);
+  [[-.85,.35],[.8,.4],[-.55,-.75],[.65,-.7],[0,.95],[.05,-.98]].forEach(([dx,dy])=>{
+    const r=Math.hypot(dx,dy)*0.92;
+    const rim=dishDir.clone().multiplyScalar(dishZ(r)+.008*(1-r/DISH_R))
+      .addScaledVector(u,dx*0.92).addScaledVector(v,dy*0.92);
+    beams.add(makeBeam(rim,focus,.016));
+  });
+  const tip=focus.clone().addScaledVector(dishDir,8.5);
+  beams.add(makeBeam(focus,tip,.075));
+  beams.add(makeBeam(focus,tip,.028));
+})();
+
+/* moving hologram scan ring */
+const scanRing=equatorLine(0,1,0x35e8ff,.20);station.add(scanRing);
+
+/* deep-blue starfield */
+(function(){
+  const n=2200,pos=new Float32Array(n*3);
+  for(let i=0;i<n;i++){
+    const r=42+Math.random()*55,th=Math.random()*Math.PI*2,ph=Math.acos(2*Math.random()-1);
+    pos[i*3]=r*Math.sin(ph)*Math.cos(th);
+    pos[i*3+1]=r*Math.cos(ph);
+    pos[i*3+2]=r*Math.sin(ph)*Math.sin(th)-18;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  scene.add(new THREE.Points(g,new THREE.PointsMaterial({color:0x6fd8ff,size:.095,
+    transparent:true,opacity:.72,sizeAttenuation:true})));
+})();
+
+/* hyperspace warp streaks: radial tunnel rushing past the camera */
+const WARP_N=900,warpPos=new Float32Array(WARP_N*6),warpSeed=[];
+for(let i=0;i<WARP_N;i++){
+  const a=Math.random()*Math.PI*2,r=2.2+Math.pow(Math.random(),.55)*17;
+  warpSeed.push({x:Math.cos(a)*r,y:Math.sin(a)*r+.58,z:-70+Math.random()*82,s:.65+Math.random()*1.15});
+}
+const warpGeo=new THREE.BufferGeometry();
+warpGeo.setAttribute('position',new THREE.BufferAttribute(warpPos,3));
+const warpLines=new THREE.LineSegments(warpGeo,new THREE.LineBasicMaterial({
+  color:0xbdf4ff,transparent:true,opacity:0,blending:THREE.AdditiveBlending,depthWrite:false}));
+warpLines.frustumCulled=false;scene.add(warpLines);
+let warpFactor=0;
+let mx=0,my=0;
+addEventListener('pointermove',e=>{mx=e.clientX/innerWidth-.5;my=e.clientY/innerHeight-.5;});
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+station.position.y=.78;
+const clock=new THREE.Clock();
+(function animate(){
+  requestAnimationFrame(animate);
+  const t=clock.getElapsedTime();
+  station.rotation.y=-.04+Math.sin(t*.16)*.18;
+  station.rotation.x=Math.sin(t*.11)*.025;
+  station.position.y=.78+Math.sin(t*.55)*.075;
+  camera.position.x+=(mx*1.55-camera.position.x)*.035;
+  camera.position.y+=(1.05-my*1.05-camera.position.y)*.035;
+  camera.lookAt(0,.58,0);
+  const warpTarget=(warpMode==='warping'||warpMode==='exit-pending'||warpMode==='exit')?1:0;
+  warpFactor+=(warpTarget-warpFactor)*(warpTarget?0.022:0.055);
+  if(warpFactor<.001&&!warpTarget)warpFactor=0;
+  camera.fov=42+34*warpFactor;camera.updateProjectionMatrix();
+  station.scale.setScalar(1-.42*warpFactor);
+  station.position.z=-4.5*warpFactor;
+  warpLines.material.opacity=.92*warpFactor;
+  if(warpFactor>0){
+    const speed=1.1+46*warpFactor*warpFactor;
+    for(let i=0;i<WARP_N;i++){
+      const w=warpSeed[i];w.z+=speed*w.s*.016;
+      if(w.z>13){w.z=-70-Math.random()*8;
+        const a=Math.random()*Math.PI*2,r=2.2+Math.pow(Math.random(),.55)*17;
+        w.x=Math.cos(a)*r;w.y=Math.sin(a)*r+.58;}
+      const len=.25+7.5*warpFactor*w.s,o=i*6;
+      warpPos[o]=w.x;warpPos[o+1]=w.y;warpPos[o+2]=w.z-len;
+      warpPos[o+3]=w.x;warpPos[o+4]=w.y;warpPos[o+5]=w.z;
+    }
+    warpGeo.attributes.position.needsUpdate=true;
+  }
+  const flicker=.965+.025*Math.sin(t*23)+.010*Math.sin(t*57);
+  gridLines.material.opacity=.78*flicker;
+  panelLines.material.opacity=.58*flicker;
+  fragmentLines.material.opacity=.92*flicker;
+  stationGlow.material.opacity=.58+.07*Math.sin(t*1.7);
+  const scanY=((t*.42)%6.5)-3.25;
+  scanRing.position.y=scanY;
+  const scanR=Math.sqrt(Math.max(.05,HULL_R*HULL_R-scanY*scanY))+.045;
+  scanRing.scale.set(scanR,1,scanR);
+  scanRing.material.opacity=.16*(1-Math.abs(scanY)/3.4);
+  const pulse=.72+.28*Math.sin(t*3.1);
+  dishCore.scale.setScalar(coreState==='waiting'?1+.24*pulse:1);
+  dishGlow.material.opacity=coreState==='waiting'?.80+.18*pulse:.82;
+  const target=firing===2?.95:firing===1?.5:(coreState==='waiting'?.13*pulse:0);
+  beamMat.opacity+=(target-beamMat.opacity)*.06;
+  if(firing===2&&beamMat.opacity>.9)setTimeout(()=>{firing=0;},2600);
+  renderer.render(scene,camera);
+})();
+})();
+</script>
+</body>
+</html>

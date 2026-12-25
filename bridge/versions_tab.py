@@ -277,8 +277,11 @@ def _check_image(ref, local_digest, has_registry_digest, created=None):
             tags, remote_digest = _ghcr(repo, tag)
             pushed = None
         else:
+            detail = "registry %s isn't one this checker knows" % registry
             return {"state": "unknown", "repo": repo, "tag": tag,
-                    "detail": "registry %s isn't one this checker knows" % registry}
+                    "detail": detail, "priority": "unknown",
+                    "priority_detail": detail + "; security priority "
+                                       "unknown, not all-clear"}
     except urllib.error.HTTPError as e:
         if e.code == 404:
             # A locally built image still carries a RepoDigest, so it
@@ -286,11 +289,17 @@ def _check_image(ref, local_digest, has_registry_digest, created=None):
             # such repository. That is a local build, not an error.
             return {"state": "local", "repo": repo, "tag": tag,
                     "detail": "built on the Pi; not in any registry"}
+        detail = "registry check failed (HTTP %s)" % e.code
         return {"state": "error", "repo": repo, "tag": tag,
-                "detail": "registry check failed (HTTP %s)" % e.code}
+                "detail": detail, "priority": "unknown",
+                "priority_detail": detail + "; security priority "
+                                   "unknown, not all-clear"}
     except Exception as e:
+        detail = "registry check failed (%s)" % type(e).__name__
         return {"state": "error", "repo": repo, "tag": tag,
-                "detail": "registry check failed (%s)" % type(e).__name__}
+                "detail": detail, "priority": "unknown",
+                "priority_detail": detail + "; security priority "
+                                   "unknown, not all-clear"}
     out = {"repo": repo, "tag": tag, "registry": registry, "pushed": pushed}
     mine = pinned_digest or local_digest
     if pinned_digest:
@@ -800,6 +809,7 @@ def _containers():
         short = _friendly(name).lower().split()[0]
         rows.append({
             "name": _friendly(name), "container": name, "image": ref,
+            "image_id": c["Image"],
             "status": c["State"].get("Status"),
             "health": ((c["State"].get("Health") or {}).get("Status")),
             "created": im.get("Created"),
@@ -849,6 +859,12 @@ def _containers():
                          created=row.get("_created"))
         if row.get("identity"):
             v["detail"] = (row["identity"] + "; " + (v.get("detail") or ""))
+        if v.get("state") in ("error", "unknown") and not v.get("priority"):
+            # A failed/unproven registry check is unknown priority,
+            # never silently absent from the security list.
+            v.update(priority="unknown",
+                     priority_detail=(v.get("detail") or "check failed")
+                     + "; security priority unknown, not all-clear")
         if v.get("state") == "repushed":
             # Same tag, new digest: what changed is unknown until a
             # human inspects it. Never read a repush as "normal".
@@ -919,6 +935,50 @@ def _manifest_age_text(mon):
     return "%.1f days old" % (age / 86400)
 
 
+def _scan_image_mismatches(containers, manifest, scan):
+    """Running/cron scan rows whose image_id no longer matches.
+
+    A scan is only about the exact image_id scanned. If the running
+    container (or the manifest entry, which covers cron images and
+    a fresher manifest) now points at a different image --
+    rebuilt/recreated since the scan, or an image_id is missing so
+    identity cannot be proven -- the old scan must not be inherited
+    by ref/key alone: its CVE counts (or its clean result) say
+    nothing about this image, so CVE state is unknown until a
+    rescan, never the old high and never an all-clear. One shared
+    check so the Security items, the per-image rows, and the
+    Versions header totals can never disagree about it.
+    Returns [(scan_image, authority_label, authority_image_id)].
+    """
+    manifest_by_key = {e.get("key"): e
+                       for e in (manifest or {}).get("entries") or []}
+    containers_by_name = {c.get("container"): c for c in containers or []}
+    containers_by_image = {}
+    for c in containers or []:
+        containers_by_image.setdefault(c.get("image"), c)
+    mismatches = []
+    for im in (scan or {}).get("images") or []:
+        if im.get("role") not in ("running", "cron"):
+            continue
+        authorities = []
+        if im.get("role") == "running":
+            row = containers_by_name.get(im.get("name")) \
+                or containers_by_image.get(im.get("ref"))
+            if row is not None:
+                authorities.append(("running container",
+                                    row.get("image_id")))
+        entry = manifest_by_key.get(im.get("key"))
+        if entry is not None:
+            authorities.append(("manifest", entry.get("image_id")))
+        mismatch = [(label, aid) for label, aid in authorities
+                    if not aid or not im.get("image_id")
+                    or aid != im.get("image_id")]
+        if mismatch:
+            label, aid = mismatch[0]
+            mismatches.append((im, label, aid))
+    return mismatches
+
+
 def _security_items(containers, apt, mon, versions_checked_at=None):
     """Everything the Security tab + daily audit must not miss.
 
@@ -944,7 +1004,8 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                 "model_upgraded": u.get("model_upgraded"),
                 "model_status": u.get("model_status"),
                 "release_url": u.get("release_url")})
-        if u.get("state") == "unknown" and u.get("priority") == "unknown":
+        if u.get("state") in ("unknown", "error") \
+                and u.get("priority") in ("unknown", None):
             items.append({"kind": "upstream-unknown", "name": c["name"],
                           "image": c["image"], "priority": "unknown",
                           "detail": u.get("priority_detail") or u.get("detail")})
@@ -998,7 +1059,21 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                                  "against the previous DB)%s"
                                  % ((": " + str(scan["grype_db_error"])[:200])
                                     if scan.get("grype_db_error") else ""))})
+    mismatch_by_id = {id(im): (label, aid) for im, label, aid in
+                      _scan_image_mismatches(containers, manifest, scan)}
     for im in live_images:
+        if id(im) in mismatch_by_id:
+            label, aid = mismatch_by_id[id(im)]
+            items.append({
+                "kind": "scan-mismatch", "name": im.get("name"),
+                "image": im.get("ref"), "priority": "unknown",
+                "detail": ("last CVE scan is for a different image "
+                           "(image_id mismatch: %s %s, scan %s); this "
+                           "image has not been scanned, so its CVE "
+                           "state is unknown, not all-clear"
+                           % (label, str(aid or "missing")[:19],
+                              str(im.get("image_id") or "missing")[:19]))})
+            continue
         if im.get("error"):
             items.append({"kind": "scan-error", "name": im.get("name"),
                           "image": im.get("ref"), "priority": "unknown",
@@ -1144,23 +1219,57 @@ def _overlay_monitoring(data):
             scan_by_ref.setdefault(im.get("ref"), im)
     for e in entries:
         im = scan_by_key.get(e.get("key"))
-        if im:
+        if im and e.get("image_id") \
+                and im.get("image_id") == e.get("image_id"):
             e["scan"] = {k: im.get(k) for k in (
                 "scanned_at", "fixable_critical", "fixable_high",
                 "fixable_medium", "total_matches", "kev", "kev_ids",
                 "kev_unfixable_ids", "error")}
+            e["scan"]["image_id"] = im.get("image_id")
             e["scan"]["stale"] = mon["scan_stale"]
+        elif im:
+            # Same key (role|container/ref) but a different image:
+            # rebuilt/recreated since the scan (or an image_id is
+            # missing, so identity cannot be proven). The old
+            # image scan -- clean or not -- says nothing about
+            # this one: CVE state is unknown until a rescan,
+            # never inherited by key alone.
+            e["scan"] = {
+                "unknown": True, "stale": True,
+                "error": ("last CVE scan is for a different image "
+                          "(image_id mismatch: manifest %s, scan %s); "
+                          "this image has not been scanned, so its "
+                          "CVE state is unknown, not all-clear"
+                          % ((e.get("image_id") or "missing")[:19],
+                             (im.get("image_id") or "missing")[:19]))}
     for c in data.get("containers") or []:
         im = scan_by_ref.get(c.get("image"))
         if im is None:  # Fing/speedtest refs differ in form; match by name
             im = next((x for x in scan.get("images") or []
                        if x.get("name") == c.get("container")), None)
-        if im:
+        if im and c.get("image_id") \
+                and im.get("image_id") == c.get("image_id"):
             c["scan"] = {k: im.get(k) for k in (
                 "scanned_at", "fixable_critical", "fixable_high",
                 "fixable_medium", "total_matches", "kev", "kev_ids",
                 "kev_unfixable_ids", "error")}
+            c["scan"]["image_id"] = im.get("image_id")
             c["scan"]["stale"] = mon["scan_stale"]
+        elif im:
+            # Same ref/name but a different image: rebuilt/
+            # recreated since the scan (or the row predates
+            # image_id, so identity cannot be proven). The old
+            # image scan -- clean or not -- says nothing about
+            # this one: CVE state is unknown until a rescan,
+            # never inherited by ref alone.
+            c["scan"] = {
+                "unknown": True, "stale": True,
+                "error": ("last CVE scan is for a different image "
+                          "(image_id mismatch: running %s, scan %s); "
+                          "this image has not been scanned, so its "
+                          "CVE state is unknown, not all-clear"
+                          % (str(c.get("image_id") or "missing")[:19],
+                             str(im.get("image_id") or "missing")[:19]))}
     # ntopng (local build) has no registry verdict of its own in
     # _check_image, and Fing's is only proven when its identity is;
     # their upstream verdict is the manifest comparison (ntop
@@ -1209,10 +1318,14 @@ def _overlay_monitoring(data):
             # written. If the manifest has since gone stale, been
             # error-marked, or vanished (empty stub / deleted), a
             # manifest-derived "current" must not survive on the
-            # cached row. Only Fing identity proof from a fresh
+            # cached row. The same holds when a FRESH manifest simply
+            # has no running entry for this container any more: the
+            # manifest that supposedly proved "current" no longer
+            # says so. Only Fing identity proof from a fresh
             # Versions check stands on its own.
             if existing.get("state") == "current" \
-                    and manifest_untrusted \
+                    and (manifest_untrusted
+                         or existing.get("source") == "manifest") \
                     and not (c.get("identity") and versions_fresh
                              and existing.get("source") != "manifest"
                              and (not isinstance(inv_err_at, (int, float))
@@ -1226,10 +1339,14 @@ def _overlay_monitoring(data):
                 elif not manifest:
                     why = ("no local-image manifest on record; the "
                            "cached row last said current")
-                else:
+                elif stale:
                     why = ("local-image manifest is %s (stale); "
                            "the cached row last said current"
                            % _manifest_age_text(mon))
+                else:
+                    why = ("fresh local-image manifest has no running "
+                           "entry for this container; the cached row "
+                           "last said current (manifest-derived)")
                 detail = (why + " but upstream state is now "
                           "unknown, not all-clear")
                 c["update"] = {"state": "unknown", "repo": target_repo,
@@ -1340,6 +1457,20 @@ def _overlay_monitoring(data):
                            "checked_at": manifest_checked}
     data["local_images"] = entries
     data["host_browsers"] = manifest.get("host_browsers") or []
+    # Header totals guard, same image_id logic as the rows above:
+    # totals_running_cron sums the scanned images, so if any
+    # running/cron image has changed since the scan (or identity
+    # cannot be proven) those counts describe images that are no
+    # longer running. The header must read unknown, never the old
+    # counts -- and never zero counts when a scan covering live
+    # images carries no totals at all.
+    totals_mismatch = _scan_image_mismatches(
+        data.get("containers") or [], manifest, scan)
+    scan_totals = scan.get("totals_running_cron")
+    totals_unknown = bool(totals_mismatch) or bool(
+        scan and any(im.get("role") in ("running", "cron")
+                     for im in scan.get("images") or [])
+        and not (isinstance(scan_totals, dict) and scan_totals))
     data["image_scan"] = {
         "generated_at": scan.get("generated_at"),
         "age_seconds": mon["scan_age_seconds"], "stale": mon["scan_stale"],
@@ -1347,7 +1478,10 @@ def _overlay_monitoring(data):
         "grype_db_error": scan.get("grype_db_error"),
         "inventory_error": scan.get("inventory_error")
         or manifest.get("inventory_error"),
-        "totals_running_cron": scan.get("totals_running_cron"),
+        "totals_running_cron": None if totals_unknown else scan_totals,
+        "totals_unknown": totals_unknown,
+        "totals_mismatch": [im.get("name")
+                            for im, _label, _aid in totals_mismatch],
         "manifest_generated_at": manifest.get("generated_at"),
         "manifest_age_seconds": mon.get("manifest_age_seconds"),
         "manifest_stale": mon.get("manifest_stale")}

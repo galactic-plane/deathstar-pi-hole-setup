@@ -21,6 +21,52 @@ def run(cmd, timeout=8):
     except Exception:
         return ""
 
+def run_rc(cmd, timeout=8):
+    """(returncode, stdout, stderr); failure is data, not empty output."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return 1, "", "%s: %s" % (type(e).__name__, e)
+
+def parse_ufw_enabled(conf_text):
+    """ENABLED= from /etc/ufw/ufw.conf -> True/False, None if unreadable.
+
+    That file is world-readable, unlike the live ruleset. The service
+    runs NoNewPrivileges=true, so `sudo -n ufw status` can never
+    elevate there and its empty output read as a false INACTIVE.
+    `ufw enable`/`ufw disable` maintain ENABLED=, so it is the
+    truthful unprivileged source; anything else is unknown.
+    """
+    for line in (conf_text or "").splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k.strip().upper() == "ENABLED":
+            v = v.strip().strip('"').strip("'").lower()
+            if v in ("yes", "true", "1"):
+                return True
+            if v in ("no", "false", "0"):
+                return False
+            return None
+    return None
+
+def ufw_state(enabled, service_state):
+    """(active, detail): active is True/False, or None when unproven.
+
+    ENABLED=no is decisive (the oneshot unit can still read
+    active/exited after `ufw disable`). ENABLED=yes only proves
+    active when ufw.service also ran; enabled-but-unit-not-active
+    cannot be verified without root, so it reads unknown, never a
+    guessed active or INACTIVE.
+    """
+    if enabled is False:
+        return False, "ufw.conf ENABLED=no"
+    if enabled is True and service_state == "active":
+        return True, "ufw.conf ENABLED=yes; ufw.service active"
+    if enabled is True:
+        return None, ("ufw.conf ENABLED=yes but ufw.service is %s; "
+                      "live ruleset unverified" % (service_state or "unknown"))
+    return None, "ufw.conf ENABLED unreadable; firewall state unknown"
+
 def read(path, default=""):
     try: return Path(path).read_text().strip("\x00\n ")
     except Exception: return default
@@ -113,13 +159,25 @@ def software():
     for line in read("/etc/os-release").splitlines():
         k, _, v = line.partition("=")
         osrel[k] = v.strip('"')
-    upgradable = []
-    for line in run(["apt", "list", "--upgradable"], timeout=30).splitlines():
-        if "/" in line and "upgradable" in line:
-            name = line.split("/")[0]
-            parts = line.split()
-            upgradable.append({"name": name,
-                               "candidate": parts[1] if len(parts) > 1 else None})
+    apt_rc, apt_out, apt_err = run_rc(["apt", "list", "--upgradable"],
+                                      timeout=30)
+    if apt_rc != 0 or not apt_out:
+        # A failed apt check proved nothing: null/error, never an
+        # empty list the UI would read as UP TO DATE.
+        detail = next((l.strip() for l in (apt_err + "\n" + apt_out).splitlines()
+                       if l.strip() and "stable CLI" not in l), "")
+        upgradable = None
+        apt_error = ("apt list --upgradable failed (exit %d)%s"
+                     % (apt_rc, ": " + detail[:200] if detail else ""))
+    else:
+        upgradable = []
+        apt_error = None
+        for line in apt_out.splitlines():
+            if "/" in line and "upgradable" in line:
+                name = line.split("/")[0]
+                parts = line.split()
+                upgradable.append({"name": name,
+                                   "candidate": parts[1] if len(parts) > 1 else None})
     lists_age = None
     try:
         newest = max(p.stat().st_mtime for p in Path("/var/lib/apt/lists").glob("*_Packages*"))
@@ -135,7 +193,8 @@ def software():
     for line in run(["ss", "-tlnH"]).splitlines():
         parts = line.split()
         if len(parts) >= 4: listening.append(parts[3])
-    ufw = run(["sudo", "-n", "ufw", "status"], timeout=8)
+    ufw_enabled = parse_ufw_enabled(read("/etc/ufw/ufw.conf"))
+    ufw_active, ufw_detail = ufw_state(ufw_enabled, services.get("ufw"))
     out = {
         "os": osrel.get("PRETTY_NAME"), "kernel": os.uname().release,
         "arch": os.uname().machine,
@@ -144,12 +203,16 @@ def software():
         "tailscale_version": (run(["tailscale", "version"]).splitlines() or [None])[0],
         "openssl": run(["openssl", "version"]).replace("OpenSSL ", "").split()[0] if run(["openssl","version"]) else None,
         "systemd": (run(["systemctl", "--version"]).split() or [None, None])[1],
-        "upgradable": upgradable, "upgradable_count": len(upgradable),
+        "upgradable": upgradable,
+        "upgradable_count": (len(upgradable)
+                             if upgradable is not None else None),
+        "apt_error": apt_error,
         "apt_lists_age_s": lists_age,
         "reboot_required": Path("/var/run/reboot-required").exists(),
         "services": services, "failed_units": failed,
         "listening": sorted(set(listening)),
-        "ufw_active": "Status: active" in ufw,
+        "ufw_active": ufw_active, "ufw_enabled": ufw_enabled,
+        "ufw_detail": ufw_detail,
         "checked_at": now,
     }
     with _lock:
