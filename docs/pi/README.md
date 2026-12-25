@@ -279,7 +279,7 @@ Each check is one `[PASS]`, `[WARN]`, `[FAIL]` or `[INFO]` line, a `[FIX]` line 
 | Local AI | Ollama: `ollama.service` active and enabled (else a warning), listening on localhost only (any other address is a **failure**; nothing listening is a warning), and the model `qwen3:4b-instruct-2507-q4_K_M` in its list, asked on `127.0.0.1:11434` (`/api/tags`). Missing Ollama is a warning only when the Bridge has Reactor Core. The Bridge's Reactor Core and Eye tabs, read from `index.html` and their modules on disk (a tab without its module, or a module without its tab, is a warning). The Eye's model files (a missing or empty one is named). The idle watchdog's `eye_cleanup.py` line in this user's crontab (a comment does not count; a crontab that cannot be read is a note) |
 | Tor proxy | Running (`tor@default`, or `tor.service` where there is no such unit); SOCKS port 9050 listening on localhost and tailnet addresses only (any other address, `0.0.0.0` or `::` included, is a **failure**); `torrc`, and every file it `%include`s (folders and `*`/`?` patterns as Tor reads them), configures no `ORPort`, `DirPort` or `ExitRelay 1` (a relay is a **failure**; an included file that is missing, unreadable, relative or includes itself leaves the check unverified, a warning) |
 | Network scan | `netscan/nightly-scan.sh` in this user's crontab (else a warning) and a `scans/scan-*.xml` in `~/netscan` (or `DS_AUDIT_NETSCAN_DIR`) at most 2 days old (compared to the second, so 2 days 23 hours is too old; none or older is a warning) |
-| Image CVE scan | Only where the [image monitoring](#image-cve-monitoring) is present (its script in `~/image-scan` or `DS_AUDIT_IMAGE_SCAN_DIR`, one of its reports in the Bridge's folder, or its cron job); read from the two reports, nothing is run. A daily and a weekly `image_monitor.py` job in this user's crontab. The last scan at most 48 hours old, with an updated Grype database, covering at least one running or cron image. Each running or cron image with a fixable critical or high CVE, or a known-exploited (KEV) one, warns; a scan that failed for an image, upstream drift, a re-pushed tag, an upstream that could not be checked or was never compared, an old image and a browser behind Mozilla warn too ("never compared" includes a local build with no registry). A missing, unreadable, old or empty report is **unknown** (a warning), never an all-clear. So is a report marked because the monitor's last run failed (`inventory_error`): one warning with the error, the kept findings still warn, and the marked report is not passed |
+| Image CVE scan | Only where the [image monitoring](#image-cve-monitoring) is present (its script in `~/image-scan` or `DS_AUDIT_IMAGE_SCAN_DIR`, one of its reports in the Bridge's folder, or its cron job); read from the two reports, nothing is run. A daily and a weekly `image_monitor.py` job in this user's crontab. The last scan at most 48 hours old, with an updated Grype database, covering at least one running or cron image. An image the manifest names with another `image_id` than the scan's (rebuilt or recreated since, or an ID missing) warns as unknown until a rescan, and its old findings are not reported. Each running or cron image with a fixable critical or high CVE, or a known-exploited (KEV) one, warns; a scan that failed for an image, upstream drift, a re-pushed tag, an upstream that could not be checked or was never compared, an old image and a browser behind Mozilla warn too ("never compared" includes a local build with no registry). A missing, unreadable, old or empty report is **unknown** (a warning), never an all-clear. So is a report marked because the monitor's last run failed (`inventory_error`): one warning with the error, the kept findings still warn, and the marked report is not passed |
 
 The crontab is the one of the user who runs the audit, so run it as the Bridge's user, not through `sudo` or from root's cron, when these checks matter.
 
@@ -937,7 +937,7 @@ Tor, the Bridge, the local-AI layer, netscan, the Tailscale identity and the Fin
 
 ## Outside This Repo: the Bridge, Local AI, Tor and netscan
 
-These run on the live Pi next to the stack (the [gatekeeper appliance](#the-gatekeeper-appliance-gatekeeper) is a second Pi). **No script here installs or configures any of them**, except that `setup.sh` and `update.sh` schedule the [image CVE scan](#image-cve-monitoring) once you have deployed it (and `remove.sh` takes those two jobs out again). The repository holds the Bridge's source and the gatekeeper API's, documents the rest, lets `pi-audit.sh` check it read-only, and `setup.sh`, `update.sh` and `remove.sh` otherwise neither remove nor change it. A Pi without any of them is a normal Pi: the audit only notes it.
+These run on the live Pi next to the stack (the [gatekeeper appliance](#the-gatekeeper-appliance-gatekeeper) is a second Pi). **No script here installs or configures any of them**, except that `setup.sh` and `update.sh` schedule the [image CVE scan](#image-cve-monitoring) once you have deployed it (and `remove.sh` takes those two jobs out again). The repository holds the Bridge's source and the gatekeeper appliance's, documents the rest, lets `pi-audit.sh` check it read-only, and `setup.sh`, `update.sh` and `remove.sh` otherwise neither remove nor change it. A Pi without any of them is a normal Pi: the audit only notes it.
 
 ### The Death Star Bridge source (`bridge/`)
 
@@ -1022,30 +1022,72 @@ Everything else in `~/network-dashboard` stays on the Pi and is ignored by git: 
 
 ### The gatekeeper appliance (`gatekeeper/`)
 
-A second Pi 5 (4 GB), **not the Death Star Pi**, set up by hand on 2026-12-25 to serve this Pi's unlock page one day. **That page is not built.** It is headless, takes SSH keys only, its firewall admits only the LAN and the tailnet, it uses Pi-hole for DNS and installs security updates unattended. Its SD card is deliberately not encrypted: it holds no passphrase (someone who swaps the card could serve a look-alike page; that trade-off is the owner's choice).
+A second Pi 5 (4 GB), **not the Death Star Pi**, set up by hand on 2026-12-25. It serves the [unlock page](#the-unlock-page) for this Pi's encrypted root and a [status API](#the-status-api) for the Bridge. It is headless, takes SSH keys only, its firewall admits only the LAN and the tailnet, it uses Pi-hole for DNS and installs security updates unattended. Its SD card is deliberately not encrypted (see [The trade-off](#the-trade-off)).
 
-What runs there now is a read-only status API, and [`gatekeeper/`](../../gatekeeper/README.md) holds its source and unit byte for byte. **No script here installs it, copies it there or changes the appliance**: `push_to_pi.sh` deploys only `deathstar-pi-hole-setup/`, and `setup.sh`, `update.sh` and `remove.sh` stop with exit `1`, before changing anything, on a machine that has `/etc/systemd/system/gatekeeper-api.service`. `pi-audit.sh` never connects to it.
+[`gatekeeper/`](../../gatekeeper/README.md) holds both services' source and units byte for byte. **The appliance was built live; this repository cannot install it.** No script here installs, copies or changes anything on it: `push_to_pi.sh` deploys only `deathstar-pi-hole-setup/`, and `setup.sh`, `update.sh` and `remove.sh` stop with exit `1`, before changing anything, on a machine that has `gatekeeper-api.service` or `gatekeeper-unlock.service` in `/etc/systemd/system/`. `pi-audit.sh` never connects to it.
+
+#### The unlock page
+
+`unlock_server.py` (Python's standard library, IPv4) serves an HTTPS page on port 8443 with a hologram Death Star (Three.js r160, vendored in the folder with its MIT header and served by the appliance, never from a CDN), a passkey field and the core's state: **UP**, **WAITING** (its initramfs answers, so it can be unlocked) or **DOWN**. Submitting opens SSH to the Death Star Pi's initramfs with the appliance's own unlock key and a pinned host key, and types the passphrase into `cryptroot-unlock`.
+
+**Who and how often:**
+
+- only enrolled device addresses are answered (the owner's PC, phone and stormtrooper, over the LAN or the tailnet, both checked live on 2026-12-25; loopback always). Any other device gets 403. Each enrolled device is reserved in the router's DHCP, so its LAN address does not move;
+- unlock is refused when the core is already up or not waiting, one unlock runs at a time, and each device gets at most 5 attempts in 10 minutes.
+
+**Passkey handling:** typed fresh every time. Paste is allowed; autocomplete, autocorrect and spellcheck are off and password managers are told to ignore the field; the field is emptied on submit, on page show and hide, and when the tab is hidden. The page uses no `localStorage`, `sessionStorage` or cookies. The server holds it only in memory (the byte arrays are zeroed afterwards; Python's own temporary copies cannot be), writes it to the SSH terminal, and never puts it in an argument, the environment, a file or a log. Requests are not logged at all: the journal records only a refused device's address and an attempt's address with `ok` or `rejected`. Responses carry `Cache-Control: no-store`, a Content-Security-Policy, `X-Frame-Options: DENY` and no referrer.
+
+**Warp and favicon:** on submit, and about 2.5 seconds after the page opens while the core is already up, the station recedes into a hyperspace warp. Once the core reads up, the page goes on to the Bridge at `https://bridge.empire:8443/`. A refused passkey or a failed transmission stops the warp and shows why. A Death Star favicon is inline in the page and served at `/favicon.svg` and `/favicon.ico`.
+
+**Its address:** `https://unlock.empire:8443/` is a Pi-hole DNS name for `gatekeeper.gate`. The certificate is signed by the Bridge's own CA and names `unlock.empire` and the appliance's other names and LAN and tailnet addresses, so devices that already trust that CA need nothing installed. When the core is down, the house DNS is down with it: the enrolled PC and stormtrooper have hosts-file entries for the unlock names, and the appliance's LAN or tailnet address always works without the core.
+
+**Machine values** (the initramfs and core addresses and the enrolled devices) live only in `~/unlock/local_config.json` (mode 600) on the appliance. Missing or invalid, it fails closed: loopback only, no targets. [`local_config.example.json`](../../gatekeeper/unlock/local_config.example.json) holds placeholders only. That file, the certificate and key, the SSH unlock key and the pinned host key (`initramfs_known_hosts`) are never committed.
+
+**The Death Star Pi's side:** the appliance's unlock key is a line in the Pi's Dropbear `authorized_keys` beside the owner's own keys, added by hand before the initramfs was rebuilt. No script here writes that file, so a later rebuild keeps the line. The audit's [disk encryption checks](../../README.md#encrypted-root-and-remote-unlock) count it among the initramfs keys.
+
+#### The trade-off
+
+The appliance's SD card is not encrypted, so that it can boot unattended. It holds no passphrase, but it does hold the SSH unlock key, and **someone who takes or swaps the card could serve a look-alike page that captures the passphrase** (an evil-maid attack). That is the owner's deliberate choice.
+
+#### The status API
 
 **The API** (`gatekeeper_api.py`, Python's standard library, port 8787, IPv4):
 
 - **Source first:** only loopback, `192.168.0.0/24` (the LAN it was written for: on another subnet edit that list before deploying, or LAN requests get 403) and the tailnet ranges are answered. The appliance's firewall limits the port the same way (set by hand; nothing here does it).
 - **Then the token:** every request needs `Authorization: Bearer <token>`, matched against the `token` file beside the script. A missing or empty file refuses everyone. The connection is plain HTTP, so on the LAN the token crosses it unencrypted; over the tailnet Tailscale encrypts it.
 - **It only reads:** `GET /api/v1/status` (and `/health`) answers vitals read on each request, Tailscale state cached for 30 seconds and software, services and pending updates cached for 5 minutes. It never runs `apt update` (pending updates are what the lists already on disk say), and there is nothing to POST to.
+- **Unknown is said as unknown.** The unit runs with `NoNewPrivileges=true`, so `ufw status` cannot be asked; the firewall is judged from `ENABLED=` in `/etc/ufw/ufw.conf` and the `ufw` unit: `ENABLED=no` is off, `ENABLED=yes` with the unit active is on, anything else is **unknown** with the reason. That is the configured state, not the live rules (`sudo ufw status` on the appliance shows those). When `apt list --upgradable` fails, updates are **unknown** with apt's error, never an empty list.
 
-**The Bridge's Gatekeeper tab** (after Versions; `#gatekeeper` opens it) shows vitals, system and software, network and services, and waiting OS updates, refreshed every 5 seconds while open. `gatekeeper_tab.py` pulls the API from the Pi itself (4 second timeout and cache), so the browser never gets the address or token. When a pull fails it shows the last good data marked **STALE** with the error; without `gatekeeper_url` and `gatekeeper_token` it says it is not configured.
+**The Bridge's Gatekeeper tab** (after Versions; `#gatekeeper` opens it) shows vitals, system and software, network and services, and waiting OS updates, refreshed every 5 seconds while open. `gatekeeper_tab.py` pulls the API from the Pi itself (4 second timeout and cache), so the browser never gets the address or token. With no `gatekeeper_url` or `gatekeeper_token`, the example's placeholders or a URL that is not `http(s)`, it reads **NOT CONFIGURED** and asks nothing. An appliance that does not answer reads **OFFLINE**, or shows the last good data marked **STALE** with the error.
 
-**Setting one up by hand**, on the appliance:
+#### Setting one up by hand
+
+On the appliance. First the status API:
 
 1. Copy `gatekeeper_api.py` to `~/gatekeeper-api/`, and make its token: `(umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > ~/gatekeeper-api/token)`.
 2. Copy `gatekeeper-api.service` to `/etc/systemd/system/`, change its `User=` and `ExecStart=` to your user and path, then `sudo systemctl daemon-reload && sudo systemctl enable --now gatekeeper-api`.
 3. Let only your LAN and tailnet reach the port: `sudo ufw allow from <your LAN> to any port 8787 proto tcp` and `sudo ufw allow in on tailscale0 to any port 8787 proto tcp`.
 4. Put its address and that token into the Bridge's [`local_config.json`](#local-configuration-local_configjson) on the Death Star Pi.
 
-**Known gaps** (the source is a copy of the appliance's files, fixed there first):
+Then the unlock page:
 
-- The unit sets `NoNewPrivileges=true`, under which `sudo` refuses to run, so the API's `sudo -n ufw status` fails and the tab shows **Firewall (UFW) INACTIVE** whether or not the firewall is on. Check it on the appliance with `sudo ufw status`.
-- When `apt list` fails or times out, the tab reads **UP TO DATE**.
-- The example's `gatekeeper_url` and `gatekeeper_token` placeholders, left in `local_config.json`, read as *unreachable* (unknown url type), not as *not configured*: delete the two keys if you have no appliance.
+1. Copy `unlock_server.py`, `index.html`, `three.min.js` and `local_config.example.json` to `~/unlock/`; copy the example to `local_config.json`, `chmod 600` it and fill in the addresses.
+2. Make the unlock key on the appliance, `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_unlock -N ''`, add its public half to the Death Star Pi's Dropbear `authorized_keys` and rebuild that Pi's initramfs. Save the initramfs's host key as `~/unlock/initramfs_known_hosts`, taken from the Pi itself, not over the network.
+3. Put a TLS certificate and key for the appliance's names in `~/unlock/cert.pem` and `key.pem` (the live one is signed by the Bridge CA, from a request made on the appliance, so the CA key never left the Death Star Pi).
+4. Copy `gatekeeper-unlock.service` to `/etc/systemd/system/`, change its `User=` and paths, then `sudo systemctl daemon-reload && sudo systemctl enable --now gatekeeper-unlock`, and allow TCP 8443 from your LAN and on `tailscale0` as for the API.
+
+#### Tested status and known gaps
+
+The owner confirmed the page and the API working on the live appliance. **The end-to-end proof, a deliberate reboot of the Death Star Pi unlocked from this page, has not been done yet.** From this repository both are unit-tested with stand-ins; neither has been installed from it.
+
+Known gaps (the source is a copy of the appliance's files, fixed there first):
+
+- **One silent client blocks the whole unlock page.** The TLS handshake runs in the accept loop with no timeout, so a device that connects and sends nothing (any device that reaches the port, enrolled or not) stops everyone else until it goes away. Restart the service, or unlock by SSH, if the page hangs.
+- If the initramfs's Tailscale node is down but its SSH answers on the LAN, the core reads **UP** and unlock is refused.
+- The redirect to the Bridge, once scheduled, is not cancelled: the warp can stop (the core dropped, or the passkey was refused) and the page still leaves about 3 seconds later.
+- With a missing or invalid `local_config.json` the status request fails with an error instead of answering, so the page reads *Gatekeeper status unreachable*.
+- The server does not check `Origin` or `Content-Type`, so a page open on an enrolled device can post guesses and use up its 5 attempts.
+- A changed initramfs host key reads *passphrase rejected*.
 
 ### Image CVE monitoring
 
@@ -1089,13 +1131,17 @@ A lock inside the script stops two runs from overlapping. A job of yours that al
 - `current` from a manifest that is older than 48 hours, or that a failed run marked (`inventory_error`, however young), reads `unknown` with the reason, on the Versions row and in the *Local, cron & scanned images* card, and the Security tab lists that row beside the failure. So does a saved `current` that came from the manifest, once the manifest ages, is marked, is emptied or is deleted;
 - Fing stays `current` when the Versions tab's own check proved it (its image layers and registry digest) within the last 48 hours and after any failed run; a `current` filled in from the manifest because Docker Hub gave no answer is not such a proof;
 - a failed scan that leaves the manifest unmarked does not touch the manifest's verdicts; the CVE state warns on its own;
-- a manifest entry for an image that has since been rebuilt reads `unknown`;
+- a manifest entry for an image that has since been rebuilt reads `unknown`, and so does a saved `current` from the manifest once a fresh manifest has no running entry for that container;
+- a registry check that fails, or a registry the checker cannot ask, is unknown priority: the Security tab lists it, and Reactor Core's `/versions` says `unknown (registry error)`;
 - Reactor Core's `/security` lists each unknown under `UNKNOWN`, beside any high-priority item; with unknowns and nothing high it opens with `Security update state unknown - not an all-clear:`, and it says `No high-priority security updates waiting.` only when there is neither.
+
+**A scan counts only for the image it scanned.** The scan records each image's `image_id`. Once the running container (or the manifest entry, which covers the cron image) has another one, or either side has none, that image reads **UNKNOWN — NOT SCANNED** on its Versions row and in the *Local, cron & scanned images* card, the Security tab lists it as unknown (never the old findings, and never a clean result), and the Versions header reads **totals UNKNOWN** with the changed images' names instead of the old counts. The audit applies the same rule against the manifest. Scanned totals that are missing or empty read unknown too. Rollback and unused images do not affect the totals. A rescan (`image_monitor.py daily`) clears it.
 
 **Known gaps** (the Bridge source is a copy of the live files, fixed there first):
 
-- A fresh, unmarked manifest that lists nothing for Fing or ntopng leaves a saved `current` that came from the manifest until the next check (a result older than 6 hours is checked again). The monitor does not write an empty manifest itself.
-- A Versions row whose check could not reach the registry (`error`) is not counted as unknown: the Security tab does not list it, and with nothing else to report `/security` still answers `No high-priority security updates waiting.`
+- A running image the last scan does not cover at all (a new container) is **NOT SCANNED** on its row, but the Security tab does not list it and the header's totals stand.
+- When the monitor's first run fails, its empty report shows in the Versions header as `fixable critical 0, high 0, KEV 0`. The Security tab says unknown.
+- A saved Versions row keeps the image it saw: when the manifest already names a newer one, the row shows the old scan until the next check, while the Security tab and header say unknown.
 
 **What was updated alongside it** (on the live Pi, 2026-12-24; no pin, version or guard in this repository changed):
 
@@ -1290,6 +1336,6 @@ Docker opens a published port through its own firewall rules, ahead of the chain
 - **Disk encryption is set up by hand.** No script creates, re-keys, resizes or removes a LUKS container, changes a passphrase or edits the initramfs hooks; see [Encrypted Root and Remote Unlock](../../README.md#encrypted-root-and-remote-unlock).
 - **Passwordless sudo is never scripted.** No script in this repo creates or edits a sudoers rule or asks for a password to be piped anywhere: see [Passwordless sudo](#passwordless-sudo).
 - **Raspberry Pi Connect is opt-in.** A fresh install does not install or enable it; `pi-audit.sh` reports its state so a forgotten, enabled daemon cannot hide.
-- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The Bridge source in `bridge/` reads its keys and passwords from files on the Pi and holds none of them; its LAN addresses, Cast device UUID and the gatekeeper API's URL and token are in the untracked [`local_config.json`](#local-configuration-local_configjson). The gatekeeper API reads its token from a file that is never committed. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
+- No script stores the Fing API key or the Bridge's CA key. `pi-audit.sh` sends the Fing key to the local API on stdin, only to count devices, and checks the mode of the CA key without reading it; neither is ever printed. It never reads the Bridge's backdoor token, credential or session files either. The Bridge source in `bridge/` reads its keys and passwords from files on the Pi and holds none of them; its LAN addresses, Cast device UUID and the gatekeeper API's URL and token are in the untracked [`local_config.json`](#local-configuration-local_configjson). The gatekeeper API reads its token from a file that is never committed. The [unlock page](#the-unlock-page) holds the passphrase only in memory, and its certificate, keys, pinned host key and addresses stay on the appliance. The only secret a script prints is a password it generated for you when you left a password prompt blank. It is shown once, at that prompt (Pi-hole's is also saved in `~/pi-hole/.env`; to set a new Grafana password use `docker exec -it internet-monitoring-grafana-1 grafana cli admin reset-admin-password 'NewPassword'`).
 - Prometheus, Grafana and Pi-hole are reachable from the LAN and the tailnet on purpose, and Prometheus has no login (authentication was considered and declined). The other exporters are not reachable from the network: `nodeexp` and `pihole-exporter` bind `127.0.0.1`, and `ping` and `speedtest` publish nothing. ntfy is bound to the Pi's tailnet address only. The Bridge's UI is HTTPS only, behind a passkey login (localhost exempt), and its plain HTTP port serves the LAN only the Cast announcement. Keep these ports on a network you trust.
 - Everything the scripts log is in the files under `lib/` (see [lib/log_handler.sh](#liblog_handlersh)).
