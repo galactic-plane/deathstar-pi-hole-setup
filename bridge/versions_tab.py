@@ -1101,23 +1101,41 @@ def _overlay_monitoring(data):
         return data
     mon = _monitoring()
     manifest, scan = mon["manifest"] or {}, mon["scan"] or {}
+    # An inventory_error stamped on the manifest means its entries
+    # are the preserved previous run, however fresh generated_at
+    # still looks: their "current" is last-known, not current.
+    # (A scan-only inventory_error leaves a fresh manifest's
+    # upstream verdicts valid; CVE state warns separately.)
+    manifest_inv_err = manifest.get("inventory_error")
     entries = []
     for e in manifest.get("entries") or []:
         e = {k: v for k, v in e.items() if k != "layers"}
         entries.append(e)
-    if mon.get("manifest_stale"):
-        # A stale manifest's "current" is last-known, not current:
-        # present it as unknown in the local-images table too, not
-        # only as a separate manifest-stale security item.
+    if mon.get("manifest_stale") or manifest_inv_err:
+        # A stale/error-marked manifest's "current" is last-known,
+        # not current: present it as unknown in the local-images
+        # table too, not only as a separate security item.
         for e in entries:
             up = dict(e.get("upstream") or {})
             if up.get("state") == "current":
                 up["state"] = "unknown"
-                up["detail"] = (
-                    "local-image manifest is %s (stale); it last said "
-                    "current (%s) but upstream state is now unknown, "
-                    "not all-clear"
-                    % (_manifest_age_text(mon), up.get("detail") or "?"))
+                if manifest_inv_err:
+                    up["detail"] = (
+                        "last image-monitor run could not prove the "
+                        "Docker inventory (%s); the preserved manifest "
+                        "last said current (%s) but upstream state is "
+                        "now unknown, not all-clear"
+                        % ((manifest_inv_err.get("detail")
+                            if isinstance(manifest_inv_err, dict)
+                            else None) or "inventory failed",
+                           up.get("detail") or "?"))
+                else:
+                    up["detail"] = (
+                        "local-image manifest is %s (stale); it last "
+                        "said current (%s) but upstream state is now "
+                        "unknown, not all-clear"
+                        % (_manifest_age_text(mon),
+                           up.get("detail") or "?"))
                 e["upstream"] = up
     scan_by_key = {im.get("key"): im for im in scan.get("images") or []}
     scan_by_ref = {}
@@ -1166,25 +1184,90 @@ def _overlay_monitoring(data):
     stale = bool(mon.get("manifest_stale"))
     stale_note = ("; local-image manifest is %s (stale)"
                   % _manifest_age_text(mon)) if stale else ""
+    if manifest_inv_err:
+        stale_note += ("; last image-monitor run could not prove "
+                       "the Docker inventory")
+    manifest_untrusted = stale or bool(manifest_inv_err) or not manifest
+    inv_err_at = (manifest_inv_err.get("at")
+                  if isinstance(manifest_inv_err, dict) else None)
     for c in data.get("containers") or []:
         e = manifest_by_container.get(c.get("container"))
-        if not e or e.get("repo") not in ("ntopng-arm64", "fing/fing-agent"):
+        existing = c.get("update") or {}
+        target_repo = (e or {}).get("repo") or existing.get("repo")
+        if target_repo not in ("ntopng-arm64", "fing/fing-agent"):
+            image = c.get("image") or ""
+            if c.get("container") == "ntopng" \
+                    or image.startswith("ntopng-arm64"):
+                target_repo = "ntopng-arm64"
+            elif c.get("container") == "FingAgent" \
+                    or image.startswith("fing/fing-agent"):
+                target_repo = "fing/fing-agent"
+            else:
+                continue
+        if not e:
+            # Cached Versions rows were overlaid when the cache was
+            # written. If the manifest has since gone stale, been
+            # error-marked, or vanished (empty stub / deleted), a
+            # manifest-derived "current" must not survive on the
+            # cached row. Only Fing identity proof from a fresh
+            # Versions check stands on its own.
+            if existing.get("state") == "current" \
+                    and manifest_untrusted \
+                    and not (c.get("identity") and versions_fresh
+                             and (not isinstance(inv_err_at, (int, float))
+                                  or (isinstance(versions_checked,
+                                                 (int, float))
+                                      and versions_checked >= inv_err_at))):
+                if manifest_inv_err:
+                    why = ("last image-monitor run could not prove "
+                           "the Docker inventory; the preserved "
+                           "manifest last said current")
+                elif not manifest:
+                    why = ("no local-image manifest on record; the "
+                           "cached row last said current")
+                else:
+                    why = ("local-image manifest is %s (stale); "
+                           "the cached row last said current"
+                           % _manifest_age_text(mon))
+                detail = (why + " but upstream state is now "
+                          "unknown, not all-clear")
+                c["update"] = {"state": "unknown", "repo": target_repo,
+                               "tag": existing.get("tag"),
+                               "detail": detail,
+                               "latest": existing.get("latest"),
+                               "behind_days": existing.get("behind_days"),
+                               "priority": "unknown",
+                               "priority_detail": detail,
+                               "source": "manifest"}
             continue
         up = e.get("upstream") or {}
         state = up.get("state")
         detail = up.get("detail")
         manifest_checked = up.get("checked_at") or manifest.get("generated_at")
-        existing = c.get("update") or {}
-        proven = existing.get("state") in ("current", "update", "repushed")
+        if existing.get("state") == "current" and c.get("identity") \
+                and versions_fresh and manifest_untrusted \
+                and (not isinstance(inv_err_at, (int, float))
+                     or (isinstance(versions_checked, (int, float))
+                         and versions_checked >= inv_err_at)):
+            continue                # identity proof stands on its own
+        proven = existing.get("state") in ("current", "update", "repushed") \
+            and existing.get("source") != "manifest"
+        if proven and existing.get("state") != "current" \
+                and manifest_untrusted and versions_fresh:
+            continue                # untrusted manifest cannot soften it
         if (proven and isinstance(versions_checked, (int, float))
                 and isinstance(manifest_checked, (int, float))
                 and versions_checked >= manifest_checked):
             if existing.get("state") != "current":
                 continue            # fresher warning stands
-            if versions_fresh and (c.get("identity") or not stale):
-                continue            # independently/freshly proven
-            # else: "current" rests on stale evidence; fall through
-            # and let the stale mapping below read unknown.
+            if versions_fresh and c.get("identity") and (
+                    not isinstance(inv_err_at, (int, float))
+                    or versions_checked >= inv_err_at):
+                continue            # identity proof after any failure
+            if versions_fresh and not manifest_untrusted:
+                continue            # freshly proven
+            # else: "current" rests on stale/error-marked evidence;
+            # fall through and let the mapping below read unknown.
         if e.get("created") and c.get("created") \
                 and e["created"] != c["created"]:
             # The manifest verdict is for a different image than the
@@ -1200,39 +1283,59 @@ def _overlay_monitoring(data):
                     else "unknown")
         latest = ((up.get("latest") or {}).get("ntopng")
                   if e.get("repo") == "ntopng-arm64" else None)
-        if state == "current" and stale:
-            detail = ("local-image manifest is %s (stale); it last said "
-                      "current (%s) but upstream state is now unknown, "
-                      "not all-clear"
-                      % (_manifest_age_text(mon), detail or "?"))
+        if state == "current" and (stale or manifest_inv_err):
+            if manifest_inv_err:
+                detail = ("last image-monitor run could not prove the "
+                          "Docker inventory (%s); the preserved "
+                          "manifest last said current (%s) but "
+                          "upstream state is now unknown, not all-clear"
+                          % ((manifest_inv_err.get("detail")
+                              if isinstance(manifest_inv_err, dict)
+                              else None) or "inventory failed",
+                             detail or "?"))
+            else:
+                detail = ("local-image manifest is %s (stale); it "
+                          "last said current (%s) but upstream state "
+                          "is now unknown, not all-clear"
+                          % (_manifest_age_text(mon), detail or "?"))
             c["update"] = {"state": "unknown", "repo": e.get("repo"),
                            "tag": e.get("tag"), "detail": detail,
                            "latest": latest, "behind_days": behind,
                            "priority": "unknown",
-                           "priority_detail": detail}
+                           "priority_detail": detail,
+                           "source": "manifest",
+                           "checked_at": manifest_checked}
         elif state == "current":
             c["update"] = {"state": "current", "repo": e.get("repo"),
                            "tag": e.get("tag"), "detail": detail,
-                           "latest": latest, "behind_days": behind}
+                           "latest": latest, "behind_days": behind,
+                           "source": "manifest",
+                           "checked_at": manifest_checked}
         elif state == "drift":
             detail = (detail or "upstream drift") + stale_note
             c["update"] = {"state": "update", "repo": e.get("repo"),
                            "tag": e.get("tag"), "detail": detail,
                            "latest": latest, "behind_days": behind,
                            "priority": priority,
-                           "priority_detail": detail}
+                           "priority_detail": detail,
+                           "source": "manifest",
+                           "checked_at": manifest_checked}
         elif state == "repushed-unknown":
             detail = (detail or "same tag re-pushed upstream") + stale_note
             c["update"] = {"state": "repushed", "repo": e.get("repo"),
                            "tag": e.get("tag"), "detail": detail,
                            "priority": "unknown",
-                           "priority_detail": detail}
+                           "priority_detail": detail,
+                           "source": "manifest",
+                           "checked_at": manifest_checked}
         else:
             detail = (detail or "upstream state %s" % state) + stale_note
             c["update"] = {"state": "unknown", "repo": e.get("repo"),
                            "tag": e.get("tag"), "detail": detail,
                            "priority": "unknown",
-                           "priority_detail": detail}
+                           "priority_detail": detail,
+                           "source": "manifest",
+                           "checked_at": manifest_checked}
     data["local_images"] = entries
     data["host_browsers"] = manifest.get("host_browsers") or []
     data["image_scan"] = {

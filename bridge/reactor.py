@@ -82,13 +82,19 @@ def _run(cmd, timeout=15):
 
 
 def _versions_cache():
-    """Parsed versions cache, or None if missing/unreadable/malformed.
+    """Versions payload data with a fresh monitoring overlay, or None.
 
-    None must never be read as "no updates": callers say the state is
-    unknown instead of giving a false all-clear.
+    Reading versions_cache.json directly would serve the manifest/
+    scan verdicts baked in when the cache was written: a manifest
+    that has since gone stale or been stamped inventory_error
+    would still read "current" here. versions_payload() re-overlays
+    the live manifest/scan on a copy of the cached containers.
+    None must never be read as "no updates": callers say the state
+    is unknown instead of giving a false all-clear.
     """
     try:
-        cache = json.loads((HERE / "versions_cache.json").read_text())
+        import versions_tab
+        cache = versions_tab.versions_payload().get("data")
     except Exception:
         return None
     if not isinstance(cache, dict) or not cache.get("checked_at") \
