@@ -1214,6 +1214,7 @@ def _overlay_monitoring(data):
             if existing.get("state") == "current" \
                     and manifest_untrusted \
                     and not (c.get("identity") and versions_fresh
+                             and existing.get("source") != "manifest"
                              and (not isinstance(inv_err_at, (int, float))
                                   or (isinstance(versions_checked,
                                                  (int, float))
@@ -1245,6 +1246,7 @@ def _overlay_monitoring(data):
         detail = up.get("detail")
         manifest_checked = up.get("checked_at") or manifest.get("generated_at")
         if existing.get("state") == "current" and c.get("identity") \
+                and existing.get("source") != "manifest" \
                 and versions_fresh and manifest_untrusted \
                 and (not isinstance(inv_err_at, (int, float))
                      or (isinstance(versions_checked, (int, float))

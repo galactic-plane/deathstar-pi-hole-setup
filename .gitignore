@@ -103,6 +103,7 @@ bridge/*
 !bridge/cleanup.py
 !bridge/eye.py
 !bridge/eye_cleanup.py
+!bridge/gatekeeper_tab.py
 !bridge/image_monitor.py
 !bridge/index.html
 !bridge/local_config.example.json
@@ -110,8 +111,16 @@ bridge/*
 !bridge/reactor.py
 !bridge/restart.sh
 !bridge/versions_tab.py
-# The real local config holds the owner's LAN addresses and Cast device UUID: never commit it
+# The real local config holds the owner's LAN addresses, Cast device UUID and the gatekeeper API's URL and
+# token: never commit it
 bridge/local_config.json
+
+# Gatekeeper appliance API (gatekeeper/): only the reviewed source is tracked. Its token file, and anything
+# else copied from the appliance, never is
+gatekeeper/*
+!gatekeeper/README.md
+!gatekeeper/gatekeeper_api.py
+!gatekeeper/gatekeeper-api.service
 
 # Image monitoring state (bridge/image_monitor.py): generated on the Pi, never committed
 local_images_manifest.json

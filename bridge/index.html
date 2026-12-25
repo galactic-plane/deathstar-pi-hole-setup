@@ -689,6 +689,74 @@
     .fleet-table td,.fleet-table th{padding:8px 3px;font-size:12.5px}
   }
   @media (max-width:430px){.qtype-wrap{grid-template-columns:1fr}.qtype-row .share{display:block}}
+
+  /* Visual defect pass 2026-12-25 */
+  /* Nav: size buttons to their labels (counts included) and share the
+     spare width, so all nine fit one row without ellipsising the
+     longest label, Fing Devices (n). Ellipsis remains only as a
+     last resort below the one-row breakpoint. */
+  .tabs{display:flex;gap:8px;overflow:visible;flex-wrap:nowrap}
+  .tab-btn{flex:1 1 auto;min-width:0;justify-content:center;padding:10px 5px;font-size:11px;letter-spacing:.045em;gap:5px;white-space:nowrap}
+  .tab-btn .ds-icon{width:15px;height:15px}
+  .tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  @media (max-width:1280px){.tabs{gap:6px}.tab-btn{padding:10px 3px;font-size:10px;letter-spacing:.025em;gap:4px}.tab-btn .ds-icon{width:14px;height:14px}}
+  @media (max-width:1100px){.tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}}
+  @media (max-width:640px){.tabs{grid-template-columns:repeat(3,minmax(0,1fr))}.tab-btn{font-size:10px;padding:9px 4px}}
+  .kv{gap:16px;align-items:baseline}
+  .kv>span{min-width:0;overflow-wrap:anywhere}
+  .kv>b{min-width:0;text-align:right;overflow-wrap:anywhere}
+  .table-scroll{overflow-x:auto;max-width:100%}
+  .fing-devices-table{min-width:1040px;table-layout:fixed}
+  .fing-devices-table th:nth-child(1){width:17%}.fing-devices-table th:nth-child(2){width:15%}
+  .fing-devices-table th:nth-child(3){width:15%}.fing-devices-table th:nth-child(4){width:17%}
+  .fing-devices-table th:nth-child(5){width:11%}.fing-devices-table th:nth-child(6){width:8%}
+  .fing-devices-table th:nth-child(7){width:11%}.fing-devices-table th:nth-child(8){width:12%}
+  .fing-devices-table td{vertical-align:top;overflow-wrap:anywhere}
+  .fing-devices-table td:nth-child(2),.fing-devices-table td:nth-child(3),
+  .fing-devices-table td:nth-child(6),.fing-devices-table td:nth-child(7),
+  .fing-devices-table td:nth-child(8){white-space:nowrap}
+  .fing-ip-note{display:block;white-space:normal;color:var(--amber);font-size:11px;line-height:1.35;margin-top:3px}
+  .fing-devices-table .mini-btn{margin:0 4px 4px 0}
+  #tab-overview .grid{align-items:stretch}
+  #tab-overview .card{display:flex;flex-direction:column}
+  #tab-overview .card-foot,#tab-overview .overview-strip{margin-top:auto}
+  #tab-overview .overview-strip{padding-top:14px}
+  #cleanup-list{align-items:stretch}
+  .cleanup-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 14px;align-items:start}
+  .cleanup-row .grow{grid-column:1/-1}
+  .cleanup-row small{font-size:12.5px;line-height:1.5;white-space:normal;overflow:visible;text-overflow:clip}
+  .cleanup-size{align-self:center;text-align:left}
+  .cleanup-row .admin-btn{justify-self:end;align-self:center}
+  .local-images-table{table-layout:fixed;min-width:980px}
+  .local-images-table th:nth-child(1){width:34%}.local-images-table th:nth-child(2){width:13%}
+  .local-images-table th:nth-child(3){width:8%}.local-images-table th:nth-child(4){width:22%}
+  .local-images-table th:nth-child(5){width:23%}
+  .local-images-table .ver-role,.local-images-table .ver-age{white-space:nowrap;overflow-wrap:normal;word-break:normal}
+  .local-images-table td{vertical-align:top}
+  .gk-listening{padding:8px 0 2px;border-top:1px solid #1c1c1c}
+  .gk-listening>span{display:block;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin-bottom:7px}
+  .gk-listening>div{display:flex;flex-wrap:wrap;gap:6px}
+  .gk-listening code{border:1px solid #333;border-radius:999px;padding:4px 8px;font-size:11.5px;color:#fff;background:#050505;overflow-wrap:anywhere}
+  #tab-traffic .fing-table th:nth-child(n+3),#tab-traffic .fing-table td:nth-child(n+3){text-align:right;white-space:nowrap}
+  #tab-traffic .fing-table td{vertical-align:top}
+  #tab-security .grid{align-items:start}
+  #tab-security .kv>b{max-width:72%}
+  .sec-grid{align-items:stretch}
+  .sec-item{display:flex;flex-direction:column}
+  .sec-examples{margin-top:auto;padding-top:10px}
+  .rc-log{height:clamp(250px,42vh,430px);min-height:250px}
+  .rc-cmds{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+  #eye-wrap{display:flex;flex-direction:column}
+  .eye-controls{order:-1;margin:0 0 12px}
+  .eye-stage{order:0;width:min(100%,calc(62vh * 4 / 3));max-height:62vh;margin:0 auto}
+  .eye-panel{order:1}
+  @media (max-width:700px){
+    .local-images-table{min-width:0;table-layout:auto}
+    .fing-devices-table{min-width:920px}
+    #tab-security .kv>b{max-width:none;text-align:left}
+    .eye-stage{width:100%;max-height:58vh}
+    .rc-log{height:38vh;min-height:230px}
+  }
 </style>
 </head>
 <body><script>
@@ -855,14 +923,15 @@ return r;};})();
   <div class="banner" id="banner">LINK TO DEATHSTAR-CORE LOST &mdash; RETRYING</div>
 
   <nav class="tabs">
-    <button class="tab-btn active" data-tab="overview" onclick="showTab('overview')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-overview"/></svg>Overview</button>
-    <button class="tab-btn" id="fing-tab-btn" data-tab="fing" onclick="showTab('fing')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-devices"/></svg>Fing Devices</button>
-    <button class="tab-btn" id="cast-tab-btn" data-tab="cast" onclick="showTab('cast')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-cast"/></svg>Cast</button>
-    <button class="tab-btn" id="traffic-tab-btn" data-tab="traffic" onclick="showTab('traffic')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-traffic"/></svg>Traffic</button>
-    <button class="tab-btn" id="security-tab-btn" data-tab="security" onclick="showTab('security')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-security"/></svg>Security</button>
-    <button class="tab-btn" id="versions-tab-btn" data-tab="versions" onclick="showTab('versions')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-versions"/></svg>Versions</button>
-    <button class="tab-btn" id="reactor-tab-btn" data-tab="reactor" onclick="showTab('reactor')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-reactor"/></svg>Reactor Core</button>
-    <button class="tab-btn" id="eye-tab-btn" data-tab="eye" onclick="showTab('eye')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-eye"/></svg>The Eye</button>
+    <button class="tab-btn active" data-tab="overview" onclick="showTab('overview')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-overview"/></svg><span class="tab-label">Overview</span></button>
+    <button class="tab-btn" id="fing-tab-btn" data-tab="fing" onclick="showTab('fing')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-devices"/></svg><span class="tab-label">Fing Devices</span></button>
+    <button class="tab-btn" id="cast-tab-btn" data-tab="cast" onclick="showTab('cast')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-cast"/></svg><span class="tab-label">Cast</span></button>
+    <button class="tab-btn" id="traffic-tab-btn" data-tab="traffic" onclick="showTab('traffic')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-traffic"/></svg><span class="tab-label">Traffic</span></button>
+    <button class="tab-btn" id="security-tab-btn" data-tab="security" onclick="showTab('security')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-security"/></svg><span class="tab-label">Security</span></button>
+    <button class="tab-btn" id="versions-tab-btn" data-tab="versions" onclick="showTab('versions')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-versions"/></svg><span class="tab-label">Versions</span></button>
+    <button class="tab-btn" id="gatekeeper-tab-btn" data-tab="gatekeeper" onclick="showTab('gatekeeper')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-lock"/></svg><span class="tab-label">Gatekeeper</span></button>
+    <button class="tab-btn" id="reactor-tab-btn" data-tab="reactor" onclick="showTab('reactor')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-reactor"/></svg><span class="tab-label">Reactor Core</span></button>
+    <button class="tab-btn" id="eye-tab-btn" data-tab="eye" onclick="showTab('eye')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-eye"/></svg><span class="tab-label">The Eye</span></button>
   </nav>
 
   <div id="tab-overview">
@@ -894,6 +963,10 @@ return r;};})();
         <div class="track"><div class="fill" id="mem-bar" style="width:0%"></div></div></div>
       <div class="meter"><div class="row"><span>Disk used</span><b id="disk">&mdash;</b></div>
         <div class="track"><div class="fill" id="disk-bar" style="width:0%"></div></div></div>
+      <div class="kv"><span>Memory</span><b id="vit-mem">&mdash;</b></div>
+      <div class="kv"><span>Disk free</span><b id="vit-diskfree">&mdash;</b></div>
+      <div class="kv"><span>CPU</span><b id="vit-cpu">&mdash;</b></div>
+      <div class="kv"><span>Throttled now</span><b id="vit-throttled">&mdash;</b></div>
       <div class="kv"><span>Uptime</span><b id="uptime">&mdash;</b></div>
     </section>
 
@@ -1025,8 +1098,8 @@ return r;};})();
           <label>Make <select id="fing-filter-make"><option value="All">All</option></select></label>
           <span class="fing-count" id="fing-count"></span>
         </div>
-        <div style="margin-top:14px;overflow-x:auto">
-          <table class="fing-table">
+        <div class="table-scroll" style="margin-top:14px">
+          <table class="fing-table fing-devices-table">
             <thead><tr><th data-sort="name">Device</th><th data-sort="ip">IP</th><th data-sort="mac">MAC</th><th data-sort="make_model">Make &amp; Model</th><th data-sort="type">Type</th><th data-sort="state">State</th><th data-sort="last_changed">Last Changed</th><th>Actions</th></tr></thead>
             <tbody id="fing-rows"><tr><td colspan="8">loading&hellip;</td></tr></tbody>
           </table>
@@ -1056,13 +1129,13 @@ return r;};})();
         <h2>Cast Devices &mdash; on this network <b id="cast-count">LOADING</b></h2>
         <div id="cast-devices"><div class="kv"><span>discovering&hellip;</span><b>&mdash;</b></div></div>
         <div style="margin-top:12px"><button class="mini-btn" id="cast-refresh">Refresh devices</button></div>
-        <div class="fing-note">Chromecasts and Cast speakers found by the Pi &middot; click one to control it</div>
+        <div class="fing-note">Chromecasts and Cast speakers found by the Pi &middot; click one to select it; connecting waits for a control action, so opening this tab stays silent</div>
       </section>
 
       <section class="card s8">
         <h2>Now Playing <b id="cast-app">&mdash;</b></h2>
         <div class="np">
-          <div id="cast-art"><div class="np-art-missing">&9834;</div></div>
+          <div id="cast-art"><div class="np-art-missing" aria-hidden="true">♪</div></div>
           <div style="min-width:0;flex:1">
             <div class="np-title" id="cast-title">Nothing playing</div>
             <div class="np-sub" id="cast-sub">&mdash;</div>
@@ -1238,6 +1311,33 @@ return r;};})();
   </div>
 
 
+  <div id="tab-gatekeeper" hidden>
+    <div class="grid">
+      <section class="card s12">
+        <h2>Gatekeeper &mdash; unlock Pi <b id="gk-status">LOADING</b></h2>
+        <div id="gk-head"><div class="kv"><span>contacting gatekeeper&hellip;</span><b>&mdash;</b></div></div>
+        <div class="fing-note">Read-only live pull from gatekeeper&rsquo;s own status API over the LAN, refreshed every 5 seconds while this tab is open. No unlock page yet &mdash; vitals, software and updates only.</div>
+      </section>
+      <section class="card s4">
+        <h2>Vitals</h2>
+        <div id="gk-vitals"></div>
+      </section>
+      <section class="card s4">
+        <h2>System &amp; software</h2>
+        <div id="gk-system"></div>
+      </section>
+      <section class="card s4">
+        <h2>Network &amp; services</h2>
+        <div id="gk-network"></div>
+      </section>
+      <section class="card s12">
+        <h2>Operating system updates <b id="gk-updates-count">&mdash;</b></h2>
+        <div id="gk-updates"></div>
+        <div class="fing-note">From the apt lists already on gatekeeper; opening this tab never runs apt update. Unattended security updates handle themselves.</div>
+      </section>
+    </div>
+  </div>
+
   <div id="tab-reactor" hidden>
     <div class="grid">
       <section class="card s12">
@@ -1353,7 +1453,7 @@ return r;};})();
     <a href="http://grafana.empire:3030" target="_blank" rel="noopener">Grafana</a>
     <a href="http://prometheus.empire:9090" target="_blank" rel="noopener">Prometheus</a>
     <a href="http://pihole.empire/admin" target="_blank" rel="noopener">Pi-hole Admin</a>
-    <span class="note">served live from deathstar-core &middot; bridge.deathstar.core:8080</span>
+    <span class="note">served live from deathstar.core &middot; bridge.deathstar.core:8443</span>
   </footer>
 </div>
 
@@ -1380,6 +1480,7 @@ function showTab(name){
   $("tab-traffic").hidden = name !== "traffic";
   $("tab-security").hidden = name !== "security";
   $("tab-versions").hidden = name !== "versions";
+  $("tab-gatekeeper").hidden = name !== "gatekeeper";
   $("tab-reactor").hidden = name !== "reactor";
   $("tab-eye").hidden = name !== "eye";
   // eyeStarting covers a camera start still awaiting permission:
@@ -1390,6 +1491,7 @@ function showTab(name){
   if(name === "traffic") trafficOpen();
   if(name === "security") securityOpen();
   if(name === "versions") versionsOpen();
+  if(name === "gatekeeper") gatekeeperOpen();
   if(name === "reactor") reactorOpen();
 }
 
@@ -1434,6 +1536,7 @@ function renderQtypes(items){
    attributes (data-key='...', data-mac='...', src='...') all over the
    page, so a raw ' or " in server data could break out of the attribute. */
 function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
+function setTabLabel(id,label){ const b=$(id); if(!b) return; let el=b.querySelector(".tab-label"); if(!el){ el=document.createElement("span"); el.className="tab-label"; b.appendChild(el); } el.textContent=label; b.title=label; }
 
 function uptimeStr(s){
   if(s === null || s === undefined) return "\u2014";
@@ -1446,7 +1549,11 @@ function dateStr(s){
   if(!s) return "\u2014";
   const d = new Date(s);
   if(isNaN(d)) return "\u2014";
-  return d.toLocaleString("en-US", {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+  const now = new Date();
+  const opts = {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"};
+  if(d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  const out = d.toLocaleString("en-US", opts);
+  return d.getTime() > now.getTime() + 5*60*1000 ? out + " (source clock ahead)" : out;
 }
 
 let fingDevices = [];
@@ -1528,9 +1635,13 @@ function applyFingView(){
     rows.innerHTML = "<tr><td colspan='8'>No devices match your search or filters.</td></tr>";
     return;
   }
+  const ipGroups = {};
+  fingDevices.forEach(d => { if(d.ip) (ipGroups[d.ip] = ipGroups[d.ip] || []).push(d); });
   rows.innerHTML = list.map(d => {
     const up = d.state === "UP";
-    return "<tr class='" + (up ? "up" : "down") + "'><td>" + esc(d.name) + "</td><td>" + esc(d.ip || "—") +
+    const dup = d.ip && ipGroups[d.ip] && ipGroups[d.ip].length > 1;
+    const dupNote = dup ? "<div class='fing-ip-note'>" + (up ? "current lease · older DOWN entry also listed" : "stale lease · IP now used by an UP device") + "</div>" : "";
+    return "<tr class='" + (up ? "up" : "down") + "'><td>" + esc(d.name) + "</td><td class='fing-ip'>" + esc(d.ip || "—") + dupNote +
       "</td><td>" + esc(d.mac || "—") + "</td><td>" + esc(d.make_model || "—") +
       "</td><td>" + esc(d.type || "—") + "</td><td><span class='dot " + (up ? "g" : "r") + "'></span>" +
       esc(d.state || "?") + "</td><td>" + esc(dateStr(d.last_changed)) + "</td>" +
@@ -1566,7 +1677,7 @@ function renderFing(f){
   if(!f.ok){
     sum.textContent = "UNAVAILABLE";
     stats.innerHTML = "";
-    btn.textContent = "Fing Devices";
+    setTabLabel("fing-tab-btn","Fing Devices");
     fingDevices = [];
     $("fing-count").textContent = "";
     $("fing-rows").innerHTML = "<tr><td colspan='8'>Fing unavailable &mdash; " + esc(f.error || "unknown error") +
@@ -1574,7 +1685,7 @@ function renderFing(f){
     return;
   }
   sum.textContent = f.up + " ONLINE / " + f.down + " OFFLINE";
-  btn.textContent = "Fing Devices (" + f.total + ")";
+  setTabLabel("fing-tab-btn","Fing Devices (" + f.total + ")");
   stats.innerHTML =
     "<div class='stat'><div class='v'>" + fmt(f.total) + "</div><div class='k'>Devices discovered</div></div>" +
     "<div class='stat'><div class='v'>" + fmt(f.up) + "</div><div class='k'>Online now</div></div>" +
@@ -2015,11 +2126,17 @@ async function tick(){
     $("disk-bar").style.width = (diskUsed || 0) + "%";
     $("disk-bar").className = "fill" + (diskUsed > 85 ? " red" : diskUsed > 70 ? " amber" : "");
     $("uptime").textContent = uptimeStr(d.uptime_s);
+    { const v = payload.vitals || {};
+      $("vit-mem").textContent = d.mem_total ? gkBytes(d.mem_total - d.mem_avail) + " / " + gkBytes(d.mem_total) : "\u2014";
+      $("vit-diskfree").textContent = d.disk_total ? gkBytes(d.disk_avail) + " of " + gkBytes(d.disk_total) : "\u2014";
+      $("vit-cpu").textContent = (v.cpus || "\u2014") + " cores" + (v.cpu_mhz ? " @ " + fmt(v.cpu_mhz) + " MHz" : "");
+      $("vit-throttled").textContent = v.throttled === true ? "yes" : v.throttled === false ? "no" : "\u2014"; }
 
-    $("dl").textContent = d.dl_bps ? fmt(d.dl_bps / 1e6) + " Mbps" : "\u2014";
-    $("ul").textContent = d.ul_bps ? fmt(d.ul_bps / 1e6) + " Mbps" : "\u2014";
+    const mbps = v => v === null || v === undefined ? "\u2014" : (v >= 1e9 ? fmt1(v / 1e9) + " Gbps" : fmt1(v / 1e6) + " Mbps");
+    $("dl").textContent = mbps(d.dl_bps);
+    $("ul").textContent = mbps(d.ul_bps);
     $("ping").textContent = d.ping_ms === null || d.ping_ms === undefined ? "\u2014" : fmt1(d.ping_ms) + " ms";
-    $("speed-note").textContent = d.dl_bps ? "live from exporter" : "awaiting next hourly run";
+    $("speed-note").textContent = d.speedtest_at ? dateStr(new Date(d.speedtest_at * 1000).toISOString()) + " · hourly exporter" : "awaiting next hourly run";
 
     const probes = (d.probes || []).map(p => {
       const name = (p.labels.instance || "").replace(/^https?:\/\//, "").replace(/\/$/, "");
@@ -2210,7 +2327,7 @@ function renderCleanup(inv){
   $("cleanup-total").textContent = fmtBytes(inv.total_bytes) + " reclaimable";
   $("cleanup-list").innerHTML = inv.categories.map(c =>
     "<div class='cleanup-row'><div class='grow'><b>" + esc(c.label) + "</b><small>" + esc(c.desc) + "</small></div>" +
-    "<div class='cleanup-size'>" + esc(fmtBytes(c.bytes)) + "<small>" + esc(c.count) + " items</small></div>" +
+    "<div class='cleanup-size'>" + esc(fmtBytes(c.bytes)) + "<small>" + fmt(c.count) + " items</small></div>" +
     "<button class='admin-btn danger' data-cleanup='" + esc(c.id) + "'" + (cleanupBusy ? " disabled" : "") + ">Clean</button></div>"
   ).join("");
   document.querySelectorAll("[data-cleanup]").forEach(b =>
@@ -2265,7 +2382,7 @@ $("cleanup-refresh").addEventListener("click", loadCleanup);
 loadCleanup();
 
 /* ---------- Google Cast ---------- */
-let castDevices = [], castSelected = null, castStatus = null, castOpened = false;
+let castDevices = [], castSelected = null, castStatus = null, castOpened = false, castConnected = false;
 
 function castResult(label, ok, out){
   const el = $("cast-result");
@@ -2280,10 +2397,10 @@ function renderCastDevices(){
   const btn = $("cast-tab-btn");
   if(!castDevices.length){
     box.innerHTML = "<div class='kv'><span>no Cast devices found</span><b>—</b></div>";
-    btn.textContent = "Cast";
+    setTabLabel("cast-tab-btn","Cast");
     return;
   }
-  btn.textContent = "Cast (" + castDevices.length + ")";
+  setTabLabel("cast-tab-btn","Cast (" + castDevices.length + ")");
   box.innerHTML = castDevices.map(d => {
     const sel = d.uuid === castSelected;
     return "<div class='cast-dev" + (sel ? " sel" : "") + "' data-cast-uuid='" + esc(d.uuid) + "'" +
@@ -2306,9 +2423,9 @@ function renderCastStatus(){
   const st = castStatus;
   if(!st){
     $("cast-app").textContent = "—";
-    $("cast-title").textContent = "Nothing playing";
-    $("cast-sub").textContent = "—";
-    $("cast-state").textContent = "—";
+    $("cast-title").textContent = castSelected ? "Selected — not connected" : "Nothing playing";
+    $("cast-sub").textContent = castSelected ? "Press Play, volume, an app, or Hold to Talk to connect" : "—";
+    $("cast-state").textContent = castSelected ? "NO BEEP ON OPEN" : "—";
     $("cast-art").innerHTML = "<div class='np-art-missing'>♪</div>";
     $("cast-pos").textContent = "—"; $("cast-dur").textContent = "—";
     $("cast-prog").style.width = "0%";
@@ -2366,6 +2483,7 @@ async function fetchCastStatus(){
     const j = await r.json();
     if(j.ok){
       castStatus = j.status || null;
+      castConnected = !!j.connected;
       if(j.devices){ castDevices = j.devices; castSelected = j.selected; renderCastDevices(); }
       renderCastStatus();
     } else if(j.error){
@@ -2380,7 +2498,7 @@ async function castAction(action, params, label){
     const r = await fetch("/api/cast", {method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify(Object.assign({action}, params || {})), cache:"no-store"});
     const j = await r.json();
-    if(j.status){ castStatus = j.status; renderCastStatus(); }
+    castStatus = j.status || null; castConnected = !!j.connected; renderCastStatus();
     if(j.devices){ castDevices = j.devices; castSelected = j.selected; renderCastDevices(); }
     castResult(label || action, !!j.ok, j.error || "");
     return j;
@@ -2416,14 +2534,15 @@ function fmtBytes(n){
   if(n === null || n === undefined || isNaN(n)) return "—";
   const units = ["B","KB","MB","GB","TB"];
   let u = 0;
-  while(n >= 1024 && u < units.length - 1){ n /= 1024; u++; }
-  return (u === 0 ? Math.round(n) : (Math.round(n * 10) / 10)) + " " + units[u];
+  while(Math.abs(n) >= 1024 && u < units.length - 1){ n /= 1024; u++; }
+  return (u === 0 ? fmt(n) : fmt1(n)) + " " + units[u];
 }
 function fmtBps(n){
   if(n === null || n === undefined || isNaN(n)) return "—";
-  if(n < 1000) return Math.round(n) + " bps";
-  if(n < 1000000) return (Math.round(n / 100) / 10) + " Kbps";
-  return (Math.round(n / 100000) / 10) + " Mbps";
+  if(n < 1000) return fmt(n) + " bps";
+  if(n < 1000000) return fmt1(n / 1000) + " Kbps";
+  if(n < 1000000000) return fmt1(n / 1000000) + " Mbps";
+  return fmt1(n / 1000000000) + " Gbps";
 }
 async function fetchTraffic(){
   try{
@@ -2441,7 +2560,7 @@ async function fetchTraffic(){
 function renderTraffic(j){
   const flags = j.flags || [];
   $("traffic-flag-count").textContent = flags.length ? flags.length + " FLAG" + (flags.length === 1 ? "" : "S") : "ALL CLEAR";
-  $("traffic-tab-btn").textContent = flags.length ? "Traffic (" + flags.length + ")" : "Traffic";
+  setTabLabel("traffic-tab-btn",flags.length ? "Traffic (" + flags.length + ")" : "Traffic");
   if(!flags.length){
     $("traffic-flags").innerHTML = "<div class='kv'><span>Nothing looks off right now — no unknown devices, no cleartext traffic, no odd-hour transfers in the current sample.</span><b>OK</b></div>";
   } else {
@@ -2456,13 +2575,13 @@ function renderTraffic(j){
   $("traffic-iface").textContent = it.ifname || "eth0";
   const al = (j.alerts || []).map(a => esc(a.type) + " ×" + a.count + " (" + esc(String(a.severity)) + ")").join(", ");
   $("traffic-iface-stats").innerHTML =
-    "<div class='kv'><span>local hosts seen</span><b>" + fmt(it.local_hosts) + "</b></div>" +
-    "<div class='kv'><span>active flows</span><b>" + fmt(it.flows) + "</b></div>" +
-    "<div class='kv'><span>throughput right now</span><b>" + fmtBps(it.throughput_bps) + "</b></div>" +
-    "<div class='kv'><span>downloaded / uploaded since start</span><b>" + fmtBytes(it.down) + " / " + fmtBytes(it.up) + "</b></div>" +
-    "<div class='kv'><span>uptime</span><b>" + uptimeStr(it.uptime_s) + "</b></div>" +
+    "<div class='kv'><span>Local hosts seen</span><b>" + fmt(it.local_hosts) + "</b></div>" +
+    "<div class='kv'><span>Active flows</span><b>" + fmt(it.flows) + "</b></div>" +
+    "<div class='kv'><span>Throughput right now</span><b>" + fmtBps(it.throughput_bps) + "</b></div>" +
+    "<div class='kv'><span>Downloaded / uploaded since start</span><b>" + fmtBytes(it.down) + " / " + fmtBytes(it.up) + "</b></div>" +
+    "<div class='kv'><span>Uptime</span><b>" + uptimeStr(it.uptime_s) + "</b></div>" +
     "<div class='kv'><span>ntopng engaged alerts</span><b>" + fmt(it.engaged) + " (" + fmt(it.engaged_warning) + " warning, " + fmt(it.engaged_error) + " error, " + fmt(it.engaged_notice) + " notice)</b></div>" +
-    (al ? "<div class='kv'><span>alert types</span><b>" + al + "</b></div>" : "");
+    (al ? "<div class='kv'><span>Alert types</span><b>" + al + "</b></div>" : "");
   const hosts = j.hosts || [];
   $("traffic-hosts").innerHTML = hosts.length ? hosts.map(h =>
     "<tr><td>" + esc(h.name) + "</td><td>" + esc(h.ip) + "</td><td>" + fmtBytes(h.recvd) + "</td><td>" + fmtBytes(h.sent) + "</td><td>" + fmtBytes(h.bytes) + "</td><td>" + fmtBps(h.bps) + "</td><td>" + fmt(h.flows) + "</td></tr>"
@@ -2472,8 +2591,8 @@ function renderTraffic(j){
   $("traffic-flows").innerHTML = flows.length ? flows.map(f =>
     "<tr><td>" + esc(f.l7) + (f.l4 ? " / " + esc(f.l4) : "") + "</td><td>" + esc(f.client) + "</td><td>" + esc(f.server) + (f.server_port ? ":" + f.server_port : "") + "</td><td>" + fmtBytes(f.bytes) + "</td><td>" + fmtTime(f.duration) + "</td></tr>"
   ).join("") : "<tr><td>no active flows</td></tr>";
-  $("traffic-flow-note").textContent = "Showing the largest " + flows.length + " of " + (j.total_flows || 0) + " active flows, sampled from " + (j.sampled_flows || 0) + " just now.";
-  const protos = (j.protocols || []).map(p => ({label: p.name + " (" + p.share + "%)", bytes: p.bytes}));
+  $("traffic-flow-note").textContent = "Showing the largest " + fmt(flows.length) + " of " + fmt(j.total_flows || 0) + " active flows, sampled from " + fmt(j.sampled_flows || 0) + " just now.";
+  const protos = (j.protocols || []).map(p => ({label: p.name + " (" + fmt1(p.share) + "%)", bytes: p.bytes}));
   bars("traffic-protocols", protos, p => p.label, p => p.bytes, "", null);
 }
 
@@ -2509,11 +2628,11 @@ function renderSecurity(j){
   const firing = am.firing || [];
   const rules = am.rules || {};
   $("security-alert-count").textContent = firing.length ? firing.length + " FIRING" : "ALL CLEAR";
-  $("security-tab-btn").textContent = firing.length ? "Security (" + firing.length + ")" : "Security";
+  setTabLabel("security-tab-btn",firing.length ? "Security (" + firing.length + ")" : "Security");
   let ah = "";
   ah += "<div class='kv'><span>Alertmanager</span><b>" + (am.running ? "running" : "not running") + (am.version ? " · v" + esc(am.version) : "") + "</b></div>";
-  ah += "<div class='kv'><span>rules</span><b>" + fmt(rules.total) + (rules.states ? " (" + Object.keys(rules.states).map(k => rules.states[k] + " " + k).join(", ") + ")" : "") + "</b></div>";
-  ah += "<div class='kv'><span>notifications</span><b>ntfy · deathstar-alerts</b></div>";
+  ah += "<div class='kv'><span>Prometheus rules</span><b>" + fmt(rules.total) + (rules.states ? " (" + Object.keys(rules.states).map(k => rules.states[k] + " " + k).join(", ") + ")" : "") + "</b></div>";
+  ah += "<div class='kv'><span>Notifications</span><b>ntfy · deathstar-alerts</b></div>";
   if(firing.length){
     ah += firing.map(f => "<div class='flag warn'><div><span class='flag-level'>" + esc((f.severity || "warning").toUpperCase()) + "</span> &nbsp;<b>" + esc(f.name) + "</b> — " + esc(f.summary) + "</div><div class='flag-detail'>" + esc(f.state) + "</div></div>").join("");
   } else {
@@ -2525,8 +2644,8 @@ function renderSecurity(j){
   const alerts = su.alerts || [];
   $("security-suricata-count").textContent = su.running ? (su.total_alerts ? su.total_alerts + " ALERT" + (su.total_alerts === 1 ? "" : "S") : "NO ALERTS") : "OFFLINE";
   let sh = "";
-  sh += "<div class='kv'><span>engine</span><b>" + (su.running ? "running" : "not running") + "</b></div>";
-  sh += "<div class='kv'><span>rules loaded</span><b>" + fmt(su.rules_loaded) + (su.rules_failed ? " (" + su.rules_failed + " failed)" : "") + " · ET Open</b></div>";
+  sh += "<div class='kv'><span>Engine</span><b>" + (su.running ? "running" : "not running") + "</b></div>";
+  sh += "<div class='kv'><span>Rules loaded</span><b>" + (su.rules_loaded === null || su.rules_loaded === undefined ? "unknown — log rotated" : fmt(su.rules_loaded) + (su.rules_failed ? " (" + fmt(su.rules_failed) + " failed)" : " · 0 failed")) + " · ET Open</b></div>";
   if(alerts.length){
     sh += "<div style='overflow-x:auto'><table class='fing-table'><thead><tr><th>When</th><th>Signature</th><th>Sev</th><th>Source</th><th>Destination</th></tr></thead><tbody>" +
       alerts.map(a => "<tr><td>" + dateStr(a.time) + "</td><td>" + esc(a.sig) + "</td><td>" + sevLabel(a.severity) + "</td><td>" + esc(a.src || "") + (a.src_port ? ":" + a.src_port : "") + "</td><td>" + esc(a.dst || "") + (a.dst_port ? ":" + a.dst_port : "") + "</td></tr>").join("") + "</tbody></table></div>";
@@ -2540,13 +2659,13 @@ function renderSecurity(j){
   $("security-nmap-count").textContent = nm.scan ? hosts.length + " HOST" + (hosts.length === 1 ? "" : "S") + " UP" : "NO SCAN YET";
   let nh = "";
   if(nm.scan){
-    nh += "<div class='kv'><span>latest scan</span><b>" + esc(nm.scan) + "</b></div>";
+    nh += "<div class='kv'><span>Latest scan</span><b>" + esc(nm.scan) + "</b></div>";
     nh += hosts.length ? "<div style='overflow-x:auto'><table class='fing-table'><thead><tr><th>Host</th><th>IP</th><th>Open ports</th></tr></thead><tbody>" +
       hosts.map(h => "<tr><td>" + esc(h.name || "—") + "</td><td>" + esc(h.ip) + "</td><td>" + (h.ports.length ? h.ports.map(p => esc(p.port) + (p.service ? " (" + esc(p.service) + ")" : "")).join(", ") : "none") + "</td></tr>").join("") + "</tbody></table></div>" : "<div class='kv'><span>no hosts up in the latest scan</span><b>—</b></div>";
     if(nm.diff){
-      nh += "<div class='kv'><span>changes since previous scan (" + esc(nm.diff_date || "") + ")</span><b></b></div><pre class='fing-note' style='white-space:pre-wrap'>" + esc(nm.diff) + "</pre>";
+      nh += "<div class='kv'><span>Changes since previous scan (" + esc(nm.diff_date || "") + ")</span><b></b></div><pre class='fing-note' style='white-space:pre-wrap'>" + esc(nm.diff) + "</pre>";
     } else {
-      nh += "<div class='kv'><span>changes since previous scan</span><b>baseline — first comparison after tomorrow's 3am scan</b></div>";
+      nh += "<div class='kv'><span>Changes since previous scan</span><b>baseline — first comparison after tomorrow's 3am scan</b></div>";
     }
   } else {
     nh += "<div class='kv'><span>no scan yet — the first scan runs tonight at 3am</span><b>—</b></div>";
@@ -2556,9 +2675,9 @@ function renderSecurity(j){
   const ub = j.unbound || {};
   $("security-unbound-state").textContent = ub.running ? "RUNNING" : "OFFLINE";
   let uh = "";
-  uh += "<div class='kv'><span>resolver</span><b>" + (ub.running ? "running" : "not running") + "</b></div>";
+  uh += "<div class='kv'><span>Resolver</span><b>" + (ub.running ? "running" : "not running") + "</b></div>";
   uh += "<div class='kv'><span>Pi-hole upstream</span><b>" + esc(ub.upstream || "—") + "</b></div>";
-  uh += "<div class='kv'><span>live DNS check (example.com via Pi-hole)</span><b>" + (ub.dns_check ? esc(ub.dns_check.join(", ")) : "failed") + "</b></div>";
+  uh += "<div class='kv'><span>Live DNS check (example.com via Pi-hole)</span><b>" + (ub.dns_check ? esc(ub.dns_check.join(", ")) : "failed") + "</b></div>";
   $("security-unbound").innerHTML = uh;
 }
 
@@ -2925,7 +3044,7 @@ function renderLocalImages(d){
     return;
   }
   $("versions-local").innerHTML =
-    "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Image</th><th>Role</th><th>Age</th><th>Upstream</th><th>CVE scan</th></tr></thead><tbody>" +
+    "<div class='ver-scroll'><table class='fing-table ver-table local-images-table'><thead><tr><th>Image</th><th>Role</th><th>Age</th><th>Upstream</th><th>CVE scan</th></tr></thead><tbody>" +
     entries.map(e => {
       const up = e.upstream || {};
       const upBadge = up.state === "current" ? "current" :
@@ -2934,8 +3053,8 @@ function renderLocalImages(d){
         "<div class='ver-detail'>" + esc(e.ref || "") + "</div>" +
         (e.source ? "<div class='ver-detail'>" + esc(e.source) + "</div>" : "") +
         (e.rollback ? "<div class='ver-detail'>rollback: " + esc(e.rollback) + "</div>" : "") + "</td>" +
-        "<td data-label='Role'>" + esc(e.role) + (e.kind ? "<div class='ver-detail'>" + esc(e.kind) + "</div>" : "") + "</td>" +
-        "<td data-label='Age'>" + (e.age_days === null || e.age_days === undefined ? "—" : e.age_days + "d") + "</td>" +
+        "<td class='ver-role' data-label='Role'>" + esc(e.role) + (e.kind ? "<div class='ver-detail'>" + esc(e.kind) + "</div>" : "") + "</td>" +
+        "<td class='ver-age' data-label='Age'>" + (e.age_days === null || e.age_days === undefined ? "—" : fmt(e.age_days) + "d") + "</td>" +
         "<td data-label='Upstream'><span class='ver-badge " + upBadge + "'>" + esc((up.state || "unknown").toUpperCase()) + "</span>" +
         (up.detail ? "<div class='ver-detail'>" + esc(up.detail) + "</div>" : "") + "</td>" +
         "<td data-label='CVE scan'>" + scanCell(e.scan) + "</td></tr>";
@@ -2956,7 +3075,7 @@ function renderVersions(j){
     highCount + " SECURITY ITEM" + (highCount === 1 ? "" : "S") :
     (unknownCount ? unknownCount + " UNKNOWN — CHECK" :
     (total ? total + " UPDATE" + (total === 1 ? "" : "S") + " AVAILABLE" : "ALL CURRENT"));
-  $("versions-tab-btn").textContent = total ? "Versions (" + total + ")" : "Versions";
+  setTabLabel("versions-tab-btn",total ? "Versions (" + total + ")" : "Versions");
   $("versions-head").innerHTML =
     kvRow("Checked", agoStr(d.checked_at) + " · " + new Date(d.checked_at*1000).toLocaleString("en-US")) +
     kvRow("OS packages waiting", (apt.count || 0) + (apt.security_count ? " (" + apt.security_count + " security)" : "")) +
@@ -3136,6 +3255,64 @@ $("rc-form").addEventListener("submit", e => {
 });
 document.querySelectorAll("[data-rc-cmd]").forEach(b =>
   b.addEventListener("click", () => rcSend(b.dataset.rcCmd)));
+
+
+/* ---- Gatekeeper tab ---- */
+function gkKv(rows){ return rows.map(r=>"<div class='kv'><span>"+esc(r[0])+"</span><b>"+esc(r[1])+"</b></div>").join(""); }
+function gkBytes(n){ if(n===null||n===undefined) return "\u2014"; const u=["B","KB","MB","GB","TB"]; let i=0; while(n>=1024&&i<4){n/=1024;i++;} return (Math.round(n*10)/10)+" "+u[i]; }
+async function fetchGatekeeper(){
+  try{
+    const r=await fetch("/api/gatekeeper"); const j=await r.json();
+    if(!j.ok){ $("gk-status").textContent="OFFLINE";
+      $("gk-head").innerHTML="<div class='kv'><span>"+esc(j.error||"unreachable")+"</span><b>\u2014</b></div>"; return; }
+    const v=j.vitals||{}, sw=j.software||{}, ts=j.tailscale||{};
+    $("gk-status").textContent=j.stale?"STALE":"ONLINE";
+    $("gk-head").innerHTML=gkKv([
+      ["Hostname", (v.hostname||"\u2014")+" ("+(v.fqdn||"")+")"],
+      ["Model", v.model||"\u2014"],
+      ["Uptime", uptimeStr(v.uptime_s)],
+      ["Last pull", j.error?j.error:dateStr(new Date((j.fetched_at||0)*1000).toISOString())]]);
+    const memPct=pct((v.mem_total||0)-(v.mem_avail||0), v.mem_total);
+    const diskPct=pct(v.disk_used, v.disk_total);
+    $("gk-vitals").innerHTML=
+      "<div class='meter'><div class='row'><span>CPU temperature</span><b>"+(v.temp_c!=null?fmt1(v.temp_c)+"\u00b0C":"\u2014")+"</b></div><div class='track'><div class='fill' style='width:"+Math.min(100,(v.temp_c||0)/85*100)+"%'></div></div></div>"+
+      "<div class='meter'><div class='row'><span>Load (1 min)</span><b>"+(v.load&&v.load[0]!=null?fmt1(v.load[0]):"\u2014")+"</b></div><div class='track'><div class='fill' style='width:"+Math.min(100,((v.load||[])[0]||0)/(v.cpus||4)*100)+"%'></div></div></div>"+
+      "<div class='meter'><div class='row'><span>Memory used</span><b>"+(memPct!=null?fmt1(memPct)+"%":"\u2014")+"</b></div><div class='track'><div class='fill' style='width:"+(memPct||0)+"%'></div></div></div>"+
+      "<div class='meter'><div class='row'><span>Disk used</span><b>"+(diskPct!=null?fmt1(diskPct)+"%":"\u2014")+"</b></div><div class='track'><div class='fill' style='width:"+(diskPct||0)+"%'></div></div></div>"+
+      gkKv([["Memory", gkBytes((v.mem_total||0)-(v.mem_avail||0))+" / "+gkBytes(v.mem_total)],
+            ["Disk free", gkBytes(v.disk_free)+" of "+gkBytes(v.disk_total)],
+            ["CPU", (v.cpus||"\u2014")+" cores"+(v.cpu_mhz?" @ "+fmt(v.cpu_mhz)+" MHz":"")],
+            ["Throttled now", v.throttled===true?"yes":v.throttled===false?"no":"\u2014"]]);
+    $("gk-system").innerHTML=gkKv([
+      ["OS", sw.os||"\u2014"],["Kernel", sw.kernel||"\u2014"],["Arch", sw.arch||"\u2014"],
+      ["Packages", sw.packages!=null?fmt(sw.packages):"\u2014"],
+      ["Python", sw.python||"\u2014"],["Tailscale", sw.tailscale_version||"\u2014"],
+      ["OpenSSL", sw.openssl||"\u2014"],["systemd", sw.systemd||"\u2014"],
+      ["Reboot required", sw.reboot_required?"YES":"no"],
+      ["Failed units", (sw.failed_units&&sw.failed_units.length)?sw.failed_units.join(", "):"none"]]);
+    const svc=sw.services||{};
+    $("gk-network").innerHTML=gkKv([
+      ["LAN", (v.ips&&v.ips.eth0)||"\u2014"],
+      ["Tailnet", ts.ip||"\u2014"],
+      ["Tailscale", (ts.state||"\u2014")+(ts.peers_total!=null?" \u00b7 "+ts.peers_online+"/"+ts.peers_total+" peers online":"")],
+      ["Firewall (UFW)", sw.ufw_active?"active":"INACTIVE"],
+      ["SSH", svc.ssh||"\u2014"],["Gatekeeper API", svc["gatekeeper-api"]||"\u2014"],
+      ["Unattended upgrades", svc["unattended-upgrades"]||"\u2014"],
+]);
+    const listening = sw.listening || [];
+    $("gk-network").innerHTML += "<div class='gk-listening'><span>Listening</span><div>" + (listening.length ? listening.map(x=>"<code>"+esc(x)+"</code>").join("") : "<b>\u2014</b>") + "</div></div>";
+    const ups=sw.upgradable||[];
+    $("gk-updates-count").textContent=ups.length?ups.length+" WAITING":"UP TO DATE";
+    $("gk-updates").innerHTML=(ups.length?gkKv(ups.slice(0,50).map(u=>[u.name,u.candidate||""]))
+      :"<div class='kv'><span>No package updates waiting</span><b>\u2014</b></div>")+
+      gkKv([["apt lists age", sw.apt_lists_age_s!=null?uptimeStr(sw.apt_lists_age_s):"\u2014"]]);
+  }catch(e){ $("gk-status").textContent="OFFLINE";
+    $("gk-head").innerHTML="<div class='kv'><span>Bridge could not reach gatekeeper</span><b>\u2014</b></div>"; }
+}
+function gatekeeperOpen(){ fetchGatekeeper(); }
+function gatekeeperTick(){ if(!$("tab-gatekeeper").hidden) fetchGatekeeper(); }
+setInterval(gatekeeperTick, 5000);
+if(location.hash==="#gatekeeper") showTab("gatekeeper");
 
 if(location.hash === "#reactor") showTab("reactor");
 tick();

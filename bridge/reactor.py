@@ -201,9 +201,29 @@ def _cmd_security(ctx):
                         "model_summary": upd.get("model_summary"),
                         "release_url": upd.get("release_url")})
             seen.add(c.get("name"))
+    # Unknown is not an all-clear: a stale/error-marked manifest,
+    # stale scan, or unproven upstream state must say unknown here,
+    # never hide behind "no high-priority updates".
+    unknowns = [u for u in cache.get("security_updates") or []
+                if isinstance(u, dict) and u.get("priority") == "unknown"]
+    unknown_names = {u.get("name") for u in unknowns}
+    for c in cache.get("containers") or []:
+        if not isinstance(c, dict):
+            continue
+        upd = c.get("update") or {}
+        if upd.get("state") == "unknown" \
+                and upd.get("priority") == "unknown" \
+                and c.get("name") not in unknown_names \
+                and c.get("name") not in seen:
+            unknowns.append({"name": c.get("name"),
+                             "detail": upd.get("priority_detail")
+                             or upd.get("detail")})
+            unknown_names.add(c.get("name"))
     lines = []
-    if not sec:
+    if not sec and not unknowns:
         lines.append("No high-priority security updates waiting.")
+    elif unknowns and not sec:
+        lines.append("Security update state unknown - not an all-clear:")
     for u in sec:
         lines.append("SECURITY  %s  %s -> %s" % (
             u.get("name", "?"), u.get("current") or "?",
@@ -221,6 +241,10 @@ def _cmd_security(ctx):
             lines.append("          " + summary)
         if u.get("release_url"):
             lines.append("          " + u["release_url"])
+    for u in unknowns:
+        lines.append("UNKNOWN   %s" % (u.get("name") or "?"))
+        if u.get("detail"):
+            lines.append("          " + str(u["detail"]))
     others = [c for c in cache.get("containers") or []
               if isinstance(c, dict)
               and (c.get("update") or {}).get("state") in ("update", "repushed")

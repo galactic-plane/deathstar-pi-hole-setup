@@ -10,9 +10,11 @@ It is read server-side only and never sent to the browser, logged, or
 included in any served response.
 """
 import glob
+import gzip
 import http.cookiejar
 import ipaddress
 import json
+import os
 import xml.etree.ElementTree as ET
 import re
 import socket
@@ -29,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cleanup
+import gatekeeper_tab
 import eye
 import reactor
 import versions_tab
@@ -85,9 +88,12 @@ QUERIES = {
     "pihole_status": "pihole_status",
     "queries_10m": "pihole_queries_last_10min",
     "ads_10m": "pihole_ads_last_10min",
-    "dl_bps": "speedtest_download_bits_per_second",
-    "ul_bps": "speedtest_upload_bits_per_second",
-    "ping_ms": "speedtest_ping_latency_milliseconds",
+    # Speedtest is scraped hourly; instant series go stale after ~5m.
+    # last_over_time keeps the latest hourly result visible between runs.
+    "dl_bps": "last_over_time(speedtest_download_bits_per_second[2h])",
+    "ul_bps": "last_over_time(speedtest_upload_bits_per_second[2h])",
+    "ping_ms": "last_over_time(speedtest_ping_latency_milliseconds[2h])",
+    "speedtest_at": "last_over_time(timestamp(speedtest_download_bits_per_second)[2h:])",
 }
 
 LABEL_QUERIES = {
@@ -133,6 +139,34 @@ def run(cmd, timeout=8):
     except Exception:
         return ""
 
+
+_VITALS_CACHE = {"at": 0, "data": None}
+
+def core_vitals():
+    """deathstar.core vitals matching the Gatekeeper tab's extra rows:
+    CPU cores/MHz and throttled state (memory/disk bytes already ride
+    in the Prometheus stats). Cached 4s; read-only, never acts."""
+    now = time.time()
+    if _VITALS_CACHE["data"] and now - _VITALS_CACHE["at"] < 4:
+        return _VITALS_CACHE["data"]
+    cpu_mhz = None
+    try:
+        cpu_mhz = round(int(Path(
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
+        ).read_text()) / 1000)
+    except Exception:
+        pass
+    throttled = None
+    try:
+        out = run(["sudo", "-n", "vcgencmd", "get_throttled"], timeout=3)
+        # Bits 0-3 are live conditions; bits 16-19 are since-boot history.
+        throttled = bool(int(out.split("=")[1], 16) & 0xF)
+    except Exception:
+        pass
+    data = {"cpus": os.cpu_count(), "cpu_mhz": cpu_mhz,
+            "throttled": throttled}
+    _VITALS_CACHE["at"], _VITALS_CACHE["data"] = now, data
+    return data
 
 def docker_status():
     out = run(["docker", "ps", "--format", "{{.Names}}|{{.Status}}"])
@@ -846,6 +880,19 @@ def _suricata_section():
             out["running"] = row["up"]
             out["status"] = row["status"]
     log = _read_tail(SURICATA_LOG_DIR / "suricata.log", 200000)
+    if "rules successfully loaded" not in log:
+        # Rotation can remove/empty suricata.log while the engine keeps
+        # running; the newest rotated log still carries the load count.
+        for gz in sorted(SURICATA_LOG_DIR.glob("suricata.log.*.gz"),
+                         key=lambda x: x.stat().st_mtime, reverse=True)[:3]:
+            try:
+                with gzip.open(gz, "rt", errors="replace") as f:
+                    rotated = f.read()
+            except Exception:
+                continue
+            if "rules successfully loaded" in rotated:
+                log = rotated
+                break
     for line in log.splitlines():
         mm = re.search(r"(\d+) rules successfully loaded, (\d+) rules failed", line)
         if mm:
@@ -1070,10 +1117,12 @@ def _cast_discover(force=False):
             and now - CAST_STATE["devices_updated"] < CAST_DEVICE_CACHE_SECONDS):
         return True, ""
     try:
-        ccs, browser = pychromecast.get_chromecasts()
+        # Discovery only: mDNS metadata, no Cast protocol connection.
+        # get_chromecasts() constructs connected Chromecast objects and
+        # can make speakers beep merely because the tab was opened.
+        infos, browser = pychromecast.discovery.discover_chromecasts()
         devices = []
-        for cc in ccs:
-            info = cc.cast_info
+        for info in infos:
             devices.append({
                 "uuid": str(info.uuid),
                 "name": info.friendly_name or "",
@@ -1327,25 +1376,34 @@ def _cast_status_dict(cc):
 def _cast_status():
     """Status of the selected device (for GET /api/cast/status).
 
-    Reuses the persistent connection, so a status poll does not
-    reconnect and does not chime the speaker.
+    Never connects: opening/polling the Cast tab must not make a speaker
+    beep. Live status is read only from a connection an explicit control
+    or announce action already opened; otherwise cached/no status is
+    returned with connected=False.
     """
     with CAST_LOCK:
         if not CAST_AVAILABLE:
             return {"ok": False, "error": "Cast control is not installed on the Pi.",
-                    "devices": [], "selected": None}
-        cc, err = _cast_get_conn()
-        if cc is None:
-            return {"ok": False, "error": err,
-                    "devices": CAST_STATE["devices"], "selected": CAST_STATE["selected"]}
-        try:
-            CAST_STATE["status"] = _cast_status_dict(cc)
-            CAST_STATE["status_updated"] = time.time()
-        except Exception as e:
-            _cast_drop_conn()
-            return {"ok": False, "error": "Could not read Cast status: %s" % e,
-                    "devices": CAST_STATE["devices"], "selected": CAST_STATE["selected"]}
-        return {"ok": True, "status": CAST_STATE["status"],
+                    "devices": [], "selected": None, "connected": False}
+        cc = _CAST_CONN["cc"]
+        connected = False
+        if cc is not None and _CAST_CONN["uuid"] == CAST_STATE["selected"]:
+            try:
+                connected = bool(cc.socket_client.is_connected)
+            except Exception:
+                connected = False
+            if connected:
+                try:
+                    CAST_STATE["status"] = _cast_status_dict(cc)
+                    CAST_STATE["status_updated"] = time.time()
+                    _CAST_CONN["last_used"] = time.time()
+                except Exception:
+                    _cast_drop_conn()
+                    connected = False
+            else:
+                _cast_drop_conn()
+        status = CAST_STATE["status"] if connected else None
+        return {"ok": True, "status": status, "connected": connected,
                 "devices": CAST_STATE["devices"], "selected": CAST_STATE["selected"]}
 
 
@@ -1393,15 +1451,13 @@ def _cast_action(action, params):
                 return False, "Unknown Cast device.", None
             CAST_STATE["selected"] = uuid
             _cast_drop_conn()
-            cc, err = _cast_get_conn()
-            if cc is None:
-                return False, err, None
-            try:
-                CAST_STATE["status"] = _cast_status_dict(cc)
-                CAST_STATE["status_updated"] = time.time()
-            except Exception:
-                _cast_drop_conn()
-            return True, "", {"status": CAST_STATE["status"]}
+            CAST_STATE["status"] = None
+            CAST_STATE["status_updated"] = 0
+            # Selecting is not a control action: do not connect/beep.
+            # The first explicit playback/volume/app action connects.
+            return True, "", {"status": None, "connected": False,
+                              "devices": CAST_STATE["devices"],
+                              "selected": CAST_STATE["selected"]}
         target_uuid = params.get("uuid") if isinstance(params, dict) else None
         if target_uuid and target_uuid != CAST_STATE["selected"]:
             cc, err = _cast_connect_uuid(target_uuid)
@@ -2629,6 +2685,7 @@ class Handler(BaseHTTPRequestHandler):
                     "updated": CACHE["updated"],
                     "error": CACHE["error"],
                     "data": CACHE["data"],
+                    "vitals": core_vitals(),
                 }
             self._send(json.dumps(payload), "application/json")
         elif self.path == "/api/cast/devices":
@@ -2652,6 +2709,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(eye.vitals()), "application/json")
         elif self.path == "/api/cleanup":
             self._send(json.dumps(cleanup.inventory()), "application/json")
+        elif self.path == "/api/gatekeeper":
+            self._send(json.dumps(gatekeeper_tab.payload()), "application/json")
         elif self.path == "/api/versions":
             self._send(json.dumps(versions_tab.versions_payload()), "application/json")
         elif self.path == "/api/health":
