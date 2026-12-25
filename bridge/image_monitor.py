@@ -7,7 +7,11 @@ Modes:
             (generates an SBOM only when the image ID is new/missing)
   weekly    manifest + fresh Syft SBOM for every image + Grype rescan
 
-Read-only toward Docker: never pulls, builds, restarts or removes.
+Read-only toward Docker: never pulls, builds, restarts or removes
+anything of Daniel's. Sole exception: for a label-less ntopng image
+it creates a never-started temp container, copies the dpkg status
+file out of it, and removes that temp container (nothing in the
+image is ever executed).
 Runs sequential, nice/ionice/taskset-capped by the cron line and by
 GOMAXPROCS=2 here, so Pi-hole/Unbound DNS keeps the CPU it needs.
 Outputs (atomic):
@@ -17,11 +21,13 @@ Outputs (atomic):
   ~/image-scan/db, ~/image-scan/cache       (Grype DB / caches)
 """
 import fcntl
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.parse
 import urllib.request
@@ -391,6 +397,59 @@ def _ntop_version_date(version):
         return None
 
 
+_NTOP_DPKG_CACHE = {}
+
+
+def _ntop_dpkg_versions(e):
+    """{package: version} for ntopng/ntopng-data/ndpi from the image's
+    own dpkg status, or {} if it cannot be read.
+
+    The repo Dockerfile stamps no version labels, so a repo-built
+    ntopng used to skip the index comparison forever and read
+    unknown. The versions are still in the image: read them without
+    executing anything in it -- create a never-started temp
+    container, `docker cp` /var/lib/dpkg/status out, remove the temp
+    container. Cached per image ID (the same image can appear as
+    running + reference entries in one run)."""
+    image_id = e.get("image_id")
+    if not image_id:
+        return {}
+    if image_id in _NTOP_DPKG_CACHE:
+        return _NTOP_DPKG_CACHE[image_id]
+    versions = {}
+    cid = None
+    try:
+        r = run(["docker", "create", image_id], timeout=60)
+        cid = r.stdout.strip() if r.returncode == 0 else None
+        if cid:
+            r = subprocess.run(
+                ["docker", "cp", cid + ":/var/lib/dpkg/status", "-"],
+                capture_output=True, timeout=60, env=ENV)
+            if r.returncode == 0 and r.stdout:
+                with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+                    member = next((m for m in tf.getmembers()
+                                   if m.isfile()), None)
+                    text = (tf.extractfile(member).read()
+                            .decode("utf-8", "replace") if member else "")
+                pkg = None
+                for line in text.splitlines():
+                    if line.startswith("Package: "):
+                        pkg = line[9:].strip()
+                    elif line.startswith("Version: ") and pkg in (
+                            "ntopng", "ntopng-data", "ndpi"):
+                        versions[pkg] = line[9:].strip()
+    except Exception:
+        versions = {}
+    finally:
+        if cid:
+            try:
+                run(["docker", "rm", "-f", cid], timeout=60)
+            except Exception:
+                pass
+    _NTOP_DPKG_CACHE[image_id] = versions
+    return versions
+
+
 def ntop_upstream(e, old_up=None):
     """Compare baked-in .deb versions with the ntop packages index.
 
@@ -398,9 +457,25 @@ def ntop_upstream(e, old_up=None):
     this index comparison is the only upstream check it gets: drift
     here must warn, and a build more than 7 days behind the index is
     escalated by the Security tab (behind_days / drift_since)."""
-    want = {"ntopng": e["labels"].get("com.deathstar.ntopng.version"),
-            "ntopng-data": e["labels"].get("com.deathstar.ntopng-data.version"),
-            "ndpi": e["labels"].get("com.deathstar.ndpi.version")}
+    labels = e.get("labels") or {}
+    want = {"ntopng": labels.get("com.deathstar.ntopng.version")
+            or e.get("version_label"),
+            "ntopng-data": labels.get("com.deathstar.ntopng-data.version"),
+            "ndpi": labels.get("com.deathstar.ndpi.version")}
+    # Repo-built images carry no version labels; read the baked-in
+    # .deb versions from the image's dpkg status instead of exempting
+    # a running image from comparison forever.
+    version_source = ""
+    if not all(want.values()):
+        dpkg = _ntop_dpkg_versions(e)
+        filled = False
+        for k in want:
+            if not want[k] and dpkg.get(k):
+                want[k] = dpkg[k]
+                filled = True
+        if filled:
+            version_source = (" (versions read from the image's dpkg "
+                              "status; no version labels)")
     latest = {}
     for arch in ("arm64", "all"):
         text = http_text("https://packages.ntop.org/apt/trixie_pi/%s/Packages" % arch)
@@ -411,16 +486,29 @@ def ntop_upstream(e, old_up=None):
             elif line.startswith("Version: ") and pkg:
                 latest[pkg] = line[9:].strip()
     if not want.get("ntopng"):
+        if e.get("role") in ("running", "cron"):
+            # A running image is never a "rollback": with no labels
+            # and no readable dpkg versions it was never compared
+            # with upstream, and that is unknown, not exempt.
+            return {"state": "unknown",
+                    "detail": "running ntopng image has no version labels "
+                              "and its dpkg versions could not be read; "
+                              "never compared with the ntop index, "
+                              "upstream state unknown",
+                    "installed": want, "checked_at": time.time()}
         return {"state": "local-rollback",
-                "detail": "older local ntopng build without version labels; "
-                          "kept for rollback, not compared to the index",
+                "detail": "non-running local ntopng build without "
+                          "readable versions; kept on disk, not compared "
+                          "to the index",
                 "checked_at": time.time()}
     drift = {k: (want[k], latest.get(k)) for k in want
              if want[k] and latest.get(k) and want[k] != latest[k]}
     base_note = ""
     try:
         digest, pushed = hub_digest("debian", "trixie-slim")
-        if e.get("base_digest") and digest and digest != e["base_digest"]:
+        base_digest = (e.get("base_digest")
+                       or labels.get("com.deathstar.base.digest"))
+        if base_digest and digest and digest != base_digest:
             base_note = "; debian:trixie-slim base has moved (%s)" % (pushed or digest[:19])
     except Exception:
         base_note = "; base digest check failed"
@@ -445,19 +533,22 @@ def ntop_upstream(e, old_up=None):
             detail += "; upstream build is %d day(s) newer" % behind_days
         if seen_days > 0:
             detail += "; drift first seen %d day(s) ago" % seen_days
-        return {"state": "drift", "detail": detail + base_note,
+        return {"state": "drift",
+                "detail": detail + version_source + base_note,
                 "installed": want, "latest": {k: latest.get(k) for k in want},
                 "behind_days": behind_days, "drift_since": drift_since,
                 "checked_at": time.time()}
     if not all(want.get(k) and latest.get(k) for k in want):
         return {"state": "unknown",
-                "detail": "ntop version labels or packages index incomplete; "
-                          "upstream state unknown" + base_note,
+                "detail": "ntop versions or packages index incomplete; "
+                          "upstream state unknown" + version_source
+                          + base_note,
                 "installed": want, "checked_at": time.time()}
     state = "drift" if base_note.startswith("; debian") else "current"
     return {"state": state,
             "detail": ("ntop .debs match packages.ntop.org index "
-                       "(ntopng %s)" % want["ntopng"]) + base_note,
+                       "(ntopng %s)" % want["ntopng"]) + version_source
+            + base_note,
             "installed": want, "latest": {k: latest.get(k) for k in want},
             "behind_days": 0, "checked_at": time.time()}
 
@@ -469,14 +560,20 @@ def _entry_digests(e):
 def fing_upstream(e, entries):
     """Fing identity by layers + RepoDigest, never by image ID.
 
-    On the classic image store the running Fing image has no
+    On the classic image store the running Fing image may have no
     RepoTags/RepoDigests and its Id is the config digest, while
     fing/fing-agent:latest on disk carries the registry manifest
     digest in RepoDigests (its Id may or may not equal that digest).
     Comparing Ids therefore reads as perpetual drift. Identity is:
     running layers == tagged layers, and the Docker Hub digest ==
     a tagged RepoDigest (or the tagged Id, when that is the manifest
-    digest). Identical layers + matching RepoDigest = current."""
+    digest). Identical layers + matching RepoDigest = current.
+
+    A container created from the current latest is the tagged image
+    itself: inventory then has no separate "reference" entry (the
+    image is running), but the running entry carries the RepoDigest,
+    and that alone proves identity against Docker Hub. Requiring a
+    reference entry there read unknown forever."""
     digest, pushed = hub_digest("fing/fing-agent", "latest")
     tagged = next((x for x in entries
                    if x["ref"] == "fing/fing-agent:latest"
@@ -484,14 +581,57 @@ def fing_upstream(e, entries):
     running = next((x for x in entries
                     if x["ref"] == "fing/fing-agent:latest"
                     and x["role"] == "running"), None)
+    running_digests = _entry_digests(running) if running else set()
     if tagged is None:
+        if running_digests:
+            # Running image is (or was pulled as) a registry image:
+            # its RepoDigest is directly comparable with Hub latest.
+            if not digest:
+                state, detail = ("unknown",
+                                 "running image carries a RepoDigest but "
+                                 "the registry gave no digest to compare")
+            elif digest in running_digests:
+                state, detail = ("current",
+                                 "running image carries the RepoDigest "
+                                 "Docker Hub latest points at (container "
+                                 "created from current latest; no separate "
+                                 "reference image needed)")
+            else:
+                state, detail = ("drift",
+                                 "Docker Hub latest has moved since the "
+                                 "running image was pulled (RepoDigest "
+                                 "differs)")
+            return {"state": state, "detail": detail,
+                    "remote_digest": digest, "remote_pushed": pushed,
+                    "layer_match": state == "current",
+                    "checked_at": time.time()}
         return {"state": "unknown",
                 "detail": "no fing/fing-agent:latest reference image on "
-                          "disk, so the running image's identity cannot "
-                          "be proven by layers",
+                          "disk and the running image carries no "
+                          "RepoDigest, so its identity cannot be proven",
                 "remote_digest": digest, "remote_pushed": pushed,
                 "layer_match": False, "checked_at": time.time()}
-    layer_match = bool(running and running.get("layers")
+    if running is None:
+        # Only the tagged reference is on disk; judge it alone rather
+        # than calling it drift for not matching a running image
+        # that does not exist.
+        tagged_digests = _entry_digests(tagged)
+        if tagged.get("image_id"):
+            tagged_digests.add(tagged["image_id"])
+        if not digest:
+            state, detail = ("unknown", "fing/fing-agent:latest on disk; "
+                             "registry gave no digest")
+        elif digest in tagged_digests:
+            state, detail = ("current", "fing/fing-agent:latest on disk "
+                             "matches Docker Hub latest (not running)")
+        else:
+            state, detail = ("drift", "Docker Hub latest has moved since "
+                             "the fing/fing-agent:latest pull on disk "
+                             "(not running)")
+        return {"state": state, "detail": detail,
+                "remote_digest": digest, "remote_pushed": pushed,
+                "layer_match": False, "checked_at": time.time()}
+    layer_match = bool(running.get("layers")
                        and running["layers"] == tagged.get("layers"))
     identity = ("running image layers exactly match fing/fing-agent:latest "
                 "on disk" if layer_match else
@@ -501,6 +641,12 @@ def fing_upstream(e, entries):
         tagged_digests.add(tagged["image_id"])
     if not digest:
         state, detail = "unknown", identity + "; registry gave no digest"
+    elif digest in running_digests:
+        # Proven latest by its own RepoDigest, whatever the tagged
+        # image on disk is.
+        state = "current"
+        detail = (identity + "; running image RepoDigest matches "
+                  "Docker Hub latest")
     elif digest in tagged_digests:
         state = "current" if layer_match else "drift"
         detail = (identity + "; Docker Hub latest digest matches the "

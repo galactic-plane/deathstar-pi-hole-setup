@@ -912,7 +912,14 @@ def _monitoring():
                                or manifest_age > SCAN_STALE_SECONDS)}
 
 
-def _security_items(containers, apt, mon):
+def _manifest_age_text(mon):
+    age = mon.get("manifest_age_seconds")
+    if not isinstance(age, (int, float)):
+        return "missing its timestamp"
+    return "%.1f days old" % (age / 86400)
+
+
+def _security_items(containers, apt, mon, versions_checked_at=None):
     """Everything the Security tab + daily audit must not miss.
 
     priority high = proven security item; unknown = could not be
@@ -1032,8 +1039,27 @@ def _security_items(containers, apt, mon):
         if e.get("role") not in ("running", "cron"):
             continue
         up = e.get("upstream") or {}
-        if up.get("state") in ("drift", "repushed-unknown", "unknown",
-                               "local", "local-rollback") \
+        # A container row proven current/update/repushed by a Versions
+        # check at least as fresh as this manifest entry supersedes
+        # the manifest verdict for that image: an older manifest
+        # "unknown" (e.g. Fing created from current latest, before
+        # the monitor could prove it) must not keep flagging an image
+        # Versions has since proven, and an older manifest "current"
+        # must not soften a fresher update warning.
+        row = next((c for c in containers
+                    if c.get("container") == e.get("container")), None)
+        up_checked = up.get("checked_at") or manifest.get("generated_at")
+        superseded = (
+            row is not None
+            and (row.get("update") or {}).get("state")
+            in ("current", "update", "repushed")
+            and isinstance(versions_checked_at, (int, float))
+            and isinstance(up_checked, (int, float))
+            and versions_checked_at >= up_checked)
+        if superseded:
+            pass
+        elif up.get("state") in ("drift", "repushed-unknown", "unknown",
+                                 "local", "local-rollback") \
                 and e.get("ref") not in flagged_images:
             behind = up.get("behind_days")
             # ntopng local build >7 days behind the ntop index is
@@ -1079,6 +1105,20 @@ def _overlay_monitoring(data):
     for e in manifest.get("entries") or []:
         e = {k: v for k, v in e.items() if k != "layers"}
         entries.append(e)
+    if mon.get("manifest_stale"):
+        # A stale manifest's "current" is last-known, not current:
+        # present it as unknown in the local-images table too, not
+        # only as a separate manifest-stale security item.
+        for e in entries:
+            up = dict(e.get("upstream") or {})
+            if up.get("state") == "current":
+                up["state"] = "unknown"
+                up["detail"] = (
+                    "local-image manifest is %s (stale); it last said "
+                    "current (%s) but upstream state is now unknown, "
+                    "not all-clear"
+                    % (_manifest_age_text(mon), up.get("detail") or "?"))
+                e["upstream"] = up
     scan_by_key = {im.get("key"): im for im in scan.get("images") or []}
     scan_by_ref = {}
     for im in scan.get("images") or []:
@@ -1103,47 +1143,96 @@ def _overlay_monitoring(data):
                 "fixable_medium", "total_matches", "kev", "kev_ids",
                 "kev_unfixable_ids", "error")}
             c["scan"]["stale"] = mon["scan_stale"]
-    # ntopng (local build) and Fing (classic-store identity) have no
-    # registry verdict of their own in _check_image: their upstream
-    # verdict is the manifest comparison (ntop packages index /
-    # layers+RepoDigest). Overlay it so the Versions row itself
-    # warns when behind instead of reading "local" forever.
+    # ntopng (local build) has no registry verdict of its own in
+    # _check_image, and Fing's is only proven when its identity is;
+    # their upstream verdict is the manifest comparison (ntop
+    # packages index / layers+RepoDigest). Overlay it so the
+    # Versions row itself warns when behind instead of reading
+    # "local" forever -- with two honesty guards:
+    # - an older manifest verdict never replaces a proven Versions
+    #   verdict from a check at least as fresh (a manifest "unknown"
+    #   must not permanently overwrite Fing proven current, and a
+    #   manifest "current" must not soften a fresher update);
+    # - "current" from a stale manifest (>48h) reads unknown, not
+    #   all-clear, unless the row's own identity proof plus a fresh
+    #   Versions check independently prove it current.
     manifest_by_container = {e.get("container"): e
                              for e in manifest.get("entries") or []
                              if e.get("role") == "running"}
+    versions_checked = data.get("checked_at")
+    versions_fresh = (isinstance(versions_checked, (int, float))
+                      and time.time() - versions_checked
+                      <= SCAN_STALE_SECONDS)
+    stale = bool(mon.get("manifest_stale"))
+    stale_note = ("; local-image manifest is %s (stale)"
+                  % _manifest_age_text(mon)) if stale else ""
     for c in data.get("containers") or []:
         e = manifest_by_container.get(c.get("container"))
         if not e or e.get("repo") not in ("ntopng-arm64", "fing/fing-agent"):
             continue
         up = e.get("upstream") or {}
         state = up.get("state")
+        detail = up.get("detail")
+        manifest_checked = up.get("checked_at") or manifest.get("generated_at")
+        existing = c.get("update") or {}
+        proven = existing.get("state") in ("current", "update", "repushed")
+        if (proven and isinstance(versions_checked, (int, float))
+                and isinstance(manifest_checked, (int, float))
+                and versions_checked >= manifest_checked):
+            if existing.get("state") != "current":
+                continue            # fresher warning stands
+            if versions_fresh and (c.get("identity") or not stale):
+                continue            # independently/freshly proven
+            # else: "current" rests on stale evidence; fall through
+            # and let the stale mapping below read unknown.
+        if e.get("created") and c.get("created") \
+                and e["created"] != c["created"]:
+            # The manifest verdict is for a different image than the
+            # one now running (rebuilt/recreated since the manifest).
+            state = "unknown"
+            detail = ("manifest entry is for a different image than the "
+                      "running container (manifest image created %s, "
+                      "running image created %s); upstream unknown "
+                      "until the next manifest"
+                      % (e["created"], c["created"]))
         behind = up.get("behind_days")
         priority = ("high" if isinstance(behind, (int, float)) and behind > 7
                     else "unknown")
         latest = ((up.get("latest") or {}).get("ntopng")
                   if e.get("repo") == "ntopng-arm64" else None)
-        if state == "current":
+        if state == "current" and stale:
+            detail = ("local-image manifest is %s (stale); it last said "
+                      "current (%s) but upstream state is now unknown, "
+                      "not all-clear"
+                      % (_manifest_age_text(mon), detail or "?"))
+            c["update"] = {"state": "unknown", "repo": e.get("repo"),
+                           "tag": e.get("tag"), "detail": detail,
+                           "latest": latest, "behind_days": behind,
+                           "priority": "unknown",
+                           "priority_detail": detail}
+        elif state == "current":
             c["update"] = {"state": "current", "repo": e.get("repo"),
-                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "tag": e.get("tag"), "detail": detail,
                            "latest": latest, "behind_days": behind}
         elif state == "drift":
+            detail = (detail or "upstream drift") + stale_note
             c["update"] = {"state": "update", "repo": e.get("repo"),
-                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "tag": e.get("tag"), "detail": detail,
                            "latest": latest, "behind_days": behind,
                            "priority": priority,
-                           "priority_detail": up.get("detail")}
+                           "priority_detail": detail}
         elif state == "repushed-unknown":
+            detail = (detail or "same tag re-pushed upstream") + stale_note
             c["update"] = {"state": "repushed", "repo": e.get("repo"),
-                           "tag": e.get("tag"), "detail": up.get("detail"),
+                           "tag": e.get("tag"), "detail": detail,
                            "priority": "unknown",
-                           "priority_detail": up.get("detail")}
+                           "priority_detail": detail}
         else:
+            detail = (detail or "upstream state %s" % state) + stale_note
             c["update"] = {"state": "unknown", "repo": e.get("repo"),
-                           "tag": e.get("tag"),
-                           "detail": up.get("detail") or
-                           "upstream state %s" % state,
+                           "tag": e.get("tag"), "detail": detail,
                            "priority": "unknown",
-                           "priority_detail": up.get("detail")}
+                           "priority_detail": detail}
     data["local_images"] = entries
     data["host_browsers"] = manifest.get("host_browsers") or []
     data["image_scan"] = {
@@ -1158,7 +1247,8 @@ def _overlay_monitoring(data):
         "manifest_age_seconds": mon.get("manifest_age_seconds"),
         "manifest_stale": mon.get("manifest_stale")}
     data["security_updates"] = _security_items(
-        data.get("containers") or [], data.get("apt") or {}, mon)
+        data.get("containers") or [], data.get("apt") or {}, mon,
+        versions_checked_at=data.get("checked_at"))
     return data
 
 
