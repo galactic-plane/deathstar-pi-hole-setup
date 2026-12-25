@@ -23,7 +23,7 @@ A Fluent UI dark theme in vanilla JavaScript: pitch-black pages, cards and sign-
 
 ## Image monitoring
 
-`image_monitor.py` reads Docker, scans each image with Syft and Grype and writes two reports into the Bridge folder, which the Versions and Security tabs read. A run that cannot list Docker writes no all-clear: it keeps the previous reports, marks them with `inventory_error` and exits `2`. Copy it to `~/image-scan/` with the two tools, checksum-verified, in `~/image-scan/bin/`; `./setup.sh` or `./update.sh` then schedule it (Monday to Saturday 05:23, Sunday 05:43, logging to `~/image-scan/logs/monitor.log`). Its reports, SBOMs, database and binaries stay on the Pi. [Deploying it, and its known gaps](../docs/pi/README.md#image-cve-monitoring).
+`image_monitor.py` reads Docker, scans each image with Syft and Grype and writes two reports into the Bridge folder, which the Versions and Security tabs read. A run that cannot list Docker writes no all-clear: it keeps the previous reports, marks them with `inventory_error` and exits `2`. It pulls, builds and restarts nothing; for an ntopng without version labels it creates a never-started temporary container to copy the dpkg status file out, then removes it. The Versions tab shows a `current` older than 48 hours as unknown. Copy it to `~/image-scan/` with the two tools, checksum-verified, in `~/image-scan/bin/`; `./setup.sh` or `./update.sh` then schedule it (Monday to Saturday 05:23, Sunday 05:43, logging to `~/image-scan/logs/monitor.log`). Its reports, SBOMs, database and binaries stay on the Pi. [Deploying it, and its known gaps](../docs/pi/README.md#image-cve-monitoring).
 
 ## Serving
 

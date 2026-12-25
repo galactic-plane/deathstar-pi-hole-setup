@@ -9,10 +9,12 @@
 #              caches a model verdict per release notes; the image monitoring
 #              never reads a failed run, a failed database update, a repush, a
 #              missing or old report or a lagging browser as fine, and tells
-#              Fing and ntopng drift apart from unknown; both model calls ask
-#              for two threads; the server gives each announcement its own file
-#              and a client stalled in the TLS handshake blocks no other
-#              (Cleanup has its own suite, cleanup-tests.sh).
+#              Fing and ntopng drift apart from unknown; an older manifest never
+#              replaces a fresher proven verdict, a stale one never reads
+#              current, and a label-less ntopng is read without being started; both
+#              model calls ask for two threads; the server gives each announcement
+#              its own file and a client stalled in the TLS handshake blocks no
+#              other (Cleanup has its own suite, cleanup-tests.sh).
 #
 #              The Bridge's Python files are copied to a scratch directory, with
 #              HOME there too. GitHub, Ollama, Docker and the Cast device are
@@ -50,6 +52,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 
@@ -386,6 +389,115 @@ check("the Versions tab compares the tagged image's digest", (fing_row(["l1"]), 
       ("current", [registry]))
 check("different layers are unknown", fing_row(["l2"]), "unknown")
 v._run = real_run
+
+# A: a Fing container created from the current latest is the tagged image itself, so there is no second
+# "reference" image; its own RepoDigest is what Docker Hub is compared with
+one = {"Id": "sha256:one", "RepoTags": ["fing/fing-agent:latest"], "RepoDigests": ["fing/fing-agent@" + registry],
+       "RootFS": {"Layers": ["l1"]}, "Config": {}, "Created": "2026-12-01T00:00:00Z"}
+
+
+def one_image(cmd, timeout=600):
+    out = {"ps": "c1\n", "images": "sha256:one\n", "image": json.dumps([one]),
+           "inspect": json.dumps([{"Name": "/FingAgent", "Image": "sha256:one",
+                                   "Config": {"Image": "fing/fing-agent:latest"}}])}.get(cmd[1], "")
+    return subprocess.CompletedProcess(cmd, 0, out, "")
+
+
+monitor.run = one_image
+recreated = []
+for latest in (registry, "sha256:" + "9" * 64):
+    monitor.hub_digest = lambda repo, tag: (latest, None)
+    recreated += [e["upstream"]["state"] for e in monitor.check_upstream(monitor.inventory(), {})]
+check("a recreated Fing is current, and drift once Docker Hub moves", recreated, ["current", "drift"])
+monitor.hub_digest = lambda repo, tag: (registry, None)
+check("a tagged Fing image that is not running is judged alone",
+      monitor.fing_upstream(pair[1], [pair[1]])["state"], "current")
+
+HOUR = 3600
+
+
+def overlaid(manifest_age, upstream, row, versions_age=HOUR, marked=False, entry=None, extra=None):
+    now = time.time()
+    e = dict({"name": "ntopng", "container": "ntopng", "repo": "ntopng-arm64", "ref": "ntopng-arm64:latest",
+              "role": "running", "upstream": dict(upstream, checked_at=now - manifest_age)}, **(entry or {}))
+    report = {"generated_at": now - manifest_age, "entries": [e]}
+    if marked:
+        report["inventory_error"] = {"detail": "docker down"}
+    v.MANIFEST_FILE.write_text(json.dumps(report))
+    c = dict({"name": "ntopng", "container": "ntopng", "image": "ntopng-arm64:latest", "update": row},
+             **(extra or {}))
+    return v._overlay_monitoring({"checked_at": now - versions_age, "apt": {}, "containers": [c]})
+
+
+def row_state(data):
+    return data["containers"][0]["update"]["state"]
+
+
+# A: an older manifest never replaces what a fresher Versions check proved
+fing_entry = {"repo": "fing/fing-agent", "ref": "fing/fing-agent:latest"}
+proven = overlaid(7 * 24 * HOUR, {"state": "unknown"}, {"state": "current"},
+                  entry=fing_entry, extra={"identity": "layers match"})
+check("a stale manifest's unknown does not replace a proven current",
+      (row_state(proven), "upstream-drift" in [i["kind"] for i in proven["security_updates"]]), ("current", False))
+check("an older current does not soften a fresher update",
+      row_state(overlaid(3 * HOUR, {"state": "current"}, {"state": "update", "priority": "normal"})), "update")
+check("a manifest newer than the Versions check still applies",
+      row_state(overlaid(HOUR, {"state": "drift"}, {"state": "current"}, versions_age=3 * HOUR)), "update")
+
+# B: "current" from old data is unknown, with the manifest's age
+old = overlaid(7 * 24 * HOUR, {"state": "current"}, {"state": "local"})
+update = old["containers"][0]["update"]
+check("a 7-day-old current is unknown and says how old",
+      (update["state"], "7.0 days old" in (update.get("detail") or ""), old["local_images"][0]["upstream"]["state"]),
+      ("unknown", True, "unknown"))
+check("the limit is 48 hours",
+      [row_state(overlaid(h * HOUR, {"state": "current"}, {"state": "local"})) for h in (47, 49)],
+      ["current", "unknown"])
+check("so is a stale manifest marked by a failed run",
+      row_state(overlaid(49 * HOUR, {"state": "current"}, {"state": "local"}, marked=True)), "unknown")
+check("a manifest of the image before a rebuild is unknown",
+      [row_state(overlaid(HOUR, {"state": "current"}, {"state": "local"}, entry={"created": "A"},
+                          extra={"created": now_running})) for now_running in ("A", "B")], ["current", "unknown"])
+cached = overlaid(HOUR, {"state": "current"}, {"state": "local"})
+report = json.loads(v.MANIFEST_FILE.read_text())
+report["generated_at"] = report["entries"][0]["upstream"]["checked_at"] = time.time() - 49 * HOUR
+v.MANIFEST_FILE.write_text(json.dumps(report))
+check("a cached ntopng row turns unknown when its manifest goes stale",
+      row_state(v._overlay_monitoring(cached)), "unknown")
+
+# C: an ntopng with no version labels has them read from its dpkg status, in a container never started
+status = "".join("Package: %s\nStatus: install ok installed\nVersion: %s\n\n" % p for p in (
+    ("libc6", "2.41-1"), ("ntopng", "7.1.261213-1"), ("ntopng-data", "7.1.261213"), ("ndpi", "6.1")))
+asked_of_docker = []
+
+
+def temporary_container(copy_status):
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as tar:
+        info = tarfile.TarInfo("status")
+        info.size = len(status)
+        tar.addfile(info, io.BytesIO(status.encode()))
+
+    def run(cmd, timeout=600):
+        asked_of_docker.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, 0, "temp123\n" if cmd[1] == "create" else "", "")
+
+    def copy(cmd, **kwargs):
+        asked_of_docker.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, copy_status, packed.getvalue() if copy_status == 0 else b"", b"")
+
+    monitor.run, subprocess.run = run, copy
+
+
+for image_id, copy_status, want in (("sha256:n", 0, ("drift", 10)), ("sha256:m", 1, ("unknown", None))):
+    asked_of_docker.clear()
+    temporary_container(copy_status)
+    got = monitor.ntop_upstream({"labels": {}, "image_id": image_id, "role": "running", "base_digest": None})
+    check("a label-less ntopng, dpkg status %s" % ("unreadable" if copy_status else "read"),
+          (got["state"], got.get("behind_days")), want)
+    check("nothing is started and the temporary container goes (copy %d)" % copy_status,
+          asked_of_docker, ["create", "cp", "rm"])
+subprocess.run = refuse
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0

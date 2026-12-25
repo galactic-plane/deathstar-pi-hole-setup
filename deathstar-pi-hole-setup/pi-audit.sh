@@ -2547,8 +2547,9 @@ try:
         for entry in live(manifest.get("entries")):
             name = entry.get("name") or entry.get("ref") or "?"
             upstream = entry.get("upstream") or {}
-            # "local-rollback" on a running or cron image: it was never compared with upstream
-            if upstream.get("state") in ("drift", "repushed-unknown", "unknown", "local-rollback"):
+            # "local" or "local-rollback" on a running or cron image: it was never compared with
+            # upstream, so it is unknown, as the Bridge's Security tab says of both
+            if upstream.get("state") in ("drift", "repushed-unknown", "unknown", "local", "local-rollback"):
                 records.append(("upstream", name, upstream["state"], upstream.get("detail") or ""))
             for warning in entry.get("warnings") or []:
                 if "days old" in str(warning):

@@ -1673,6 +1673,12 @@ else
     t_has "a running image never compared upstream is unknown" "${OUT}" "[WARN] ntopng: upstream could not be checked - unknown (older local ntopng build"
 
     scan_pi
+    write_manifest '{"name":"mytool","role":"running","upstream":{"state":"local","detail":"built on the Pi; no registry upstream"},"warnings":[]}' '[]'
+    image_scan
+    t_has "a local build never compared upstream is unknown" "${OUT}" "[WARN] mytool: upstream could not be checked - unknown (built on the Pi; no registry upstream)"
+    t_lacks "so the manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
     rm -f "${BRIDGE_DIR}/local_images_manifest.json"
     image_scan
     t_has "a missing manifest is unknown" "${OUT}" "[WARN] The local-images manifest is missing"
