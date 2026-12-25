@@ -235,23 +235,23 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 
 ### What It Does Exactly
 1. **Script structure validation**
-   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script and the ntopng `entrypoint.sh`. The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
+   - Runs on the scripts listed in `config.json` (`deployment.validation.host_scripts` and `pi_scripts`): the host scripts including `drift_check.sh`, the five Pi scripts (`setup.sh`, `status.sh`, `update.sh`, `remove.sh` and `pi-audit.sh`), the `lib/` libraries (`security_stack.sh`, `stack_hardening.sh`, `stack_versions.sh`, `stack_migration.sh`, `system_hardening.sh`, `boot_unlock.sh`), the Suricata rotation script, the ntopng `entrypoint.sh`, the Bridge's Python files and shell scripts (`restart.sh`, `cast-volume.sh`) in `bridge/` and the gatekeeper appliance's programs (`gatekeeper/gatekeeper_api.py`, `gatekeeper/unlock/unlock_server.py`). The other libraries (`config_loader.sh`, `log_handler.sh`, `rich_installer.sh`), the host `config_loader.sh` and the scripts in `tests/` are not in those lists, so they get no structure or syntax check here; ShellCheck (below) still reads them
    - Trap statements, unmatched delimiters, function boundaries and statement integrity
-   - Syntax check (`bash -n`) of each `.sh` script in those lists, and a compile check by `python3` of each `.py` file in them (today `lib/rich_helper.py`; it writes no `__pycache__`, and is a warning when `python3` does not run)
+   - Syntax check (`bash -n`) of each `.sh` script in those lists, and a compile check by `python3` of each `.py` file in them (`lib/rich_helper.py`, the Bridge's `.py` files and the gatekeeper's two; it writes no `__pycache__`, and is a warning when `python3` does not run)
 
 2. **ShellCheck integration**
    - `shellcheck --check-sourced --enable=all --severity=style`, the options of the VS Code ShellCheck extension
    - Reports counts by severity and examples for each script. The recursive scan covers every `*.sh` in the repository, `tests/` included
    - ShellCheck is only looked for: when it is missing the three ShellCheck categories say so and are skipped (a warning). The script never installs it, because that would need `sudo`
-   - Two library files, `deathstar-pi-hole-setup/lib/config_loader.sh` and `lib/log_handler.sh`, still have findings under these options. They are reported as warnings and are not fixed here
+   - Two library files, `deathstar-pi-hole-setup/lib/config_loader.sh` and `lib/log_handler.sh`, and the imported `bridge/restart.sh` and `bridge/cast-volume.sh` (kept byte for byte) still have findings under these options. They are reported as warnings and are not fixed here
 
 3. **Security stack configuration** (category *Security Stack*)
    - The shipped Unbound config is `unbound/custom.conf.d/deathstar.conf`: it listens on 5335, carries only our settings, and has `tcp-idle-timeout` with a comment naming the unit (milliseconds) and `incoming-num-tcp: 100`
    - It passes `unbound-checkconf`, through the pinned image (the same mounts a recreate loads) when Docker is usable, otherwise through the host's `unbound-checkconf` against a wrapper config; skipped with a warning when neither exists
    - `docker-compose.security.yml` renders with `docker compose config` and defines the five services (skipped with a warning without Docker Compose)
    - ntopng is built locally (`build:` and `pull_policy: never`) and no script ever pulls it
-   - No key, certificate, `.env`, credential or database file, private key block, token or literal password is among the files git would add. File contents are never printed.
-   - No personal email address, Tailscale name or real network address is in the repository. Placeholders, the documentation ranges, public resolvers, common router addresses and the two addresses that were already public before this check existed (the lab address in `config.json`, and the ntfy bind default in the files that already named it) are the exceptions; any other address is a failure
+   - No key, certificate, `.env`, credential or database file, `known_hosts`, Bridge or unlock-page `local_config.json`, `gatekeeper/token`, private key block, token or literal password is among the files git would add (the sudoers tag `NOPASSWD:` alone is not read as a password, nor is an anchored regular expression that checks a token's shape, such as the Bridge's `_ANNOUNCE_TOKEN_RE`). File contents are never printed.
+   - No personal email address, Tailscale name or real network address is in the repository. Placeholders, the documentation ranges, public resolvers, common router addresses and the two addresses that were already public before this check existed (the lab address in `config.json`, and the ntfy bind default in the files that already named it) are the exceptions, as are the tailnet ranges in the gatekeeper API's source check (in that file only); any other address is a failure
    - No script writes a sudoers rule or passes a password to `sudo`, and none creates a firewall rule for port 3000 (`tests/` is excluded: its fixtures contain that text on purpose)
 
 4. **Container versions** (category *Container Versions*)
@@ -295,6 +295,7 @@ Pre-deployment validation for the whole repository. It checks the shell scripts 
 - **Docker with the Compose plugin** to render `docker-compose.security.yml`, and to run `unbound-checkconf` from the pinned `klutchell/unbound` image when that image is already present (the check never pulls it). A few unit tests that exercise Docker are skipped, with a warning, without it
 - **`python3`**: compiles `lib/rich_helper.py` in the syntax check; the unit tests read JSON with it, and the `daemon.json` merge they exercise runs on it (the Pi's own scripts use it for that merge too)
 - **`curl`** for `--urls`; **`ssh`** and `sha256sum` (or `shasum`) for `--drift`
+- **`openssl`**: the Bridge suite makes a throwaway certificate with it for its HTTPS check (skipped without it)
 - **Python 3** with `rich`: formatted output
 
 A missing optional tool turns its check into a warning ("skipped"); it is never a failure, except for `python3`, which the unit tests need.
@@ -312,7 +313,7 @@ A missing optional tool turns its check into a warning ("skipped"); it is never 
 | ShellCheck, All Shell Scripts, VS Code ShellCheck | No | ShellCheck with `--check-sourced --enable=all --severity=style` (skipped with a warning without ShellCheck) |
 | Security Stack | No | Unbound values and `unbound-checkconf`, the security compose file, ntopng built locally and never pulled, no private keys or key files, no personal address, no sudoers automation, no firewall rule for port 3000 |
 | Container Versions | No | The template's tags and the README's pinned-image table against the one version list, no `:latest` for a pinned service, no stray tag, the replaced Unbound image only where it is needed, Unbound's `CMD` healthcheck and `drill` order, log limits on every service, Ansible and PADD installed only at their pins |
-| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap, the firewall preservation, system hardening, Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the unlock guard of an encrypted root, and this script itself |
+| Unit Tests | No | Every `tests/*-tests.sh` suite: the migration rewriter, the Unbound swap and the rollback images, the firewall preservation, system hardening (the image scan's cron jobs included), Suricata upkeep, the login guard, `setup.sh` and `remove.sh` pieces, `status.sh`, the audit, the Bridge's Cleanup, Versions tab, image monitor, model calls, announcements, Cast and HTTPS handshake, the gatekeeper API with the Bridge's tab for it, its unlock page and the appliance check, the unlock guard of an encrypted root, and this script itself |
 | Deploy Set | No | `config.json` file lists against the real deploy set; self-test of the drift logic |
 | ntopng Package URLs | `--urls` | The pinned ntopng packages for Debian 13 (trixie, arm64) can still be downloaded, or are committed |
 | Pi Drift | `--drift` | The Pi's scripts match this repository (read-only SSH) |

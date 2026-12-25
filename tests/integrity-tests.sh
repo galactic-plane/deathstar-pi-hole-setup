@@ -365,6 +365,98 @@ t_has "and the service is named" "${IN_OUT}" "beta"
 IN_DIR="${T_TMP}"
 
 #-------------------------------------------------------------------------------
+t_section "The Bridge's real local_config.json may never be committed"
+#-------------------------------------------------------------------------------
+
+mkdir -p "${T_TMP}/local-config/bridge"
+printf '{}\n' >"${T_TMP}/local-config/bridge/local_config.example.json"
+IN_DIR="${T_TMP}/local-config"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the example file passes" "${IN_OUT}" "FAILS=0"
+printf '{}\n' >"${T_TMP}/local-config/bridge/local_config.json"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a real one among the files git would add fails" "${IN_OUT}" "FAILS=1"
+t_has "and is named" "${IN_OUT}" "bridge/local_config.json"
+rm "${T_TMP}/local-config/bridge/local_config.json"
+printf 'echo "user ALL=(ALL) NOPASSWD: /sbin/reboot"\n' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a sudoers NOPASSWD tag is not read as a password" "${IN_OUT}" "FAILS=0"
+# The variable name is assembled so that this file does not look like it holds a password
+printf 'NOPASSWD: PASS%s=%s\n' 'WORD' 'abcdefgh1234' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a literal password on a line with the tag still fails" "${IN_OUT}" "FAILS=1"
+# The Bridge's announcement tokens are checked against a regular expression whose name says "token"
+printf '_ANNOUNCE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")\n' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "an anchored regular expression under a token name is not read as a secret" "${IN_OUT}" "FAILS=0"
+printf 'ANNOUNCE_TOK%s_RE = re.compile("abcdefgh%s")\n' 'EN' '1234' >"${T_TMP}/local-config/bridge/app.py"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a literal value compiled under such a name still fails" "${IN_OUT}" "FAILS=1"
+IN_DIR="${T_TMP}"
+
+#-------------------------------------------------------------------------------
+t_section "The image monitor's generated state is never committed"
+#-------------------------------------------------------------------------------
+
+if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    for path in local_images_manifest.json image_scan_summary.json bridge/local_images_manifest.json \
+        image-scan/sbom/pihole-0123456789ab.json image-scan/db/6/vulnerability.db image-scan/bin/grype; do
+        t_ok "${path} is ignored" git -C "${T_ROOT}" check-ignore -q --no-index "${path}"
+    done
+    t_not "the monitor itself is tracked" git -C "${T_ROOT}" check-ignore -q --no-index bridge/image_monitor.py
+else
+    t_skip "the ignore rules" "not a git checkout"
+fi
+
+#-------------------------------------------------------------------------------
+t_section "Every Bridge script is checked, with jq or without it"
+#-------------------------------------------------------------------------------
+bridge_files=$(cd "${T_ROOT}" && find bridge -maxdepth 1 \( -name '*.py' -o -name '*.sh' \) | LC_ALL=C sort)
+listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^bridge/' | LC_ALL=C sort)
+fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)
+t_eq "config.json lists every Bridge script" "${listed}" "${bridge_files}"
+t_eq "the fallback without jq lists the same" "${fallback}" "${listed}"
+gatekeeper_files=$(cd "${T_ROOT}" && find gatekeeper -maxdepth 2 -name '*.py' | LC_ALL=C sort)
+listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^gatekeeper/' | LC_ALL=C sort)
+fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^gatekeeper/' | LC_ALL=C sort)
+t_eq "config.json lists every gatekeeper script" "${listed}" "${gatekeeper_files}"
+t_eq "and so does the fallback" "${fallback}" "${listed}"
+
+#-------------------------------------------------------------------------------
+t_section "The gatekeeper API's source check may name the tailnet ranges; its token is never committed"
+#-------------------------------------------------------------------------------
+# Built here, so that no real-looking tailnet address is written into the repository
+ranges="(\"100.$((64)).0.0/10\", \"fd7a:115c:a1e$((0))::/48\")"
+mkdir -p "${T_TMP}/gatekeeper-scan/gatekeeper"
+IN_DIR="${T_TMP}/gatekeeper-scan"
+printf 'ALLOWED = %s\n' "${ranges}" >"${IN_DIR}/gatekeeper/gatekeeper_api.py"
+in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the two ranges in the API's source check pass" "${IN_OUT}" "FAILS=0"
+for address in "100.$((64)).0.7" "\"fd7a:115c:a1e$((0))::7\""; do
+    printf 'ALLOWED = %s\nHOME = %s\n' "${ranges}" "${address}" >"${IN_DIR}/gatekeeper/gatekeeper_api.py"
+    in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+    t_has "a tailnet address there still fails (${address})" "${IN_OUT}" "FAILS=1"
+done
+rm "${IN_DIR}/gatekeeper/gatekeeper_api.py"
+printf 'ALLOWED = %s\n' "${ranges}" >"${IN_DIR}/notes.py"
+in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the same ranges anywhere else fail" "${IN_OUT}" "FAILS=1"
+printf '0123456789\n' >"${IN_DIR}/gatekeeper/token"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a token file among the files git would add fails" "${IN_OUT}" "gatekeeper/token"
+mkdir -p "${IN_DIR}/gatekeeper/unlock"
+printf 'x\n' >"${IN_DIR}/gatekeeper/unlock/initramfs_known_hosts"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "so does the unlock page's pinned initramfs host key" "${IN_OUT}" "gatekeeper/unlock/initramfs_known_hosts"
+IN_DIR="${T_TMP}"
+if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    t_ok "gatekeeper/token is ignored" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/token
+    t_not "the API itself is tracked" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/gatekeeper_api.py
+else
+    t_skip "the gatekeeper ignore rules" "not a git checkout"
+fi
+
+#-------------------------------------------------------------------------------
 t_section "The README's pinned-image table follows the version list"
 #-------------------------------------------------------------------------------
 

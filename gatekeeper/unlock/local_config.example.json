@@ -1,0 +1,21 @@
+{
+  "initramfs_targets": [
+    "<pi-initramfs-tailnet-ip>",
+    "<core-lan-ip>"
+  ],
+  "core_targets": [
+    [
+      "<core-tailnet-ip>",
+      22
+    ],
+    [
+      "<core-lan-ip>",
+      22
+    ]
+  ],
+  "allowed_ips": [
+    "127.0.0.1",
+    "::1",
+    "<enrolled-device-ip>"
+  ]
+}

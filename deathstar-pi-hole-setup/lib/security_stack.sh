@@ -1817,11 +1817,12 @@ _dss_unbound_swap_handled() {
 
 #-------------------------------------------------------------------------------
 # Function: ds_rollback_images
-# Prints the local images a rollback of Unbound needs, each once: the image the
-# last checked move replaced (this run's, or the one an earlier run recorded in
-# unbound/replaced-image - the mvance image, or a floating tag of the new one)
-# and any image in DS_RETIRED_IMAGES for Unbound. With DNS down they cannot be
-# pulled again.
+# Prints the local images a rollback needs, each once: the image the last
+# checked Unbound move replaced (this run's, or the one an earlier run recorded
+# in unbound/replaced-image - the mvance image, or a floating tag of the new
+# one), any image in DS_RETIRED_IMAGES for Unbound, and any image whose tag
+# says rollback (Suricata's or ntopng's copy from before an update). Some of
+# them cannot be pulled again.
 #-------------------------------------------------------------------------------
 ds_rollback_images() {
     local entry glob ref want recorded file
@@ -1841,6 +1842,11 @@ ds_rollback_images() {
         [[ "${entry%%=*}" == "unbound" ]] && globs+=("${entry#*=}")
     done
     while IFS= read -r ref; do
+        # Any image tagged as a rollback copy (the image monitor's "rollback" images) is kept too
+        if [[ "${ref}" == *rollback* ]]; then
+            printf '%s\n' "${ref}"
+            continue
+        fi
         for want in "${wanted[@]}"; do
             if [[ "${ref}" == "${want}" ]]; then
                 printf '%s\n' "${ref}"
@@ -1866,14 +1872,14 @@ ds_rollback_images() {
 # Without such an image it is that command.
 #-------------------------------------------------------------------------------
 ds_prune_unused_images() {
-    local id ref
-    local -a keep=() containers=() protected=()
+    local id ref status=0
+    local -a keep=() containers=() protected=() failed=()
     mapfile -t keep < <(ds_rollback_images)
     if [[ ${#keep[@]} -eq 0 ]]; then
         _dsh_docker image prune --all -f
         return
     fi
-    _dsh_info "Keeping the rollback image(s) of the old Unbound: ${keep[*]}"
+    _dsh_info "Keeping the rollback image(s): ${keep[*]}"
     # Image ids a container uses, and the ids of the rollback images
     mapfile -t containers < <(_dsh_docker ps -aq 2>/dev/null)
     if [[ ${#containers[@]} -gt 0 ]]; then
@@ -1887,9 +1893,14 @@ ds_prune_unused_images() {
         fi
         # An untagged image can only be named by its id
         [[ "${ref}" == *"<none>"* ]] && ref="${id}"
-        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || true
+        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || failed+=("${ref}")
     done < <(_dsh_docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null)
-    return 0
+    # Once more: an image others are built on goes only after them. One still there is a failure
+    for ref in "${failed[@]}"; do
+        _dsh_docker image inspect "${ref}" >/dev/null 2>&1 || continue
+        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || status=1
+    done
+    return "${status}"
 }
 
 #===============================================================================

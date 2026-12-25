@@ -36,7 +36,7 @@ export FAKE_STATE="${T_TMP}/state"
 export HOME="${T_TMP}/home"
 export DS_AUDIT_ROOT="${T_TMP}/root"
 t_fake_commands sudo systemctl sshd dpkg-query pgrep ps vcgencmd smartctl nvme rpi-eeprom-update systemd-analyze docker ufw \
-    "${UNLOCK_FAKES[@]}"
+    crontab "${UNLOCK_FAKES[@]}"
 
 # shellcheck disable=SC1091
 source "${T_PI}/pi-audit.sh"
@@ -1183,6 +1183,37 @@ t_lacks "no ps: no claim about copies" "${OUT}" "Bridge process"
 t_lacks "and no copies counted" "${OUT}" "copies of the Bridge"
 t_lacks "and no warning about the process" "${OUT}" "no Python process"
 rm -rf "${DS_AUDIT_ROOT}/proc"
+
+#===============================================================================
+t_section "the Bridge: its port in a UFW port list"
+#===============================================================================
+bridge_reset
+HIDDEN="openssl"
+bridge_ps " 1234 python3         /usr/bin/python3 ${BRIDGE_APP}"
+# bridge_rule <rule line of ufw status>
+bridge_rule() {
+    ufw_status "$1"
+    run check_bridge
+}
+for rule in "8443/tcp                   ALLOW       Anywhere" \
+    "8443,8080/tcp              ALLOW       Anywhere" \
+    "8080,8443/tcp              ALLOW       192.0.2.0/24" \
+    "8443,8080/tcp (v6)         ALLOW       Anywhere (v6)" \
+    "8000:9000/tcp              ALLOW       Anywhere" \
+    "22,8443/tcp on tailscale0  LIMIT IN    Anywhere" \
+    "8443                       ALLOW       Anywhere"; do
+    bridge_rule "${rule}"
+    t_has "allowed: ${rule%% *}" "${OUT}" "[PASS] UFW allows the Bridge port 8443"
+done
+for rule in "8080,18443/tcp             ALLOW       Anywhere" \
+    "8443/udp                   ALLOW       Anywhere" \
+    "8443,8080/udp              ALLOW       Anywhere" \
+    "8080,8444/tcp              ALLOW       Anywhere" \
+    "8443,8080/tcp              DENY        Anywhere" \
+    "8443,8080/tcp              ALLOW OUT   Anywhere"; do
+    bridge_rule "${rule}"
+    t_has "not allowed: ${rule}" "${OUT}" "[WARN] UFW is active but has no allow rule for the Bridge port 8443"
+done
 eval "${BRIDGE_FNS}"
 
 #===============================================================================
@@ -1209,6 +1240,548 @@ put "${DS_AUDIT_ROOT}/etc/ssh/sshd_config.d/99-hardening.conf" "X11Forwarding no
     check_ssh_x11
 ) >"${T_TMP}/out" 2>&1
 t_has "50-cloud.conf is read first, so its yes wins" "$(<"${T_TMP}/out")" "[WARN] SSH X11 forwarding is on"
+
+#===============================================================================
+t_section "local AI, Tor and the network scan"
+#===============================================================================
+OPTIONAL_FNS=$(declare -f listen_addrs http_body)
+listen_addrs() { cat "${FAKE_STATE}/ss.$1" 2>/dev/null || true; }
+http_body() { cat "${FAKE_STATE}/body" 2>/dev/null || true; }
+# Built here, so that no real-looking tailnet address is written into the repository
+TS4="100.$((64)).0.7"
+TS6="[fd7a:115c:a1e$((0))::7]"
+optional_checks() {
+    check_local_ai
+    check_tor
+    check_netscan
+}
+
+reset
+BRIDGE_DIR="${HOME}/network-dashboard"
+NETSCAN_DIR="${HOME}/netscan"
+run optional_checks
+for part in "Ollama" "The Bridge's Reactor Core tab" "The Bridge's Eye tab" "The Eye's model files" \
+    "A local-AI Bridge tab to watch, or its idle watchdog," "Tor" "The nightly network scan"; do
+    t_has "absent by choice: ${part}" "${OUT}" "[INFO] ${part} not found - optional, so its absence is not a problem"
+done
+counts "nothing optional installed" 0 0 0
+
+# optional_live: the layer as the live Pi runs it
+optional_live() {
+    local file
+    reset
+    state enabled.ollama.service enabled
+    state active.ollama.service active
+    state ss.11434 "127.0.0.1:11434"
+    state body '{"models":[{"name":"qwen3:4b-instruct-2507-q4_K_M","model":"qwen3:4b-instruct-2507-q4_K_M"}]}'
+    put "${BRIDGE_DIR}/index.html" '<button data-tab="reactor">R</button><button data-tab="eye">E</button>'
+    put "${BRIDGE_DIR}/reactor.py" "# reactor"
+    put "${BRIDGE_DIR}/eye.py" "# eye"
+    while IFS= read -r file; do
+        put "${BRIDGE_DIR}/${file}" "model"
+    done <<<"${EYE_ASSETS}"
+    state crontab "* * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py >>${BRIDGE_DIR}/eye-cleanup.log 2>&1
+0 3 * * * ${NETSCAN_DIR}/nightly-scan.sh"
+    state enabled.tor.service enabled
+    state active.tor.service active
+    state unit.tor@default.service ""
+    state active.tor@default.service active
+    state ss.9050 "127.0.0.1:9050
+[::1]:9050
+${TS4}:9050
+${TS6}:9050"
+    put "${DS_AUDIT_ROOT}/etc/tor/torrc" "SocksPort 127.0.0.1:9050
+#ORPort 9001
+ORPort 0"
+    put "${NETSCAN_DIR}/scans/scan-20260101.xml" "<nmaprun/>"
+}
+
+optional_live
+run optional_checks
+t_lacks "the live layer: no warning" "${OUT}" "[WARN]"
+t_lacks "the live layer: no failure" "${OUT}" "[FAIL]"
+counts "the live layer" 12 0 0
+
+optional_live
+state ss.11434 "0.0.0.0:11434"
+run check_local_ai
+t_has "Ollama beyond localhost fails" "${OUT}" "[FAIL] Ollama is reachable beyond localhost (0.0.0.0:11434)"
+optional_live
+state body '{"models":[{"name":"other:latest"}]}'
+run check_local_ai
+t_has "a missing model warns" "${OUT}" "[WARN] Ollama does not have the model qwen3:4b-instruct-2507-q4_K_M"
+optional_live
+state active.ollama.service inactive
+state ss.11434 ""
+run check_local_ai
+t_has "a stopped Ollama warns" "${OUT}" "[WARN] ollama.service is inactive and enabled"
+t_has "and its bind is not claimed" "${OUT}" "[WARN] Nothing listens on port 11434"
+optional_live
+rm -f "${FAKE_STATE}/enabled.ollama.service" "${FAKE_STATE}/ss.11434"
+run check_local_ai
+t_has "Reactor Core without Ollama warns" "${OUT}" "[WARN] The Bridge has Reactor Core, but Ollama is not installed"
+
+optional_live
+rm -f "${BRIDGE_DIR}/eye-assets/florence2-base/tokenizer.json"
+run check_local_ai
+t_has "a missing Eye model file is named" "${OUT}" "[WARN] The Eye's model files are incomplete, missing: eye-assets/florence2-base/tokenizer.json"
+optional_live
+rm -f "${BRIDGE_DIR}/eye.py"
+run check_local_ai
+t_has "a tab without its module warns" "${OUT}" "[WARN] The Bridge's page has the Eye tab, but eye.py is missing"
+
+optional_live
+state crontab "# * * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py"
+run check_local_ai
+t_has "a commented-out watchdog does not count" "${OUT}" "[WARN] No idle watchdog cron job (eye_cleanup.py)"
+: >"${FAKE_STATE}/crontab.readfail"
+run check_local_ai
+t_has "an unreadable crontab is only noted" "${OUT}" "[INFO] Could not read the crontab, so the idle watchdog was not checked"
+t_lacks "and not warned about" "${OUT}" "No idle watchdog"
+
+for addr in "0.0.0.0:9050" "192.0.2.10:9050" "[::]:9050" "*:9050"; do
+    optional_live
+    state ss.9050 "127.0.0.1:9050
+${addr}"
+    run check_tor
+    t_has "Tor on ${addr} fails" "${OUT}" "[FAIL] Tor's SOCKS port 9050 is reachable beyond localhost and the tailnet: ${addr}"
+done
+for line in "ORPort 9001" "  dirport 9030" "ExitRelay 1" "ORPort 0.0.0.0:9001" "DirPort 0.0.0.0:9030" "ORPort auto"; do
+    optional_live
+    put "${DS_AUDIT_ROOT}/etc/tor/torrc" "${line}"
+    run check_tor
+    t_has "a relay line fails: ${line}" "${OUT}" "[FAIL] Tor is configured as a relay"
+done
+optional_live
+put "${DS_AUDIT_ROOT}/etc/tor/torrc" "ORPort 0 # off"
+run check_tor
+t_has "ORPort 0 with a comment is client-only" "${OUT}" "[PASS] Tor is client-only"
+optional_live
+state active.tor@default.service failed
+run check_tor
+t_has "a failed daemon under an active wrapper warns" "${OUT}" "[WARN] Tor is installed but not running (failed)"
+t_lacks "and is not passed" "${OUT}" "[PASS] Tor is active"
+optional_live
+rm -f "${FAKE_STATE}/unit.tor@default.service" "${FAKE_STATE}/active.tor@default.service"
+run check_tor
+t_has "without a tor@default unit, tor.service is judged" "${OUT}" "[PASS] Tor is active"
+optional_live
+state active.tor.service inactive
+state active.tor@default.service inactive
+state ss.9050 ""
+run check_tor
+t_has "a stopped Tor warns" "${OUT}" "[WARN] Tor is installed but not running"
+t_has "and its bind is not claimed" "${OUT}" "[WARN] Nothing listens on Tor's SOCKS port 9050"
+
+optional_live
+touch -d "5 days ago" "${NETSCAN_DIR}/scans/scan-20260101.xml"
+run check_netscan
+t_has "an old scan warns" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 5 days and 0 hours old"
+# scan_age <seconds>: check_netscan on a scan exactly that old, with the clock held still
+scan_age() {
+    optional_live
+    touch -d "@$((1800000000 - $1))" "${NETSCAN_DIR}/scans/scan-20260101.xml"
+    date() { if [[ "$*" == "+%s" ]]; then echo 1800000000; else command date "$@"; fi; }
+    run check_netscan
+    unset -f date
+}
+scan_age $((2 * 86400))
+t_has "a scan exactly at the 2-day limit passes" "${OUT}" "[PASS] The last network scan is recent (2 days old)"
+scan_age $((2 * 86400 + 1))
+t_has "a second over the limit warns" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 2 days and 0 hours old"
+scan_age $((3 * 86400 - 3600))
+t_has "2 days 23 hours is over a 2-day limit" "${OUT}" "[WARN] The last network scan is over the 2-day limit: 2 days and 23 hours old"
+optional_live
+rm -f "${NETSCAN_DIR}"/scans/*
+state crontab "17 3 * * * /usr/bin/something"
+run check_netscan
+t_has "an unscheduled scan warns" "${OUT}" "[WARN] No cron job runs netscan/nightly-scan.sh"
+t_has "and no results warn" "${OUT}" "[WARN] No scan results in ${NETSCAN_DIR}/scans"
+
+# Tor reads what torrc %includes, so a relay line there counts and what cannot be read is not passed
+TORD="${DS_AUDIT_ROOT}/etc/tor"
+# tor_includes <line of torrc>: the live layer with that line added to torrc
+tor_includes() {
+    optional_live
+    put "${TORD}/torrc" "SocksPort 127.0.0.1:9050
+$1"
+}
+relay_found() {
+    run check_tor
+    t_has "$1: the relay is found" "${OUT}" "[FAIL] Tor is configured as a relay"
+}
+client_only() {
+    run check_tor
+    t_has "$1: client-only" "${OUT}" "[PASS] Tor is client-only"
+    t_lacks "$1: nothing unread" "${OUT}" "not verified"
+}
+unverified() {
+    run check_tor
+    t_has "$1: not verified" "${OUT}" "[WARN] Tor's client-only setup is not verified: "
+    t_has "$1: says why" "${OUT}" "$2"
+    t_lacks "$1: never passed" "${OUT}" "[PASS] Tor is client-only"
+}
+
+tor_includes "%include /etc/tor/relay.conf"
+put "${TORD}/relay.conf" "ORPort 9001"
+relay_found "an included file"
+tor_includes '%Include "/etc/tor/relay.conf" # mine'
+put "${TORD}/relay.conf" "+ORPort 9001"
+relay_found "a quoted path"
+tor_includes "%include /etc/tor/one.conf"
+put "${TORD}/one.conf" "%include /etc/tor/two.conf"
+put "${TORD}/two.conf" "ExitRelay 1"
+relay_found "a nested include"
+tor_includes "%include /etc/tor/torrc.d/*.conf"
+put "${TORD}/torrc.d/relay.conf" "DirPort 9030"
+relay_found "a pattern"
+tor_includes "%include /etc/tor/conf.d/"
+put "${TORD}/conf.d/relay" "ORPort 9001"
+relay_found "a directory"
+tor_includes "%include /etc/tor/conf.d"
+put "${TORD}/conf.d/.hidden" "ORPort 9001"
+put "${TORD}/conf.d/sub/relay" "ORPort 9001"
+client_only "dotfiles and subdirectories Tor skips"
+tor_includes "%include /etc/tor/torrc.d/*.conf"
+put "${TORD}/torrc.d/relay.disabled" "ORPort 9001"
+client_only "a file the pattern does not match"
+tor_includes "#%include /etc/tor/relay.conf"
+put "${TORD}/relay.conf" "ORPort 9001"
+client_only "a commented-out include"
+tor_includes "%include /etc/tor/nothing.d/*.conf"
+client_only "a pattern that matches nothing"
+
+tor_includes "%include /etc/tor/gone.conf"
+unverified "a missing file" "/etc/tor/gone.conf is missing"
+tor_includes "%include relay.conf"
+unverified "a relative path" "relative %include (relay.conf)"
+tor_includes "%include /etc/tor/loop.conf"
+put "${TORD}/loop.conf" "%include /etc/tor/loop.conf"
+unverified "a file that includes itself" "/etc/tor/loop.conf includes itself"
+if [[ "${EUID}" -eq 0 ]]; then
+    t_skip "unreadable Tor includes" "root reads everything"
+else
+    tor_includes "%include /etc/tor/secret.conf"
+    put "${TORD}/secret.conf" "ORPort 9001"
+    chmod 000 "${TORD}/secret.conf"
+    unverified "an unreadable file" "/etc/tor/secret.conf cannot be read"
+    tor_includes "%include /etc/tor/private/*.conf"
+    put "${TORD}/private/relay.conf" "ORPort 9001"
+    chmod 000 "${TORD}/private"
+    unverified "an unreadable directory behind a pattern" "/etc/tor/private/*.conf is in a directory that cannot be read"
+    chmod 755 "${TORD}/private"
+fi
+eval "${OPTIONAL_FNS}"
+
+#===============================================================================
+t_section "the Bridge's Cleanup"
+#===============================================================================
+cleanup_bridge() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    NETSCAN_DIR="${HOME}/netscan"
+    put "${BRIDGE_DIR}/app.py" 'if self.path == "/api/cleanup":'
+    put "${BRIDGE_DIR}/index.html" '<section class="card s12" id="cleanup">'
+    cp "${T_ROOT}/bridge/cleanup.py" "${BRIDGE_DIR}/cleanup.py"
+}
+
+cleanup_bridge
+run check_bridge_cleanup
+t_has "a complete Cleanup passes" "${OUT}" "[PASS] The Bridge has Cleanup"
+counts "a complete Cleanup" 1 0 0
+
+reset
+put "${BRIDGE_DIR}/app.py" "# an older Bridge"
+run check_bridge_cleanup
+t_has "a Bridge without Cleanup is only noted" "${OUT}" "[INFO] The Bridge's Cleanup not found"
+counts "a Bridge without Cleanup" 0 0 0
+
+cleanup_bridge
+rm -f "${BRIDGE_DIR}/cleanup.py"
+run check_bridge_cleanup
+t_has "a missing module warns" "${OUT}" "[WARN] The Bridge's Cleanup is incomplete (cleanup.py: false"
+
+cleanup_bridge
+suricata_logs="${HOME}/internet-monitoring/suricata/log"
+put "${suricata_logs}/eve.json.20261224.gz" "date-named, as rotate-suricata-logs.sh writes"
+put "${suricata_logs}/eve.json.20261224-063000.gz" "date-named with a time"
+run check_bridge_cleanup
+t_lacks "date-named archives do not warn: Cleanup reads them as dates" "${OUT}" "[WARN]"
+counts "Cleanup with date-named archives" 1 0 0
+
+# An unreadable passkey store answers like an enrolled, closed Bridge
+(
+    http_redirect() { echo "302 /login"; }
+    http_body() { echo '{"enrolled": true, "authenticated": false, "can_enroll": false, "credential_store_ok": false}'; }
+    run check_bridge_login 192.0.2.1
+    printf '%s' "${OUT}"
+) >"${T_TMP}/store"
+t_has "an unreadable passkey store fails" "$(<"${T_TMP}/store")" "[FAIL] The Bridge cannot read its passkey store"
+t_lacks "and is not passed" "$(<"${T_TMP}/store")" "[PASS] The Bridge has a passkey enrolled"
+
+#===============================================================================
+t_section "the Bridge's Gatekeeper tab"
+#===============================================================================
+gatekeeper_bridge() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    put "${BRIDGE_DIR}/index.html" '<button data-tab="gatekeeper">G</button>'
+    put "${BRIDGE_DIR}/gatekeeper_tab.py" "# tab"
+}
+
+gatekeeper_bridge
+run check_bridge_gatekeeper
+t_has "the tab and its module pass" "${OUT}" "[PASS] The Bridge has the Gatekeeper tab (gatekeeper_tab.py)"
+t_has "and the appliance is not claimed" "${OUT}" "[INFO] The gatekeeper appliance is a separate machine: this audit does not check it"
+counts "the Gatekeeper tab" 1 0 0
+
+reset
+put "${BRIDGE_DIR}/index.html" "<button data-tab=\"eye\">E</button>"
+run check_bridge_gatekeeper
+t_has "a Bridge without the tab is only noted" "${OUT}" "[INFO] The Bridge's Gatekeeper tab not found"
+t_lacks "with nothing about an appliance" "${OUT}" "appliance"
+counts "a Bridge without the Gatekeeper tab" 0 0 0
+
+gatekeeper_bridge
+rm -f "${BRIDGE_DIR}/gatekeeper_tab.py"
+run check_bridge_gatekeeper
+t_has "the tab without its module warns" "${OUT}" "[WARN] The Bridge's page has the Gatekeeper tab, but gatekeeper_tab.py is missing"
+
+#===============================================================================
+t_section "gravity and rule ages are compared to the second: exactly the limit passes, over it warns"
+#===============================================================================
+NOW_HELD=1800000000
+hold_clock() { date() { if [[ "$*" == "+%s" ]]; then echo "${NOW_HELD}"; else command date "$@"; fi; }; }
+# gravity_age <seconds>: check_pihole_details on a gravity database exactly that old
+gravity_age() {
+    reset
+    state docker.exec.test ""
+    state docker.exec.stat "$((NOW_HELD - $1))"
+    state docker.exec.date "2026-12-19"
+    state docker.exec.grep "0"
+    state docker.exec.pihole-FTL.dns.blocking.active "true"
+    hold_clock
+    run check_pihole_details pihole
+    unset -f date
+}
+gravity_age $((10 * 86400))
+t_has "gravity exactly at 10 days passes" "${OUT}" "[PASS] Pi-hole's gravity database is 10 days old"
+gravity_age $((10 * 86400 + 1))
+t_has "a second over warns" "${OUT}" "[WARN] Pi-hole's gravity database is over the 10-day limit: 10 days and 0 hours old"
+gravity_age $((11 * 86400 - 3600))
+t_has "10 days 23 hours is over a 10-day limit" "${OUT}" "[WARN] Pi-hole's gravity database is over the 10-day limit: 10 days and 23 hours old"
+
+# rules_age <seconds>: check_suricata on rules exactly that old
+rules_age() {
+    reset
+    CONTAINER_TABLE="internet-monitoring-suricata-1|internet-monitoring|suricata|running|Up 2 hours"
+    state docker.exec.sh "50000"
+    state docker.exec.stat "$((NOW_HELD - $1))"
+    hold_clock
+    run check_suricata
+    unset -f date
+}
+rules_age $((7 * 86400))
+t_has "rules exactly at 7 days pass" "${OUT}" "[PASS] Suricata's rules were updated 7 days ago"
+rules_age $((7 * 86400 + 1))
+t_has "a second over warns" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 0 hours old"
+rules_age $((8 * 86400 - 3600))
+t_has "7 days 23 hours is over a 7-day limit" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 23 hours old"
+
+#===============================================================================
+t_section "the image CVE scan (read from the monitor's files, as the Bridge does)"
+#===============================================================================
+# scan_pi: the monitor deployed, scheduled daily and weekly, with a fresh clean scan and manifest
+scan_pi() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    IMAGE_SCAN_DIR="${HOME}/image-scan"
+    put "${IMAGE_SCAN_DIR}/image_monitor.py" "# monitor"
+    state crontab "23 5 * * 1-6 nice -n 19 /usr/bin/python3 '${IMAGE_SCAN_DIR}/image_monitor.py' daily >>x 2>&1
+43 5 * * 0 nice -n 19 /usr/bin/python3 '${IMAGE_SCAN_DIR}/image_monitor.py' weekly >>x 2>&1"
+    write_summary 0 '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0},
+        {"name":"instrumentisto/nmap:latest","role":"cron","fixable_critical":0,"fixable_high":0,"kev":0},
+        {"name":"old:rollback","role":"rollback","fixable_critical":3,"fixable_high":4,"kev":1}'
+    write_manifest '{"name":"pihole","role":"running","upstream":{"state":"current"},"warnings":[]},
+        {"name":"old:rollback","role":"rollback","upstream":{"state":"local-rollback"},"warnings":[]}' '[]'
+}
+# write_summary <age in seconds> <image objects> [grype_db_updated]
+write_summary() {
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - $1)), \"grype_db_updated\": ${3:-true}, \"images\": [$2]}"
+}
+# write_manifest <entry objects> <host browser list>
+write_manifest() {
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, \"entries\": [$1], \"host_browsers\": $2}"
+}
+image_scan() {
+    hold_clock
+    run check_image_scan
+    unset -f date
+}
+
+reset
+BRIDGE_DIR="${HOME}/network-dashboard"
+IMAGE_SCAN_DIR="${HOME}/image-scan"
+image_scan
+t_has "absent monitoring is only noted" "${OUT}" "[INFO] Image CVE monitoring not found"
+counts "no image monitoring" 0 0 0
+
+if ! command -v python3 >/dev/null 2>&1; then
+    t_skip "the image scan's findings" "python3 is missing"
+else
+    scan_pi
+    image_scan
+    t_has "a fresh clean scan passes" "${OUT}" "[PASS] No fixable critical or high CVE and no known-exploited one in the 2 running and cron images"
+    t_has "and the manifest too" "${OUT}" "[PASS] The local-images manifest reports no upstream drift"
+    t_lacks "rollback images are not judged" "${OUT}" "old:rollback"
+    counts "a healthy image scan" 3 0 0
+
+    scan_pi
+    write_summary 3600 '{"name":"FingAgent","role":"running","fixable_critical":19,"fixable_high":348,"kev":1}'
+    image_scan
+    t_has "fixable findings warn per image" "${OUT}" "[WARN] FingAgent: 19 fixable critical, 348 fixable high CVEs, 1 known-exploited (KEV)"
+    t_lacks "and are not passed" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_summary 3600 '{"name":"redis","role":"running","fixable_critical":0,"fixable_high":0,"kev":2}'
+    image_scan
+    t_has "a known-exploited CVE with no fix still warns" "${OUT}" "[WARN] redis: 0 fixable critical, 0 fixable high CVEs, 2 known-exploited (KEV)"
+
+    scan_pi
+    write_summary $((48 * 3600)) '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a scan exactly 48 hours old passes" "${OUT}" "[PASS] No fixable critical"
+    write_summary $((48 * 3600 + 1)) '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a second over is unknown" "${OUT}" "[WARN] The last image CVE scan is over the 48-hour limit: 2 days and 0 hours old - CVE state is unknown, not all-clear"
+    t_lacks "a stale scan is never an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    rm -f "${BRIDGE_DIR}/image_scan_summary.json"
+    image_scan
+    t_has "a missing scan is unknown" "${OUT}" "[WARN] No image CVE scan on record"
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" '{"generated_at": '
+    image_scan
+    t_has "an unreadable scan is unknown" "${OUT}" "[WARN] The image CVE scan summary cannot be read - CVE state is unknown"
+
+    scan_pi
+    write_summary 60 ''
+    image_scan
+    t_has "a scan of no running image (Docker was down) is unknown" "${OUT}" "[WARN] The last image CVE scan covered no running or cron image"
+    t_lacks "not an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_summary 60 '{"name":"ntopng","role":"running","error":"syft failed: boom","fixable_critical":0,"fixable_high":0,"kev":0}' false
+    image_scan
+    t_has "a failed image scan warns" "${OUT}" "[WARN] ntopng: the CVE scan failed - its state is unknown (syft failed: boom)"
+    t_has "a failed database update warns" "${OUT}" "[WARN] Grype's vulnerability database was not updated by the last scan"
+    t_lacks "neither is an all-clear" "${OUT}" "[PASS] No fixable critical"
+
+    scan_pi
+    write_manifest '{"name":"suricata","role":"running","upstream":{"state":"repushed-unknown","detail":"same tag re-pushed"},"warnings":[]},
+        {"name":"ntopng","role":"running","upstream":{"state":"drift","detail":"ntop index is newer"},"warnings":[]},
+        {"name":"unbound","role":"running","upstream":{"state":"unknown","detail":"upstream check failed (URLError)"},"warnings":[]},
+        {"name":"speedtest","role":"running","upstream":{"state":"current"},"warnings":["digest-pinned image is 500 days old (>90): pinned does not mean current"]}' \
+        '[{"package":"firefox","installed":"162.0-1","upstream_latest":"162.0.2","state":"security-check-required"}]'
+    image_scan
+    t_has "a repush is unknown, to be inspected" "${OUT}" "[WARN] suricata: the same tag was re-pushed upstream - inspect before pulling"
+    t_has "drift warns" "${OUT}" "[WARN] ntopng: a newer or re-pushed build is available upstream (ntop index is newer)"
+    t_has "a failed upstream check is unknown" "${OUT}" "[WARN] unbound: upstream could not be checked - unknown"
+    t_has "an old pinned image warns" "${OUT}" "[WARN] speedtest: digest-pinned image is 500 days old"
+    t_has "a browser behind Mozilla needs a security check" "${OUT}" "[WARN] firefox 162.0-1 (Mozilla latest 162.0.2): security check required"
+    t_lacks "the manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
+    write_manifest '{"name":"ntopng","role":"running","upstream":{"state":"local-rollback","detail":"older local ntopng build without version labels"},"warnings":[]}' '[]'
+    image_scan
+    t_has "a running image never compared upstream is unknown" "${OUT}" "[WARN] ntopng: upstream could not be checked - unknown (older local ntopng build"
+
+    scan_pi
+    write_manifest '{"name":"mytool","role":"running","upstream":{"state":"local","detail":"built on the Pi; no registry upstream"},"warnings":[]}' '[]'
+    image_scan
+    t_has "a local build never compared upstream is unknown" "${OUT}" "[WARN] mytool: upstream could not be checked - unknown (built on the Pi; no registry upstream)"
+    t_lacks "so the manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
+    rm -f "${BRIDGE_DIR}/local_images_manifest.json"
+    image_scan
+    t_has "a missing manifest is unknown" "${OUT}" "[WARN] The local-images manifest is missing"
+    scan_pi
+    write_manifest '' '[]'
+    image_scan
+    t_has "an empty manifest (Docker was down) is unknown" "${OUT}" "[WARN] The local-images manifest lists no running or cron image"
+    t_lacks "not a clean manifest" "${OUT}" "[PASS] The local-images manifest"
+
+    # A run that failed (Docker down) marks the reports it kept, as image_monitor.py writes them
+    MARK='"inventory_error": {"at": 1, "detail": "InventoryError: docker ps failed (rc=1)"}'
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - 3600)), \"grype_db_updated\": true, ${MARK}, \"images\": [{\"name\":\"FingAgent\",\"role\":\"running\",\"fixable_critical\":19,\"fixable_high\":348,\"kev\":1}]}"
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"entries\": [{\"name\":\"pihole\",\"role\":\"running\",\"upstream\":{\"state\":\"current\"}}], \"host_browsers\": []}"
+    image_scan
+    t_has "a failed run is unknown, however fresh the kept reports" "${OUT}" "[WARN] The image monitor's last run failed (InventoryError: docker ps failed (rc=1))"
+    t_has "the kept findings still warn" "${OUT}" "[WARN] FingAgent: 19 fixable critical"
+    t_has "the fix names the monitor's log" "${OUT}" "${IMAGE_SCAN_DIR}/logs/monitor.log"
+    t_lacks "the kept manifest is not passed" "${OUT}" "[PASS] The local-images manifest"
+    counts "a failed run: once for both reports, plus the finding (the schedule passes)" 1 2 0
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"images\": [], \"totals_running_cron\": {}}"
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": ${NOW_HELD}, ${MARK}, \"entries\": [], \"host_browsers\": []}"
+    image_scan
+    t_has "a failed first run is unknown" "${OUT}" "[WARN] The image monitor's last run failed"
+    t_lacks "it never reached the database" "${OUT}" "Grype's vulnerability database"
+    t_lacks "and nothing is passed" "${OUT}" "[PASS] No fixable critical"
+    counts "a failed first run warns once" 1 1 0
+
+    scan_pi
+    put "${BRIDGE_DIR}/image_scan_summary.json" \
+        "{\"generated_at\": $((NOW_HELD - 3600)), \"grype_db_updated\": true, ${MARK}, \"images\": [{\"name\":\"pihole\",\"role\":\"running\",\"fixable_critical\":0,\"fixable_high\":0,\"kev\":0}]}"
+    image_scan
+    t_has "a failed scan alone still warns" "${OUT}" "[WARN] The image monitor's last run failed"
+    t_lacks "its kept clean result is not an all-clear" "${OUT}" "[PASS] No fixable critical"
+    t_has "the manifest written by that run still passes" "${OUT}" "[PASS] The local-images manifest reports no upstream drift"
+
+    # A scan counts only for the image_id it scanned: the manifest names the image there is now
+    keyed() {
+        printf '{"key":"running|pihole","name":"pihole","role":"running","image_id":"%s",%s}' "$1" "$2"
+    }
+    now_image=$(keyed sha256:b '"upstream":{"state":"current"},"warnings":[]')
+    MISMATCH="[WARN] pihole: the image changed since the last scan - its CVE state is unknown until a rescan, not all-clear"
+    scan_pi
+    write_manifest "${now_image}" '[]'
+    write_summary 3600 "$(keyed sha256:a '"fixable_critical":3,"fixable_high":4,"kev":1')"
+    image_scan
+    t_has "an image changed since the scan is unknown" "${OUT}" "${MISMATCH}"
+    t_lacks "the old image's findings are not its own" "${OUT}" "3 fixable critical"
+    write_summary 3600 "$(keyed sha256:a '"fixable_critical":0,"fixable_high":0,"kev":0')"
+    image_scan
+    t_has "and so after a clean scan of the image before" "${OUT}" "${MISMATCH}"
+    t_lacks "which is no all-clear" "${OUT}" "[PASS] No fixable critical"
+    write_summary 3600 '{"key":"running|pihole","name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a scan without an image_id proves nothing" "${OUT}" "${MISMATCH}"
+    write_summary 3600 "$(keyed sha256:b '"fixable_critical":0,"fixable_high":0,"kev":0')"
+    image_scan
+    t_has "the scanned image itself passes" "${OUT}" "[PASS] No fixable critical"
+    t_lacks "with no mismatch" "${OUT}" "the image changed since the last scan"
+
+    scan_pi
+    state crontab "23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
+    image_scan
+    t_has "a missing weekly job warns" "${OUT}" "[WARN] No weekly image scan cron job"
+    t_lacks "the daily one is there" "${OUT}" "[WARN] No daily image scan"
+    state crontab ""
+    image_scan
+    t_has "and a missing daily job" "${OUT}" "[WARN] No daily image scan cron job"
+fi
 
 #===============================================================================
 t_section "disk encryption: an encrypted root as it should be"

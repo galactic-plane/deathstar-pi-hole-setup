@@ -66,6 +66,14 @@ source <(cut_fn restore_rpi_connect)
 source <(cut_fn remove_suricata_cron_jobs)
 # shellcheck disable=SC1090
 source <(cut_fn remove_monitoring_stack)
+# shellcheck disable=SC1090
+source <(cut_fn remove_image_scan_cron_jobs)
+# What a removal records as unfinished
+REMOVAL_INCOMPLETE=()
+for fn in mark_incomplete category_incomplete print_incomplete project_leftovers remove_cleanup_file; do
+    # shellcheck disable=SC1090
+    source <(cut_fn "${fn}")
+done
 # The writers of the two cron jobs: the removal is tested on exactly what setup.sh and update.sh install
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
@@ -420,7 +428,8 @@ sed '/^main "\$@"$/d' "${REMOVE}" >"${RM}/remove.sh"
 echo 'ensure_rich_available() { :; }' >"${RM}/lib/rich_installer.sh"
 printf '%s() { :; }\n' log_init log_cleanup log_performance_start log_performance_end >"${RM}/lib/log_handler.sh"
 echo 'load_deathstar_config() { :; }' >"${RM}/lib/config_loader.sh"
-cp "${T_PI}/lib/boot_unlock.sh" "${T_PI}/lib/stack_hardening.sh" "${RM}/lib/"
+cp "${T_PI}/lib/boot_unlock.sh" "${T_PI}/lib/stack_hardening.sh" "${T_PI}/lib/security_stack.sh" \
+    "${T_PI}/lib/stack_versions.sh" "${RM}/lib/"
 
 # pi_layout <encrypted|plain>: a Pi with setup's settings in cmdline.txt and config.txt, and setup's backups of
 # both from before it
@@ -442,17 +451,23 @@ pi_layout() {
 # full_removal: a plan with every item enabled, executed. The backups are found wherever the code looks for them.
 # CLOBBER makes the edit of cmdline.txt destroy it; FAIL_SUDO is a pattern of sudo commands that fail;
 # PARTIAL_TEE is one for the tee calls that write all but their last line and then fail;
-# REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout
+# REAL_BOOT_SEARCH searches the fake boot partition instead of listing the backups of pi_layout.
+# LEFT_CONTAINERS_OF and LEFT_VOLUMES_OF name a compose project that keeps one; DOCKER_DOWN makes Docker
+# unreachable; DOCKER_FAIL is a pattern of docker commands that fail; CRON_UNREADABLE makes crontab -l fail;
+# KEEP_PATH is a pattern of paths rm cannot remove; NO_ANSIBLE and NO_MONITORING leave them out;
+# DPKG_EXTRA names one more installed package; STATE_IN_HOME puts setup's state file where cleanup removes it
 full_removal() {
     local home="${T_TMP}/rm-home"
     rm -rf "${home}"
     mkdir -p "${home}/pi-hole" "${home}/internet-monitoring" "${home}/internet-pi" "${home}/.ansible"
     : >"${home}/pi-hole/docker-compose.yml"
+    [[ -z "${NO_MONITORING:-}" ]] || rmdir "${home}/internet-monitoring"
     : >"${CALLS}"
     (
         cd "${T_TMP}/rm-cwd" || exit 1
         export HOME="${home}" DS_CONFIG_DIR="${home}" DS_INTERNET_PI_DIR="${home}/internet-pi" DS_STATE_FILE="${home}/state"
-        export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}"
+        export DS_BOOT_DIR="${BOOT}" DS_UNLOCK_ROOT="${PI}" DS_ANSIBLE_LINK_DIR="${PI}/usr/local/bin"
+        [[ -z "${STATE_IN_HOME:-}" ]] || export DS_STATE_FILE="${home}/.deathstar_setup_state"
         if [[ -n "${PREV_TARGET-multi-user.target}" ]]; then
             printf 'PI5_PREV_TARGET=%s\n' "${PREV_TARGET-multi-user.target}" >"${DS_STATE_FILE}"
         fi
@@ -480,15 +495,60 @@ full_removal() {
                 "$@"
             fi
         }
-        docker() { echo "docker $*" >>"${CALLS}"; }
+        docker() {
+            echo "docker $*" >>"${CALLS}"
+            if [[ -n "${DOCKER_DOWN:-}" && ( "$1" == "ps" || "$1" == "volume" ) ]]; then
+                return 1
+            fi
+            # shellcheck disable=SC2053  # DOCKER_FAIL is a pattern
+            if [[ -n "${DOCKER_FAIL:-}" && "$*" == ${DOCKER_FAIL} ]]; then
+                return 1
+            fi
+            case "$*" in
+                "ps -a --filter label=com.docker.compose.project=${LEFT_CONTAINERS_OF:-none} "*) echo "leftover-1" ;;
+                "volume ls -q --filter label=com.docker.compose.project=${LEFT_VOLUMES_OF:-none}") echo "leftover_data" ;;
+                "inspect --format {{.State.Running}} FingAgent") echo "${FING_RUNNING:-}" ;;
+                "images --format {{.Repository}}:{{.Tag}}")
+                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' jasonish/suricata:8.0.9-rollback pihole/pihole:2024.01.0 ;;
+                "images --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}")
+                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' "sha-r jasonish/suricata:8.0.9-rollback" "sha-p pihole/pihole:2024.01.0" ;;
+                "image inspect --format {{.Id}} jasonish/suricata:8.0.9-rollback") echo sha-r ;;
+                *) ;;
+            esac
+        }
+        rm() {
+            # shellcheck disable=SC2053  # KEEP_PATH is a pattern
+            if [[ -n "${KEEP_PATH:-}" && "${*: -1}" == ${KEEP_PATH} ]]; then
+                return 1
+            fi
+            command rm "$@"
+        }
         systemctl() { echo "systemctl $*" >>"${CALLS}"; }
-        crontab() { echo "no crontab for user" >&2; return 1; }
-        pip3() { echo "pip3 $*" >>"${CALLS}"; }
-        dpkg() { printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite; }
+        crontab() {
+            if [[ -n "${CRON_UNREADABLE:-}" ]]; then
+                echo "crontab: you (user) are not allowed to use this program" >&2
+            else
+                echo "no crontab for user" >&2
+            fi
+            return 1
+        }
+        pip3() {
+            echo "pip3 $*" >>"${CALLS}"
+            case "$1" in
+                uninstall) [[ -z "${PIP_REFUSES:-}" ]] ;;
+                show) [[ -n "${PIP_HAS_ANSIBLE:-}" ]] ;;
+                *) ;;
+            esac
+        }
+        dpkg() {
+            printf 'ii  %s  1.0  arm64  test\n' vim unzip net-tools dnsutils htop iotop rpi-connect-lite
+            [[ -z "${DPKG_EXTRA:-}" ]] || printf 'ii  %s  1.0  arm64  test\n' "${DPKG_EXTRA}"
+        }
         groups() { echo "user sudo docker"; }
         hostname() { echo "deathstar-core"; }
         sleep() { :; }
         ansible() { :; }
+        [[ -z "${NO_ANSIBLE:-}" ]] || unset -f ansible
         compgen() {
             [[ -n "${REAL_BOOT_SEARCH:-}" || "$*" != *".txt.backup."* ]] || return 0
             builtin compgen "$@"
@@ -826,4 +886,373 @@ REAL_BOOT_SEARCH=1 full_removal
 t_eq "a replaced list keeps the earlier names and adds the new one" \
     "$(sort -u "${BOOT}/cmdline.txt.restored-backups")" \
     "$(printf 'cmdline.txt.backup.%s\n' 20251201 20260101 20260201 20260301)"
+
+#===============================================================================
+t_section "exit 0 only when everything selected was removed or restored"
+#===============================================================================
+# incomplete <what> <line the output must have>: the last full_removal (RUN_MAIN) says so and exits 1
+incomplete() {
+    local out
+    out="$(<"${T_TMP}/removal.out")"
+    t_eq "$1: the script exits 1" "${REMOVAL_RC}" 1
+    t_has "$1: it says what is left" "${out}" "$2"
+    t_has "$1: the last message says it is incomplete" "${out}" "Death Star Pi removal is INCOMPLETE"
+    t_lacks "$1: it does not claim success" "${out}" "executed successfully"
+}
+
+pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 full_removal
+t_eq "a complete removal exits 0" "${REMOVAL_RC}" 0
+t_has "and says so" "$(<"${T_TMP}/removal.out")" "removal plan executed successfully"
+t_not "and removes the setup state file" test -e "${T_TMP}/rm-home/.deathstar_setup_state"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_CONTAINERS_OF=pi-hole full_removal
+incomplete "a Pi-hole container left" "Pi-hole: containers leftover-1 still there"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_VOLUMES_OF=starlink-exporter full_removal
+incomplete "a volume of a stack with no directory left" "Starlink Monitoring: volumes leftover_data still there"
+
+pi_layout plain
+RUN_MAIN=1 LEFT_CONTAINERS_OF=internet-monitoring full_removal
+incomplete "a monitoring container left" "Internet Monitoring: containers leftover-1 still there"
+t_has "the summary names it too" "$(<"${T_TMP}/removal.out")" "These monitoring containers are still there: leftover-1"
+
+pi_layout plain
+RUN_MAIN=1 DOCKER_DOWN=1 full_removal
+incomplete "Docker unreachable" "Pi-hole: Docker is not reachable"
+
+pi_layout plain
+RUN_MAIN=1 KEEP_PATH='*/pi-hole' full_removal
+incomplete "a service directory that stays" "rm-home/pi-hole is still there"
+
+pi_layout plain
+RUN_MAIN=1 KEEP_PATH='*/internet-pi' full_removal
+incomplete "internet-pi that stays" "Internet-pi repository:"
+
+pi_layout plain
+RUN_MAIN=1 CRON_UNREADABLE=1 full_removal
+incomplete "an unreadable crontab" "Suricata cron jobs: the crontab could not be read"
+
+pi_layout plain
+RUN_MAIN=1 CRON_UNREADABLE=1 NO_MONITORING=1 full_removal
+incomplete "cron jobs of an earlier run, directory already gone" "Suricata cron jobs: the crontab could not be read"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='cp *config.txt.backup.20251201 *' full_removal
+incomplete "a boot file copy that fails" "config.txt was not restored"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='tee *config.txt.restored-backups*' REAL_BOOT_SEARCH=1 full_removal
+incomplete "used copies that cannot be recorded" "the used copies of config.txt could not be recorded"
+
+pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 FAIL_SUDO='systemctl set-default *' full_removal
+incomplete "a boot target that stays" "the boot target was not restored to multi-user.target"
+t_ok "the state file that holds the old target is kept" test -f "${T_TMP}/rm-home/.deathstar_setup_state"
+
+pi_layout plain
+rm -f "${BOOT}/config.txt.backup.20251201"
+RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+incomplete "a boot file without a copy keeps setup's setting" "config.txt has no pre-setup copy and still holds gpu_mem=16"
+RUN_MAIN=1 REAL_BOOT_SEARCH=1 full_removal
+t_eq "the next run takes it out and exits 0" "${REMOVAL_RC}" 0
+t_eq "config.txt no longer holds it" "$(<"${BOOT}/config.txt")" "auto_initramfs=1"
+
+pi_layout encrypted
+CLOBBER=yes
+full_removal
+CLOBBER=""
+t_has "a cmdline.txt put back because it lost root= is listed as incomplete" "$(<"${T_TMP}/removal.out")" \
+    "Pi 5: cmdline.txt lost its root= setting while setup's settings were taken out"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='hostnamectl *' full_removal
+incomplete "a hostname that stays" "Hostname: still deathstar-core"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='sed -i s/deathstar-core/*' full_removal
+incomplete "/etc/hosts that cannot be edited" "so the hostname was not changed"
+t_not "the hostname is not changed, so a later run retries both" grep -q '^sudo hostnamectl' "${CALLS}"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt remove -y vim' full_removal
+incomplete "a package that stays" "Package vim: apt could not remove it"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt-get purge *' full_removal
+incomplete "a Docker purge that fails" "Docker: apt-get could not purge its packages"
+
+pi_layout plain
+RUN_MAIN=1 DPKG_EXTRA=docker.io full_removal
+incomplete "a distribution Docker package" "Docker: a Docker package is still installed"
+
+pi_layout plain
+RUN_MAIN=1 DOCKER_FAIL='image prune *' full_removal
+incomplete "a prune that fails" "Docker cleanup: a prune failed"
+
+pi_layout plain
+RUN_MAIN=1 NO_ANSIBLE=1 full_removal
+incomplete "Ansible files with no ansible command" "rm-home/.ansible is still there"
+
+# setup's links dangle once the virtual environment is gone, and then command -v finds no ansible
+ansible_links() {
+    local name
+    mkdir -p "${PI}/usr/local/bin"
+    for name in ansible ansible-playbook ansible-galaxy; do
+        ln -s "${T_TMP}/no-venv/bin/${name}" "${PI}/usr/local/bin/${name}"
+    done
+}
+links_left() { compgen -G "${PI}/usr/local/bin/ansible*" | wc -l | tr -d ' '; }
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 NO_ANSIBLE=1 full_removal
+t_eq "dangling Ansible links are removed with no ansible command" "$(links_left)" 0
+t_lacks "and none is reported" "$(<"${T_TMP}/removal.out")" "is still there (sudo rm "
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 full_removal
+t_eq "with an ansible command the links go too" "$(links_left) ${REMOVAL_RC}" "0 0"
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 FAIL_SUDO="rm -f ${PI}/usr/local/bin/*" full_removal
+incomplete "an Ansible link that stays" "Ansible: ${PI}/usr/local/bin/ansible-playbook is still there (sudo rm"
+
+pi_layout plain
+ansible_links
+RUN_MAIN=1 NO_ANSIBLE=1 FAIL_SUDO="rm -f ${PI}/usr/local/bin/*" full_removal
+t_has "a dangling link that stays is reported with no ansible command" "$(<"${T_TMP}/removal.out")" \
+    "Ansible: ${PI}/usr/local/bin/ansible is still there (sudo rm"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='gpasswd *' full_removal
+incomplete "a docker group membership that stays" "Docker group:"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='apt remove -y rpi-connect-lite' full_removal
+incomplete "Raspberry Pi Connect that stays" "rpi-connect-lite could not be removed"
+
+pi_layout plain
+RUN_MAIN=1 FAIL_SUDO='reboot' full_removal
+incomplete "a reboot that fails" "Reboot: sudo reboot failed"
+
+pi_layout plain
+RUN_MAIN=1 PIP_REFUSES=1 full_removal
+t_eq "pip refusing a Debian-packaged Ansible that apt then removes is no leftover" "${REMOVAL_RC}" 0
+pi_layout plain
+RUN_MAIN=1 PIP_HAS_ANSIBLE=1 full_removal
+incomplete "a pip installation of Ansible that stays" "Ansible: a pip installation is still there"
+
+pi_layout plain
+DPKG_EXTRA=bind9-dnsutils full_removal
+t_ok "dnsutils is removed by the package that provides it" grep -q '^sudo apt remove -y bind9-dnsutils$' "${CALLS}"
+
+# A real docker on PATH: bash remembers its path, also after apt-get has removed it
+DOCKER_BIN="${T_TMP}/docker-bin"
+mkdir -p "${DOCKER_BIN}"
+for tool in grep rm; do
+    ln -sf "$(command -v "${tool}")" "${DOCKER_BIN}/${tool}"
+done
+printf '#!/bin/sh\nexit 0\n' >"${DOCKER_BIN}/docker"
+chmod +x "${DOCKER_BIN}/docker"
+(
+    for fn in remove_docker_non_interactive unlock_safe_autoremove project_leftovers mark_incomplete; do
+        # shellcheck disable=SC1090
+        source <(cut_fn "${fn}")
+    done
+    unset -f docker
+    PATH="${DOCKER_BIN}"
+    REMOVAL_INCOMPLETE=()
+    ds_unlock_is_encrypted() { return 1; }
+    dpkg() { :; }
+    sudo() {
+        [[ "$1 $2" != "apt-get purge" ]] || rm -f "${DOCKER_BIN}/docker"
+    }
+    docker ps
+    remove_docker_non_interactive >/dev/null 2>&1
+    project_leftovers pi-hole >/dev/null
+    echo "rc=$? left=${#REMOVAL_INCOMPLETE[@]}"
+) >"${T_TMP}/docker-gone" 2>&1
+t_eq "a removed Docker is seen as gone, not as unreachable" "$(<"${T_TMP}/docker-gone")" "rc=0 left=0"
+
+#===============================================================================
+t_section "a retry after the docker command is gone still checks Docker's leftovers"
+#===============================================================================
+NO_CLI_BIN="${T_TMP}/no-docker-bin"
+mkdir -p "${NO_CLI_BIN}"
+ln -sf "$(command -v grep)" "${NO_CLI_BIN}/grep"
+
+# retry_docker <installed package or ""> <sudo pattern that fails or "">: prints what was left and run
+retry_docker() {
+    (
+        for fn in remove_docker_non_interactive unlock_safe_autoremove mark_incomplete; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        unset -f docker
+        # shellcheck disable=SC2030  # only this subshell loses the other commands
+        PATH="${NO_CLI_BIN}"
+        REMOVAL_INCOMPLETE=()
+        ds_unlock_is_encrypted() { return 1; }
+        print_status() { :; }
+        print_success() { echo "ok: $*"; }
+        print_warning() { echo "warn: $*"; }
+        dpkg() { [[ -z "${PKG}" ]] || printf 'ii  %s  1.0  arm64  test\n' "${PKG}"; }
+        sudo() {
+            echo "sudo $*"
+            # shellcheck disable=SC2053  # FAIL is a pattern
+            [[ -z "${FAIL}" || "$*" != ${FAIL} ]]
+        }
+        PKG="$1" FAIL="$2"
+        remove_docker_non_interactive
+        printf 'left=%s\n' "${REMOVAL_INCOMPLETE[@]}"
+    ) 2>&1
+}
+
+out="$(retry_docker "" 'rm -rf /var/lib/docker')"
+t_has "a directory that stays is reported" "${out}" "left=infrastructure|Docker: /var/lib/docker could not be removed"
+t_lacks "and success is not claimed" "${out}" "ok: "
+t_lacks "with no package installed nothing is purged" "${out}" "apt-get purge"
+out="$(retry_docker "" "")"
+t_has "the directories are removed" "${out}" "sudo rm -rf /var/lib/containerd"
+t_has "a clean retry is complete" "${out}" "ok: "
+out="$(retry_docker docker-ce "")"
+t_has "a package that is still installed is purged by name" "${out}" "sudo apt-get purge -y docker-ce"
+t_lacks "and only that one" "${out}" "containerd.io"
+
+#===============================================================================
+t_section "PADD in the Pi-hole container: a stopped container or a failing rm is incomplete"
+#===============================================================================
+FAIL_RM_BIN="${T_TMP}/fail-rm-bin"
+mkdir -p "${FAIL_RM_BIN}"
+printf '#!/bin/sh\nexit 1\n' >"${FAIL_RM_BIN}/rm"
+printf '#!/bin/sh\nexit 0\n' >"${FAIL_RM_BIN}/ok-rm"
+chmod +x "${FAIL_RM_BIN}/rm" "${FAIL_RM_BIN}/ok-rm"
+PADD_HOME="${T_TMP}/padd-home"
+mkdir -p "${PADD_HOME}"
+
+# padd <running|stopped|absent> <rm fails: yes|no>. "docker exec" runs the command with a stand-in
+# for rm that deletes nothing
+padd() {
+    (
+        for fn in remove_padd mark_incomplete; do
+            # shellcheck disable=SC1090
+            source <(cut_fn "${fn}")
+        done
+        HOME="${PADD_HOME}" REMOVAL_INCOMPLETE=() STATE="$1" RM_FAILS="$2"
+        print_status() { :; }
+        print_success() { echo "ok: $*"; }
+        print_warning() { echo "warn: $*"; }
+        docker() {
+            case "$1 $2" in
+                "ps -q") [[ "${STATE}" != "running" ]] || echo abc123 ;;
+                "ps -aq") [[ "${STATE}" == "absent" ]] || echo abc123 ;;
+                "ps ") ;;
+                "exec pihole")
+                    shift 2
+                    if [[ "${RM_FAILS}" == "yes" ]]; then
+                        # shellcheck disable=SC2031  # the PATH here is the suite's own
+                        PATH="${FAIL_RM_BIN}:${PATH}" "$@"
+                    else
+                        "$1" "$2" "rm() { \"${FAIL_RM_BIN}/ok-rm\"; }; $3"
+                    fi
+                    ;;
+                *) return 1 ;;
+            esac
+        }
+        remove_padd
+        printf 'left=%s\n' "${REMOVAL_INCOMPLETE[@]}"
+    ) 2>&1
+}
+
+out="$(padd stopped no)"
+t_has "a stopped Pi-hole is reported" "${out}" "left=system|PADD: the Pi-hole container is stopped"
+out="$(padd running yes)"
+t_has "a failing rm in the container is reported" "${out}" "left=system|PADD: still in the Pi-hole container"
+t_lacks "and not as removed" "${out}" "PADD removed"
+out="$(padd running no)"
+t_has "a removal that works says so" "${out}" "ok: ✅ PADD removed from Pi-hole container"
+t_lacks "and leaves nothing" "${out}" "left=system"
+out="$(padd absent no)"
+t_lacks "no Pi-hole container, nothing left" "${out}" "left=system"
+
+#===============================================================================
+t_section "the image scan's cron jobs: only the two that setup added go"
+#===============================================================================
+IMG_HOME="${T_TMP}/img-home"
+mkdir -p "${IMG_HOME}/image-scan/bin" "${IMG_HOME}/network-dashboard" "${IMG_HOME}/internet-monitoring"
+: >"${IMG_HOME}/image-scan/image_monitor.py"
+: >"${IMG_HOME}/internet-monitoring/docker-compose.yml"
+install -m 755 /dev/null "${IMG_HOME}/image-scan/bin/syft"
+install -m 755 /dev/null "${IMG_HOME}/image-scan/bin/grype"
+# scan_removal: remove_image_scan_cron_jobs on the crontab as it is, with that home
+scan_removal() {
+    (
+        HOME="${IMG_HOME}"
+        remove_image_scan_cron_jobs
+    )
+}
+cron_reset
+echo '17 3 * * * /usr/bin/something' >"${CRON}"
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+t_eq "setup's two jobs are there" "$(grep -c 'image_monitor' "${CRON}")" 2
+echo "0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest" >>"${CRON}"
+cp "${CRON}" "${T_TMP}/cron.before"
+scan_removal
+t_eq "only the user's own lines are left" "$(<"${CRON}")" \
+    "17 3 * * * /usr/bin/something"$'\n'"0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest"
+t_ok "the crontab is saved first" cmp -s "${T_TMP}/cron.before" "${DS_BACKUP_DIR}"/crontab.*-image-scan
+t_has "and said" "$(<"${OUT}")" "Removed the 2 image scan cron job(s)"
+t_ok "the scan state stays" test -f "${IMG_HOME}/image-scan/image_monitor.py"
+cron_reset
+echo '17 3 * * * /usr/bin/something' >"${CRON}"
+scan_removal
+t_not "nothing of setup's: the crontab is not written" cron_written
+cron_reset
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+cp "${CRON}" "${T_TMP}/cron.before"
+: >"${T_TMP}/crontab.readfail"
+REMOVAL_INCOMPLETE=()
+scan_removal >/dev/null
+t_ok "an unreadable crontab is left as it was" cmp -s "${T_TMP}/cron.before" "${CRON}"
+t_has "and the user is told" "$(<"${OUT}")" "Could not read your crontab"
+
+cron_reset
+mkdir -p "${MON}"
+RS_REMOVES=yes
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+(
+    HOME="${IMG_HOME}"
+    remove_monitoring_stack >/dev/null 2>&1
+)
+t_not "they go with the monitoring stack" grep -q image_monitor "${CRON}"
+
+#===============================================================================
+t_section "Docker cleanup keeps the rollback images"
+#===============================================================================
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=true full_removal
+calls="$(grep '^docker ' "${CALLS}")"
+t_lacks "no prune of everything" "${calls}" "docker system prune"
+t_lacks "no blanket image prune" "${calls}" "docker image prune --all"
+t_lacks "the rollback image is not removed" "${calls}" "docker rmi jasonish/suricata:8.0.9-rollback"
+t_has "another unused image is" "${calls}" "docker rmi pihole/pihole:2024.01.0"
+for step in "container prune -f" "network prune -f" "volume prune -f" "builder prune -af"; do
+    t_has "the rest is cleaned: ${step}" "${calls}" "docker ${step}"
+done
+t_has "and it is said" "$(<"${T_TMP}/removal.out")" "Keeping the rollback image(s): jasonish/suricata:8.0.9-rollback"
+
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=false full_removal
+calls="$(grep '^docker ' "${CALLS}")"
+t_lacks "with Fing stopped, containers stay" "${calls}" "docker container prune"
+t_lacks "and the rollback image too" "${calls}" "docker rmi jasonish/suricata:8.0.9-rollback"
+
+pi_layout plain
+RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=true DOCKER_FAIL='rmi *' full_removal
+incomplete "an unused image that stays" "Docker cleanup: a prune failed"
 t_finish

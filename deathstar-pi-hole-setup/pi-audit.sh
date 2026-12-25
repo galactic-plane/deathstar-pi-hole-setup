@@ -9,14 +9,22 @@
 #              but never judged: it is the owner's own switch) and Unbound,
 #              Prometheus, Grafana and the node exporter, the security
 #              services (Suricata, ntopng, Alertmanager, ntfy), the Fing
-#              agent, the Death Star Bridge, the system hardening (persistent
+#              agent, the Death Star Bridge, the optional local-AI layer
+#              (Ollama bound to localhost and its model, the Bridge's Reactor
+#              Core and Eye tabs, The Eye's model files, the idle watchdog),
+#              the optional Tor SOCKS proxy (bound to localhost and the
+#              tailnet, client-only) and nightly network scan (scheduled and
+#              recent), the image CVE scan the Bridge shows (scheduled, recent,
+#              fixable critical/high and known-exploited CVEs, upstream drift;
+#              a missing or old scan is unknown), the system hardening (persistent
 #              journal, console autologin and NOPASSWD sudo, Raspberry Pi
 #              Connect, a stale firewall rule for port 3000, SSH X11
 #              forwarding, ModemManager), the disk encryption (on an
 #              encrypted root: the LUKS container and crypttab, the initramfs
 #              hooks and what the boot image holds, the EEPROM boot order and
 #              the pi-backup account), Tailscale (exit node, devices offline)
-#              and OS updates.
+#              and OS updates. An optional part that is not there is noted,
+#              not judged.
 #
 #              It changes nothing: no restarts, no configuration, firewall or
 #              file changes, and it writes no files (to count the authorized
@@ -89,7 +97,8 @@ UNBOUND_MVANCE_CONF_FILE="~/internet-monitoring/unbound/unbound.conf"
 SURICATA_EVE="/var/log/suricata/eve.json"
 SURICATA_RULES="/var/lib/suricata/rules/suricata.rules"
 # The logs the rotation script handles. A log that grows past SURICATA_LOG_WARN_MB
-# (MiB) is not being rotated: stats.log reached 1.7 GB on the live Pi that way.
+# (MiB) is not being rotated: stats.log reached 1.7 GB on the live Pi that way. With
+# rotation every 6 hours eve.json peaks near 400 MiB, so 1024 means rotations were missed.
 SURICATA_LOG_DIR="/var/log/suricata"
 SURICATA_LOGS="eve.json fast.log suricata.log stats.log"
 SURICATA_LOG_WARN_MB=1024
@@ -140,6 +149,30 @@ BRIDGE_HOST="bridge.empire"
 BRIDGE_ANNOUNCE_PATH="/cast-announce.mp3"
 BRIDGE_AUTH_STATUS_PATH="/auth/status"
 CERT_WARN_DAYS=30
+# The local-AI layer the Bridge uses (optional, never installed by this repository): Ollama with
+# the one model Reactor Core and the release-notes classifier ask, the model files of The Eye
+# under the Bridge's directory, and the idle watchdog's cron job
+OLLAMA_PORT=11434
+OLLAMA_MODEL="qwen3:4b-instruct-2507-q4_K_M"
+EYE_ASSETS="eye-assets/yolo11n.onnx
+eye-assets/florence2-base/onnx/vision_encoder_quantized.onnx
+eye-assets/florence2-base/onnx/encoder_model_quantized.onnx
+eye-assets/florence2-base/onnx/embed_tokens_quantized.onnx
+eye-assets/florence2-base/onnx/decoder_model_merged_quantized.onnx
+eye-assets/florence2-base/tokenizer.json
+eye-assets/florence2-base/config.json
+eye-assets/florence2-base/added_tokens.json"
+# Optional too: a client-only Tor SOCKS proxy and the nightly network scan
+TOR_SOCKS_PORT=9050
+NETSCAN_DIR="${DS_AUDIT_NETSCAN_DIR:-${HOME}/netscan}"
+NETSCAN_MAX_AGE_DAYS=2
+# The image CVE monitor (bridge/image_monitor.py, deployed by hand to ~/image-scan). Its daily scan
+# writes its two reports into the Bridge's folder; older than the limit, or missing, means unknown.
+# The limit is the monitor's own (STALE_SECONDS)
+IMAGE_SCAN_DIR="${DS_AUDIT_IMAGE_SCAN_DIR:-${HOME}/image-scan}"
+IMAGE_SCAN_MAX_AGE_HOURS=48
+# A tailnet address: Tailscale's IPv4 range (CGNAT) or its IPv6 prefix
+TAILNET_ADDR_RE='^(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|\[?fd7a:115c:a1e[0]:)'
 # Tailnet devices that are switched off on purpose, comma separated, named as in the
 # offline warning (the live Pi's: stormtrooper). One that is offline is reported as
 # expected, not as a warning.
@@ -547,8 +580,9 @@ END { print value }
 # The inbound ALLOW and LIMIT rules of "ufw status" (stdin) that open the port named by the
 # awk variable "port": it counts as a whole word in the To column, alone or in a list
 # (3000,9050/tcp), not as part of 13000. With kind=range it is the rules that open it through
-# a range (3000:3010/tcp, 2000:3000/tcp) instead. Forwarded and outbound rules (ALLOW FWD,
-# ALLOW OUT) are about other traffic. Prints each rule on one line.
+# a range (3000:3010/tcp, 2000:3000/tcp) instead. With proto set, a rule for another protocol
+# (proto=tcp skips 8443/udp) does not count. Forwarded and outbound rules (ALLOW FWD, ALLOW
+# OUT) are about other traffic. Prints each rule on one line.
 # shellcheck disable=SC2016  # an awk program: its $ fields are not shell variables
 UFW_PORT_AWK='
 {
@@ -563,6 +597,7 @@ UFW_PORT_AWK='
     }
     if (n == 0) next
     spec = t[n]
+    if (proto != "" && spec ~ /\// && spec !~ ("/" proto "$")) next
     sub(/\/.*$/, "", spec)
     m = split(spec, p, ",")
     for (j = 1; j <= m; j++) {
@@ -591,7 +626,8 @@ Usage: pi-audit.sh [OPTIONS]
 
 Options:
   --security   Only the security services (Unbound, Suricata, ntopng,
-               Alertmanager, ntfy), the Fing agent, the Bridge, the system
+               Alertmanager, ntfy), the Fing agent, the Bridge, the optional
+               local AI, Tor and network scan, the image CVE scan, the system
                hardening checks (journal, autologin, Raspberry Pi Connect,
                firewall, SSH, ModemManager) and the disk encryption
   --no-color   Plain output (always plain when not run in a terminal)
@@ -1301,7 +1337,7 @@ check_pihole() {
 # not want it tracked. It is shown for information, on or off, and is never a
 # warning, a failure or a fix: nothing here re-enables it.
 check_pihole_details() {
-    local name="$1" state rc mtime now days today closed
+    local name="$1" state rc mtime now age today closed
     state=$(timeout 20 docker exec "${name}" pihole-FTL --config dns.blocking.active 2>/dev/null) || state=""
     state="${state//[[:space:]]/}"
     case "${state}" in
@@ -1317,12 +1353,13 @@ check_pihole_details() {
             mtime=$(timeout 20 docker exec "${name}" stat -c %Y "${PIHOLE_GRAVITY_DB}" 2>/dev/null) || mtime=""
             if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
                 now=$(date +%s)
-                days=$(((now - mtime) / 86400))
-                if ((days > GRAVITY_MAX_DAYS)); then
-                    warn "Pi-hole's gravity database is ${days} days old - Pi-hole rebuilds it weekly"
-                    fix "docker exec ${name} pihole -g"
+                age=$((now - mtime))
+                # Compared in seconds, so 10 days 23 hours is over a 10-day limit; exactly the limit passes
+                if ((age <= GRAVITY_MAX_DAYS * 86400)); then
+                    pass "Pi-hole's gravity database is $((age / 86400)) days old"
                 else
-                    pass "Pi-hole's gravity database is ${days} days old"
+                    warn "Pi-hole's gravity database is over the ${GRAVITY_MAX_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - Pi-hole rebuilds it weekly"
+                    fix "docker exec ${name} pihole -g"
                 fi
             else
                 note "Could not read the age of Pi-hole's gravity database"
@@ -1588,7 +1625,7 @@ check_suricata_log_sizes() {
         mib=$((size / 1048576))
         if ((mib > SURICATA_LOG_WARN_MB)); then
             warn "Suricata's ${file##*/} is ${mib} MiB - nothing is rotating it"
-            fix "Rotate now with ~/internet-monitoring/suricata/rotate-suricata-logs.sh and schedule it daily (docs/pi/README.md, Suricata upkeep); a script of your own must list ${file##*/}"
+            fix "Rotate now with ~/internet-monitoring/suricata/rotate-suricata-logs.sh and schedule it every 6 hours (docs/pi/README.md, Suricata upkeep); a script of your own must list ${file##*/}"
             big=true
         fi
         if ((size > biggest)); then
@@ -1602,7 +1639,7 @@ check_suricata_log_sizes() {
 }
 
 check_suricata() {
-    local rules summary total high medium low mtime now days
+    local rules summary total high medium low mtime now age
     section "Suricata"
     check_container suricata "Suricata" || return 0
 
@@ -1613,12 +1650,13 @@ check_suricata() {
         mtime=$(timeout 20 docker exec "${C_NAME}" stat -c %Y "${SURICATA_RULES}" 2>/dev/null) || mtime=""
         if [[ "${mtime}" =~ ^[0-9]+$ ]]; then
             now=$(date +%s)
-            days=$(((now - mtime) / 86400))
-            if ((days > SURICATA_RULES_MAX_DAYS)); then
-                warn "Suricata's rules are ${days} days old - nothing updates them unless suricata-update runs from cron"
-                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
+            age=$((now - mtime))
+            if ((age <= SURICATA_RULES_MAX_DAYS * 86400)); then
+                pass "Suricata's rules were updated $((age / 86400)) days ago"
             else
-                pass "Suricata's rules were updated ${days} days ago"
+                warn "Suricata's rules are over the ${SURICATA_RULES_MAX_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old"
+                note "Nothing updates them unless suricata-update runs from cron"
+                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
             fi
         fi
     else
@@ -1644,10 +1682,10 @@ check_suricata() {
     fi
     read -r total high medium low <<<"${summary}"
     if [[ "${high}" =~ ^[0-9]+$ && "${high}" -gt 0 ]]; then
-        warn "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+        warn "Suricata's current log holds ${total} alerts from the last 24 hours: ${high} high, ${medium} medium, ${low} low"
         fix "docker exec ${C_NAME} tail -n 200 ${SURICATA_EVE} (look for \"severity\":1)"
     else
-        pass "Suricata raised ${total} alerts in the last 24 hours: ${high} high, ${medium} medium, ${low} low"
+        pass "Suricata's current log holds ${total} alerts from the last 24 hours: ${high} high, ${medium} medium, ${low} low"
     fi
 }
 
@@ -1892,6 +1930,8 @@ check_bridge_login() {
     local location_re='^(https://[^/?#]*)?(/[^?#]*)'
     local enrolled_re='"enrolled"[[:space:]]*:[[:space:]]*(true|false)'
     local can_enroll_re='"can_enroll"[[:space:]]*:[[:space:]]*(true|false)'
+    # The Bridge says enrolled and closed when it cannot read its passkey store, too
+    local store_bad_re='"credential_store_ok"[[:space:]]*:[[:space:]]*false'
     local -a probe=(-k -H "Host: ${BRIDGE_HOST}")
     base="https://${addr}:${BRIDGE_HTTPS_PORT}"
 
@@ -1921,7 +1961,10 @@ check_bridge_login() {
     if [[ "${body}" =~ ${can_enroll_re} ]]; then
         can_enroll="${BASH_REMATCH[1]}"
     fi
-    if [[ "${enrolled}" == "true" && "${can_enroll}" == "false" ]]; then
+    if [[ "${body}" =~ ${store_bad_re} ]]; then
+        fail "The Bridge cannot read its passkey store, so nobody can sign in or enroll (enrollment stays closed)"
+        fix "On the Pi, restore ${BRIDGE_DIR}/auth_credentials.json from your backup (the Bridge never overwrites a store it cannot read)"
+    elif [[ "${enrolled}" == "true" && "${can_enroll}" == "false" ]]; then
         pass "The Bridge has a passkey enrolled and enrollment is closed (${BRIDGE_AUTH_STATUS_PATH} via ${addr})"
     elif [[ -z "${enrolled}" || -z "${can_enroll}" ]]; then
         warn "Could not read the Bridge's login state from ${BRIDGE_AUTH_STATUS_PATH} via ${addr} - a closed enrollment was not confirmed"
@@ -1932,8 +1975,44 @@ check_bridge_login() {
     fi
 }
 
+#===============================================================================
+# Gatekeeper tab
+#===============================================================================
+# The tab shows a second Pi (the unlock appliance, gatekeeper/ in the repository) through that Pi's
+# read-only API. Only the tab and its module are checked, on disk: /api/gatekeeper is never requested and
+# local_config.json (which holds the API token) is never read
+check_bridge_gatekeeper() {
+    check_bridge_tab "Gatekeeper" gatekeeper gatekeeper_tab.py
+    if [[ -f "${BRIDGE_DIR}/gatekeeper_tab.py" ]]; then
+        note "The gatekeeper appliance is a separate machine: this audit does not check it"
+    fi
+}
+
+#===============================================================================
+# Cleanup (the Overview tab)
+#===============================================================================
+# Read from disk only. /api/cleanup is never requested: localhost is trusted by the Bridge,
+# and this audit changes nothing.
+check_bridge_cleanup() {
+    local module=false route=false card=false
+    [[ -f "${BRIDGE_DIR}/cleanup.py" ]] && module=true
+    grep -q '"/api/cleanup"' "${BRIDGE_DIR}/app.py" 2>/dev/null && route=true
+    grep -q 'id="cleanup"' "${BRIDGE_DIR}/index.html" 2>/dev/null && card=true
+    case "${module} ${route} ${card}" in
+        "true true true") pass "The Bridge has Cleanup (cleanup.py, /api/cleanup and its card)" ;;
+        "false false false")
+            absent "The Bridge's Cleanup"
+            return 0
+            ;;
+        *)
+            warn "The Bridge's Cleanup is incomplete (cleanup.py: ${module}, /api/cleanup in app.py: ${route}, card in index.html: ${card})"
+            fix "Restore app.py, index.html and cleanup.py together from the repository's bridge/ folder or your backup"
+            ;;
+    esac
+}
+
 check_bridge() {
-    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out pid_list lan_addr login_addr
+    local code http_status cert_pem enddate end_epoch end_date now days mode ufw_out bridge_rules pid_list lan_addr login_addr
     local -a all_pids=()
     section "Death Star Bridge"
     if [[ ! -f "${BRIDGE_DIR}/app.py" ]]; then
@@ -2042,16 +2121,640 @@ check_bridge() {
         fi
     fi
 
+    check_bridge_cleanup
+    check_bridge_gatekeeper
+
     if have ufw && have sudo; then
         ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
         if [[ "${ufw_out}" == *"Status: active"* ]]; then
-            if grep -qE "(^|[[:space:]])${BRIDGE_HTTPS_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"${ufw_out}"; then
+            # Alone, in a list (8443,8080/tcp) or in a range (8000:9000/tcp)
+            bridge_rules=$(awk -v port="${BRIDGE_HTTPS_PORT}" -v proto=tcp "${UFW_PORT_AWK}" <<<"${ufw_out}")
+            bridge_rules+=$(awk -v port="${BRIDGE_HTTPS_PORT}" -v proto=tcp -v kind=range "${UFW_PORT_AWK}" <<<"${ufw_out}")
+            if [[ -n "${bridge_rules}" ]]; then
                 pass "UFW allows the Bridge port ${BRIDGE_HTTPS_PORT}"
             else
                 warn "UFW is active but has no allow rule for the Bridge port ${BRIDGE_HTTPS_PORT}"
                 fix "Re-add the rule you use, for example: sudo ufw allow from <your LAN> to any port ${BRIDGE_HTTPS_PORT} proto tcp"
             fi
         fi
+    fi
+}
+
+#===============================================================================
+# Local AI, Tor and the network scan
+#===============================================================================
+# None of these is installed by this repository. What is not there was left out by choice and is
+# only noted; what is there is checked read-only.
+
+absent() {
+    note "$1 not found - optional, so its absence is not a problem"
+}
+
+# The user's crontab without comment lines; CRONTAB_READ is false when it cannot be read
+CRONTAB_TEXT=""
+CRONTAB_READ=false
+load_crontab() {
+    local out rc=0
+    CRONTAB_TEXT="" CRONTAB_READ=false
+    have crontab || return 0
+    out=$(crontab -l 2>&1) || rc=$?
+    if ((rc != 0)); then
+        # Only "no crontab for <user>" means an empty one
+        if [[ "${out,,}" == *"no crontab for"* ]]; then
+            CRONTAB_READ=true
+        fi
+        return 0
+    fi
+    CRONTAB_READ=true
+    CRONTAB_TEXT=$(grep -vE '^[[:space:]]*#' <<<"${out}" || true)
+}
+
+# A unit's enablement as systemctl says it, empty when there is no such unit
+unit_enablement() {
+    local state
+    have systemctl || return 0
+    state=$(systemctl is-enabled "$1" 2>/dev/null) || true
+    if [[ "${state}" != "not-found" ]]; then
+        printf '%s' "${state}"
+    fi
+}
+
+check_ollama() {
+    local enabled active addrs body
+    enabled=$(unit_enablement ollama.service)
+    addrs=$(listen_addrs "${OLLAMA_PORT}")
+    if [[ -z "${enabled}" && -z "${addrs}" ]]; then
+        if [[ -f "${BRIDGE_DIR}/reactor.py" ]]; then
+            warn "The Bridge has Reactor Core, but Ollama is not installed: its chat and the release-notes classifier cannot run"
+            fix "Rebuild Ollama as the repository's docs/pi/README.md describes (Local AI)"
+        else
+            absent "Ollama"
+        fi
+        return 0
+    fi
+    if [[ -n "${enabled}" ]]; then
+        active=$(systemctl is-active ollama.service 2>/dev/null) || true
+        if [[ "${active}" == "active" && "${enabled}" == "enabled" ]]; then
+            pass "ollama.service is active and enabled at boot"
+        else
+            warn "ollama.service is ${active:-unknown} and ${enabled}: expected active and enabled"
+            fix "sudo systemctl enable --now ollama.service"
+        fi
+    fi
+    if [[ -z "${addrs}" ]]; then
+        warn "Nothing listens on port ${OLLAMA_PORT} (or ss is missing), so Ollama's bind address was not confirmed"
+        fix "sudo systemctl status ollama; ss -ltn 'sport = :${OLLAMA_PORT}'"
+        return 0
+    fi
+    if loopback_only "${OLLAMA_PORT}"; then
+        pass "Ollama listens on localhost only (port ${OLLAMA_PORT})"
+    else
+        fail "Ollama is reachable beyond localhost (${addrs//$'\n'/ }): it has no login"
+        fix "Set OLLAMA_HOST=127.0.0.1:${OLLAMA_PORT} in the unit, then: sudo systemctl daemon-reload && sudo systemctl restart ollama"
+    fi
+    body=$(http_body "http://127.0.0.1:${OLLAMA_PORT}/api/tags")
+    if [[ "${body}" == *"\"${OLLAMA_MODEL}\""* ]]; then
+        pass "Ollama has the model ${OLLAMA_MODEL}"
+    elif [[ "${body}" == *'"models"'* ]]; then
+        warn "Ollama does not have the model ${OLLAMA_MODEL} that Reactor Core and the classifier use"
+        fix "ollama pull ${OLLAMA_MODEL}"
+    else
+        warn "Could not list Ollama's models (http://127.0.0.1:${OLLAMA_PORT}/api/tags)"
+        fix "curl -s http://127.0.0.1:${OLLAMA_PORT}/api/tags"
+    fi
+}
+
+# A Bridge tab and its module: the page is read from disk, nothing is requested
+check_bridge_tab() {
+    local title="$1" tab="$2" module="$3" page=false code=false
+    if grep -q "data-tab=\"${tab}\"" "${BRIDGE_DIR}/index.html" 2>/dev/null; then
+        page=true
+    fi
+    if [[ -f "${BRIDGE_DIR}/${module}" ]]; then
+        code=true
+    fi
+    case "${page} ${code}" in
+        "true true") pass "The Bridge has the ${title} tab (${module})" ;;
+        "false false") absent "The Bridge's ${title} tab" ;;
+        *)
+            if [[ "${page}" == "true" ]]; then
+                warn "The Bridge's page has the ${title} tab, but ${module} is missing"
+            else
+                warn "The Bridge has ${module}, but its page has no ${title} tab"
+            fi
+            fix "Restore ${BRIDGE_DIR}/index.html and ${module} from the repository's bridge/ folder or your backup"
+            ;;
+    esac
+}
+
+check_eye_assets() {
+    local file missing=""
+    if [[ ! -f "${BRIDGE_DIR}/eye.py" && ! -d "${BRIDGE_DIR}/eye-assets" ]]; then
+        absent "The Eye's model files"
+        return 0
+    fi
+    while IFS= read -r file; do
+        if [[ ! -s "${BRIDGE_DIR}/${file}" ]]; then
+            missing+=" ${file}"
+        fi
+    done <<<"${EYE_ASSETS}"
+    if [[ -z "${missing}" ]]; then
+        pass "The Eye's model files are present (YOLO11n and Florence-2)"
+    else
+        warn "The Eye's model files are incomplete, missing:${missing}"
+        fix "Fetch them again into ${BRIDGE_DIR}/eye-assets (docs/pi/README.md, Local AI)"
+    fi
+}
+
+check_idle_watchdog() {
+    if [[ ! -f "${BRIDGE_DIR}/reactor.py" && ! -f "${BRIDGE_DIR}/eye.py" ]]; then
+        absent "A local-AI Bridge tab to watch, or its idle watchdog,"
+        return 0
+    fi
+    load_crontab
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the idle watchdog was not checked"
+    elif grep -q 'eye_cleanup\.py' <<<"${CRONTAB_TEXT}"; then
+        pass "The idle watchdog cron job is present (eye_cleanup.py)"
+    else
+        warn "No idle watchdog cron job (eye_cleanup.py) in this user's crontab: idle models stay loaded"
+        fix "Add it back with crontab -e: * * * * * /usr/bin/python3 ${BRIDGE_DIR}/eye_cleanup.py >>${BRIDGE_DIR}/eye-cleanup.log 2>&1"
+    fi
+}
+
+check_local_ai() {
+    section "Local AI (optional)"
+    check_ollama
+    check_bridge_tab "Reactor Core" reactor reactor.py
+    check_bridge_tab "Eye" eye eye.py
+    check_eye_assets
+    check_idle_watchdog
+}
+
+# A torrc line that makes Tor a relay ("ORPort 0" switches it off)
+TOR_RELAY_RE='^[[:space:]]*\+?((ORPort|DirPort)[[:space:]]+([^0[:space:]#]|0[^[:space:]#])|ExitRelay[[:space:]]+1)'
+# Tor's own limit on nested %include
+TOR_INCLUDE_MAX_DEPTH=31
+# Filled by tor_scan_file: the relay lines found, what could not be read, the files already read
+TOR_RELAY=""
+TOR_UNREAD=()
+declare -gA TOR_SEEN=()
+
+# Reads a torrc and everything it %includes: a file, the non-hidden files of a directory (not its
+# subdirectories) or the matches of a * / ? pattern, as Tor does. $3 lists the files that led here
+tor_scan_file() {
+    local file="$1" depth="$2" chain="$3" shown="${1#"${AUDIT_ROOT}"}" target lines
+    if [[ "${chain}" == *"|${file}|"* ]]; then
+        TOR_UNREAD+=("${shown} includes itself")
+        return 0
+    fi
+    [[ -z "${TOR_SEEN[${file}]:-}" ]] || return 0
+    TOR_SEEN[${file}]=1
+    if [[ ! -f "${file}" || ! -r "${file}" ]]; then
+        TOR_UNREAD+=("${shown} cannot be read")
+        return 0
+    fi
+    lines=$(grep -iE "${TOR_RELAY_RE}" "${file}") || true
+    TOR_RELAY+="${lines}"
+    while IFS= read -r target; do
+        target="${target%$'\r'}"
+        if [[ "${target}" == \"* ]]; then
+            target="${target#\"}"
+            target="${target%%\"*}"
+        else
+            target="${target%%#*}"
+            target="${target%"${target##*[![:space:]]}"}"
+        fi
+        if [[ "${target}" != /* ]]; then
+            TOR_UNREAD+=("${shown} has a relative %include (${target})")
+        elif ((depth >= TOR_INCLUDE_MAX_DEPTH)); then
+            TOR_UNREAD+=("${shown} has %include nested deeper than Tor allows")
+        else
+            tor_scan_include "${target}" "$((depth + 1))" "${chain}|${file}|"
+        fi
+    done < <(sed -nE 's/^[[:space:]]*%include[[:space:]]+//Ip' "${file}" || true)
+}
+
+# Whether each directory the pattern passes through can be searched, and listed where the
+# next part holds a * or ? (an unreadable one would otherwise look like "no match")
+tor_dirs_readable() {
+    local parent="${1%/*}" name="${1##*/}" dir
+    [[ -n "${parent}" && "${parent}" != "$1" ]] || return 0
+    tor_dirs_readable "${parent}" || return 1
+    while IFS= read -r dir; do
+        [[ -d "${dir}" ]] || continue
+        [[ -x "${dir}" ]] || return 1
+        [[ "${name}" != *[*?]* || -r "${dir}" ]] || return 1
+    done < <(compgen -G "${parent}" || true)
+    return 0
+}
+
+tor_scan_include() {
+    local target="$1" depth="$2" chain="$3" pattern="${AUDIT_ROOT}$1" match entry
+    local -a matches=()
+    if ! tor_dirs_readable "${pattern}"; then
+        TOR_UNREAD+=("${target} is in a directory that cannot be read")
+        return 0
+    fi
+    mapfile -t matches < <(compgen -G "${pattern}" | LC_ALL=C sort || true)
+    if ((${#matches[@]} == 0)); then
+        # A pattern may match nothing; a plain path that is missing stops Tor from starting
+        [[ "${target}" == *[*?]* ]] || TOR_UNREAD+=("${target} is missing")
+        return 0
+    fi
+    for match in "${matches[@]}"; do
+        if [[ ! -d "${match}" ]]; then
+            tor_scan_file "${match}" "${depth}" "${chain}"
+        elif [[ ! -r "${match}" || ! -x "${match}" ]]; then
+            TOR_UNREAD+=("${match#"${AUDIT_ROOT}"} cannot be read")
+        else
+            while IFS= read -r -d '' entry; do
+                tor_scan_file "${entry}" "${depth}" "${chain}"
+            done < <(find "${match%/}" -mindepth 1 -maxdepth 1 ! -name '.*' -xtype f -print0 | LC_ALL=C sort -z || true)
+        fi
+    done
+}
+
+check_tor() {
+    local enabled addrs addr scope="" active unread
+    section "Tor proxy (optional)"
+    enabled=$(unit_enablement tor.service)
+    addrs=$(listen_addrs "${TOR_SOCKS_PORT}")
+    if [[ -z "${enabled}" && -z "${addrs}" ]]; then
+        absent "Tor"
+        return 0
+    fi
+    # On Debian tor.service is only a wrapper that stays active; the daemon is tor@default
+    if systemctl cat tor@default.service >/dev/null 2>&1; then
+        active=$(systemctl is-active tor@default.service 2>/dev/null) || true
+    else
+        active=$(systemctl is-active tor.service 2>/dev/null) || true
+    fi
+    if [[ "${active}" == "active" ]]; then
+        pass "Tor is active"
+    else
+        warn "Tor is installed but not running (${active:-unknown})"
+        fix "sudo systemctl restart tor; systemctl status tor@default"
+    fi
+
+    if [[ -z "${addrs}" ]]; then
+        warn "Nothing listens on Tor's SOCKS port ${TOR_SOCKS_PORT} (or ss is missing)"
+        fix "ss -ltn 'sport = :${TOR_SOCKS_PORT}'; grep -i socksport /etc/tor/torrc"
+    else
+        while IFS= read -r addr; do
+            case "${addr}" in
+                127.* | "[::1]:"*) ;;
+                *)
+                    if [[ ! "${addr}" =~ ${TAILNET_ADDR_RE} ]]; then
+                        scope+=" ${addr}"
+                    fi
+                    ;;
+            esac
+        done <<<"${addrs}"
+        if [[ -z "${scope}" ]]; then
+            pass "Tor's SOCKS port ${TOR_SOCKS_PORT} listens on localhost and the tailnet only"
+        else
+            fail "Tor's SOCKS port ${TOR_SOCKS_PORT} is reachable beyond localhost and the tailnet:${scope}"
+            fix "Bind SocksPort to 127.0.0.1 and the tailnet address only in /etc/tor/torrc, then: sudo systemctl restart tor"
+        fi
+    fi
+
+    if [[ ! -r "${AUDIT_ROOT}/etc/tor/torrc" ]]; then
+        note "Could not read /etc/tor/torrc, so the client-only setup was not checked"
+        return 0
+    fi
+    TOR_RELAY="" TOR_UNREAD=() TOR_SEEN=()
+    tor_scan_file "${AUDIT_ROOT}/etc/tor/torrc" 0 ""
+    if [[ -n "${TOR_RELAY}" ]]; then
+        fail "Tor is configured as a relay (ORPort, DirPort or ExitRelay in torrc or a file it includes); it should be client-only"
+        fix "Remove those lines (sudo grep -rniE 'ORPort|DirPort|ExitRelay' /etc/tor), then: sudo systemctl restart tor"
+    elif ((${#TOR_UNREAD[@]} > 0)); then
+        unread=$(printf '%s; ' "${TOR_UNREAD[@]}")
+        warn "Tor's client-only setup is not verified: ${unread%; }"
+        fix "Look at what torrc includes: sudo grep -rniE '%include|ORPort|DirPort|ExitRelay' /etc/tor"
+    else
+        pass "Tor is client-only: torrc and what it includes configure no relay (no ORPort, DirPort or ExitRelay)"
+    fi
+}
+
+check_netscan() {
+    local scan newest=0 mtime
+    section "Network scan (optional)"
+    load_crontab
+    if [[ ! -d "${NETSCAN_DIR}" ]] && ! grep -q 'netscan/' <<<"${CRONTAB_TEXT}"; then
+        absent "The nightly network scan"
+        return 0
+    fi
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the scan's schedule was not checked"
+    elif grep -q 'netscan/nightly-scan\.sh' <<<"${CRONTAB_TEXT}"; then
+        pass "The nightly network scan is scheduled (netscan/nightly-scan.sh)"
+    else
+        warn "No cron job runs netscan/nightly-scan.sh in this user's crontab"
+        fix "Add it back with crontab -e, for example: 0 3 * * * ${NETSCAN_DIR}/nightly-scan.sh"
+    fi
+    for scan in "${NETSCAN_DIR}"/scans/scan-*.xml; do
+        if [[ -f "${scan}" ]] && mtime=$(stat -c %Y "${scan}" 2>/dev/null) && ((mtime > newest)); then
+            newest=${mtime}
+        fi
+    done
+    if ((newest == 0)); then
+        warn "No scan results in ${NETSCAN_DIR}/scans"
+        fix "Run it by hand to see why: ${NETSCAN_DIR}/nightly-scan.sh"
+    else
+        local age
+        age=$(($(date +%s || true) - newest))
+        # Compared in seconds, so 2 days 23 hours is over a 2-day limit; exactly the limit passes
+        if ((age <= NETSCAN_MAX_AGE_DAYS * 86400)); then
+            pass "The last network scan is recent ($(duration_text "${age}" || true) old)"
+        else
+            warn "The last network scan is over the ${NETSCAN_MAX_AGE_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old"
+            fix "Run it by hand to see why: ${NETSCAN_DIR}/nightly-scan.sh"
+        fi
+    fi
+}
+
+#===============================================================================
+# Image CVE scan
+#===============================================================================
+# Reads the summary ($1) and the manifest ($2) the image monitor writes, judged at time $3, and
+# prints one record per line, fields separated by the unit separator. Read-only: nothing is run.
+image_scan_facts() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+SEP = "\x1f"
+
+
+def clean(value):
+    return " ".join(str(value).replace(SEP, " ").split())[:200]
+
+
+def out(*fields):
+    print(SEP.join(clean(f) for f in fields))
+
+
+def load(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return "missing", None
+    except Exception:
+        return "unreadable", None
+    return ("ok", data) if isinstance(data, dict) else ("unreadable", None)
+
+
+def age_of(data):
+    generated = data.get("generated_at")
+    return int(now - generated) if isinstance(generated, (int, float)) else ""
+
+
+def live(items):
+    return [i for i in items or [] if isinstance(i, dict) and i.get("role") in ("running", "cron")]
+
+
+# A run that failed keeps the previous report (or writes an empty one) and marks it
+def failed_run(report, data):
+    mark = data.get("inventory_error")
+    if mark is None:
+        return []
+    detail = mark.get("detail") if isinstance(mark, dict) else mark
+    return [("inventory_error", report, detail or "no detail")]
+
+
+now = float(sys.argv[3])
+
+state, scan = load(sys.argv[1])
+manifest_state, manifest = load(sys.argv[2])
+
+
+# A scan is only about the exact image it scanned: once the manifest names another image for the same
+# key (rebuilt or recreated, or an image_id is missing), its counts and its clean result say nothing
+def scan_is_current(image):
+    entry = next((e for e in live((manifest or {}).get("entries"))
+                  if image.get("key") and e.get("key") == image["key"]), None)
+    return entry is None or bool(image.get("image_id")) and entry.get("image_id") == image["image_id"]
+
+
+try:
+    records = []
+    if scan is not None:
+        records.append(("scan_age", age_of(scan)))
+        records += failed_run("summary", scan)
+        # the empty report of a failed first run never got as far as the database
+        never_ran = "inventory_error" in scan and "grype_db_updated" not in scan
+        if scan.get("grype_db_updated") is not True and not never_ran:
+            records.append(("db_failed",))
+        images = live(scan.get("images"))
+        records.append(("scanned", len(images)))
+        for im in images:
+            name = im.get("name") or im.get("ref") or "?"
+            if not scan_is_current(im):
+                records.append(("scan_mismatch", name))
+                continue
+            if im.get("error"):
+                records.append(("scan_error", name, im["error"]))
+            crit, high, kev = (int(im.get(k) or 0) for k in ("fixable_critical", "fixable_high", "kev"))
+            if crit or high or kev:
+                records.append(("cve", name, crit, high, kev))
+except Exception:
+    state, records = "unreadable", []
+out("summary", state)
+for record in records:
+    out(*record)
+
+state = manifest_state
+try:
+    records = []
+    if manifest is not None:
+        records.append(("manifest_age", age_of(manifest)))
+        records += failed_run("manifest", manifest)
+        records.append(("listed", len(live(manifest.get("entries")))))
+        for entry in live(manifest.get("entries")):
+            name = entry.get("name") or entry.get("ref") or "?"
+            upstream = entry.get("upstream") or {}
+            # "local" or "local-rollback" on a running or cron image: it was never compared with
+            # upstream, so it is unknown, as the Bridge's Security tab says of both
+            if upstream.get("state") in ("drift", "repushed-unknown", "unknown", "local", "local-rollback"):
+                records.append(("upstream", name, upstream["state"], upstream.get("detail") or ""))
+            for warning in entry.get("warnings") or []:
+                if "days old" in str(warning):
+                    records.append(("old_image", name, warning))
+        for browser in manifest.get("host_browsers") or []:
+            if browser.get("state") != "current":
+                records.append(("browser", browser.get("package"), browser.get("state"),
+                                browser.get("installed"), browser.get("upstream_latest") or "unknown"))
+except Exception:
+    state, records = "unreadable", []
+out("manifest", state)
+for record in records:
+    out(*record)
+PY
+}
+
+# The daily and weekly scans are the two cron jobs of the image monitor
+check_image_scan_schedule() {
+    local jobs daily weekly
+    load_crontab
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the image scan's schedule was not checked"
+        return 0
+    fi
+    jobs=$(grep 'image_monitor\.py' <<<"${CRONTAB_TEXT}" || true)
+    daily=$(grep -vE "image_monitor\.py['\"]?[[:space:]]+(weekly|manifest)" <<<"${jobs}" || true)
+    weekly=$(grep -E "image_monitor\.py['\"]?[[:space:]]+weekly" <<<"${jobs}" || true)
+    if [[ -n "${daily}" && -n "${weekly}" ]]; then
+        pass "The image scan runs daily and weekly from cron"
+        return 0
+    fi
+    if [[ -z "${daily}" ]]; then
+        warn "No daily image scan cron job (image_monitor.py daily)"
+        fix "Add it with crontab -e: 23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily (or run ./update.sh)"
+    fi
+    if [[ -z "${weekly}" ]]; then
+        warn "No weekly image scan cron job (image_monitor.py weekly, fresh SBOMs)"
+        fix "Add it with crontab -e: 43 5 * * 0 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py weekly (or run ./update.sh)"
+    fi
+}
+
+# The Bridge's image scan and local-images manifest, as its Security tab reads them: fixable
+# critical and high CVEs and known-exploited ones warn, and whatever could not be proven either way
+# (no scan, an old one, a failed one or a failed run, upstream drift) warns as unknown, never as an
+# all-clear
+check_image_scan() {
+    local summary="${BRIDGE_DIR}/image_scan_summary.json" manifest="${BRIDGE_DIR}/local_images_manifest.json"
+    local facts kind a b c d now limit age=""
+    local summary_state="" manifest_state="" scanned=0 findings=0 problems=0 drift=0 unproven=""
+    section "Image CVE scan (optional)"
+    load_crontab
+    if [[ ! -f "${IMAGE_SCAN_DIR}/image_monitor.py" && ! -e "${summary}" && ! -e "${manifest}" ]] &&
+        ! grep -q 'image_monitor\.py' <<<"${CRONTAB_TEXT}"; then
+        absent "Image CVE monitoring"
+        return 0
+    fi
+    check_image_scan_schedule
+    now=$(date +%s)
+    limit=$((IMAGE_SCAN_MAX_AGE_HOURS * 3600))
+    if ! have python3 || ! facts=$(image_scan_facts "${summary}" "${manifest}" "${now}" 2>/dev/null); then
+        warn "The image scan's reports could not be read (python3 is needed) - CVE state is unknown"
+        fix "sudo apt install python3"
+        return 0
+    fi
+
+    local rerun="/usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
+    while IFS=$'\x1f' read -r kind a b c d; do
+        case "${kind}" in
+            summary)
+                summary_state="${a}"
+                if [[ "${a}" == "missing" ]]; then
+                    warn "No image CVE scan on record (${summary}) - CVE state is unknown, not all-clear"
+                    fix "Run it now: ${rerun}"
+                elif [[ "${a}" != "ok" ]]; then
+                    warn "The image CVE scan summary cannot be read - CVE state is unknown"
+                    fix "Run it again: ${rerun}"
+                fi
+                ;;
+            scan_age) age="${a}" ;;
+            inventory_error)
+                # a Docker failure marks both reports with the same error: say it once
+                if [[ -z "${unproven}" ]]; then
+                    warn "The image monitor's last run failed (${b}) - any earlier results are kept, but the current state is unknown, not all-clear"
+                    fix "Check docker ps, then run it again: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/monitor.log)"
+                fi
+                unproven+=" ${a}"
+                ;;
+            db_failed)
+                problems=$((problems + 1))
+                warn "Grype's vulnerability database was not updated by the last scan - newer CVEs are unknown"
+                fix "Check that the Pi reaches the internet, then: ${rerun}"
+                ;;
+            scanned) scanned="${a}" ;;
+            scan_mismatch)
+                problems=$((problems + 1))
+                warn "${a}: the image changed since the last scan - its CVE state is unknown until a rescan, not all-clear"
+                fix "Run it now: ${rerun}"
+                ;;
+            scan_error)
+                problems=$((problems + 1))
+                warn "${a}: the CVE scan failed - its state is unknown (${b})"
+                fix "See ${IMAGE_SCAN_DIR}/logs/monitor.log, then run it again: ${rerun}"
+                ;;
+            cve)
+                findings=$((findings + 1))
+                warn "${a}: ${b} fixable critical, ${c} fixable high CVEs, ${d} known-exploited (KEV)"
+                fix "See the Bridge's Security tab; pull or rebuild ${a} once upstream has a fixed image"
+                ;;
+            manifest)
+                manifest_state="${a}"
+                if [[ "${a}" == "missing" ]]; then
+                    warn "The local-images manifest is missing - upstream state is unknown"
+                    fix "Run it now: ${rerun}"
+                elif [[ "${a}" != "ok" ]]; then
+                    warn "The local-images manifest cannot be read - upstream state is unknown"
+                    fix "Run it again: ${rerun}"
+                fi
+                ;;
+            manifest_age)
+                if [[ ! "${a}" =~ ^-?[0-9]+$ ]] || ((a > limit)); then
+                    drift=$((drift + 1))
+                    warn "The local-images manifest is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit - upstream state is unknown"
+                    fix "Run it now: ${rerun}"
+                fi
+                ;;
+            listed)
+                if [[ "${a}" -eq 0 && "${unproven}" != *manifest* ]]; then
+                    drift=$((drift + 1))
+                    warn "The local-images manifest lists no running or cron image - upstream state is unknown"
+                    fix "Check docker ps, then run it again: ${rerun}"
+                fi
+                ;;
+            upstream)
+                drift=$((drift + 1))
+                case "${b}" in
+                    repushed-unknown) warn "${a}: the same tag was re-pushed upstream - inspect before pulling (${c})" ;;
+                    drift) warn "${a}: a newer or re-pushed build is available upstream (${c})" ;;
+                    *) warn "${a}: upstream could not be checked - unknown (${c})" ;;
+                esac
+                fix "See the Bridge's Versions tab; update ${a} deliberately, not by pulling blind"
+                ;;
+            old_image)
+                drift=$((drift + 1))
+                warn "${a}: ${b}"
+                fix "Check whether upstream of ${a} has a newer image or is abandoned (Bridge Versions tab)"
+                ;;
+            browser)
+                drift=$((drift + 1))
+                if [[ "${b}" == "security-check-required" ]]; then
+                    warn "${a} ${c} (Mozilla latest ${d}): security check required"
+                else
+                    warn "${a} ${c}: whether it needs a security update is unknown"
+                fi
+                fix "sudo apt update && sudo apt upgrade, and check the browser's security advisories"
+                ;;
+            *) ;;
+        esac
+    done <<<"${facts}"
+
+    if [[ "${summary_state}" == "ok" ]]; then
+        if [[ ! "${age}" =~ ^-?[0-9]+$ ]]; then
+            warn "The image CVE scan does not say when it ran - CVE state is unknown"
+            fix "Run it again: ${rerun}"
+        elif ((age > limit)); then
+            warn "The last image CVE scan is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - CVE state is unknown, not all-clear"
+            fix "Run it now: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/monitor.log)"
+        elif [[ "${unproven}" == *summary* ]]; then
+            :
+        elif [[ "${scanned}" -eq 0 ]]; then
+            warn "The last image CVE scan covered no running or cron image (was Docker down?) - CVE state is unknown"
+            fix "Check docker ps, then run it again: ${rerun}"
+        elif ((findings == 0 && problems == 0)); then
+            pass "No fixable critical or high CVE and no known-exploited one in the ${scanned} running and cron images (scanned $(duration_text "$((age < 0 ? 0 : age))" || true) ago)"
+        fi
+    fi
+    if [[ "${manifest_state}" == "ok" && "${drift}" -eq 0 && "${unproven}" != *manifest* ]]; then
+        pass "The local-images manifest reports no upstream drift, repush, old image or browser to check"
     fi
 }
 
@@ -2854,7 +3557,7 @@ main() {
         USE_COLOR=true
     fi
     if [[ "${SECURITY_ONLY}" == "true" ]]; then
-        scope="security services, Fing agent, Bridge, system hardening and disk encryption"
+        scope="security services, Fing agent, Bridge, local AI, Tor, network scan, image CVE scan, system hardening and disk encryption"
     fi
     now=$(date '+%Y-%m-%d %H:%M:%S')
     printf 'Death Star Pi audit (%s) - %s\n' "${scope}" "${now}"
@@ -2870,6 +3573,10 @@ main() {
     check_security_services
     check_fing
     check_bridge
+    check_local_ai
+    check_tor
+    check_netscan
+    check_image_scan
     check_system_hardening
     check_encryption
     if [[ "${SECURITY_ONLY}" != "true" ]]; then

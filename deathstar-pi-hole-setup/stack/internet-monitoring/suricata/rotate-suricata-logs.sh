@@ -2,21 +2,24 @@
 #===============================================================================
 # File: rotate-suricata-logs.sh
 # Project: Death Star Pi-hole Setup
-# Description: Rotates Suricata's logs inside its container and keeps seven
-#              gzipped days of each: eve.json, fast.log, suricata.log and
-#              stats.log. (stats.log is the one that reached 1.7 GB on the live
-#              Pi when nothing rotated it.) Run daily from cron: setup.sh and
-#              update.sh install a 04:30 job for it when you have none.
+# Description: Rotates Suricata's logs inside its container and keeps 28 gzipped
+#              archives of each (a week at four rotations a day): eve.json,
+#              fast.log, suricata.log and stats.log. (stats.log is the one that
+#              reached 1.7 GB on the live Pi when nothing rotated it.) Run every
+#              6 hours from cron: setup.sh and update.sh install a "30 */6 * * *"
+#              job for it when you have none. eve.json grows by about 1.6 GB a
+#              day on the live Pi, so it peaks near 400 MB between runs.
 #
-#              Per log: the file is renamed to <log>.<YYYYMMDD>; then Suricata
-#              is told to open fresh files ("suricatasc -c reopen-log-files");
-#              only then are the renamed files compressed, because Suricata
-#              keeps writing to the old file until it reopens. If Suricata
-#              does not confirm the reopen, the names are put back and nothing
-#              is compressed or deleted. A log that cannot be renamed is
-#              reported and the run exits non-zero; the others are rotated.
-#              Archives beyond the newest seven of each log are removed; only
-#              archives named <log>.<YYYYMMDD>*.gz are ever touched.
+#              Per log: the file is renamed to <log>.<YYYYMMDD> (later runs the
+#              same day: <log>.<YYYYMMDD-HHMMSS>); then Suricata is told to open
+#              fresh files ("suricatasc -c reopen-log-files"); only then are the
+#              renamed files compressed, because Suricata keeps writing to the
+#              old file until it reopens. If Suricata does not confirm the
+#              reopen, the names are put back and nothing is compressed or
+#              deleted. A log that cannot be renamed is reported and the run
+#              exits non-zero; the others are rotated. Archives beyond the newest
+#              28 of each log are removed; only archives named
+#              <log>.<YYYYMMDD>*.gz are ever touched.
 #
 #              Lives in <monitoring dir>/suricata/ (default
 #              ~/internet-monitoring/suricata/) and finds the Compose project in
@@ -24,7 +27,7 @@
 #                DS_MONITORING_DIR     Compose project directory
 #                DS_SURICATA_SERVICE   service name            (suricata)
 #                DS_SURICATA_LOGS      logs to rotate, by name (the four above)
-#                DS_SURICATA_KEEP      archives to keep per log (7)
+#                DS_SURICATA_KEEP      archives to keep per log (28)
 #
 # Target Environment:
 #   OS: Raspberry Pi OS aarch64 (Debian 13 "trixie")
@@ -43,7 +46,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${DS_MONITORING_DIR:-$(dirname "${SCRIPT_DIR}")}"
 SERVICE="${DS_SURICATA_SERVICE:-suricata}"
 LOGS="${DS_SURICATA_LOGS:-eve.json fast.log suricata.log stats.log}"
-KEEP="${DS_SURICATA_KEEP:-7}"
+KEEP="${DS_SURICATA_KEEP:-28}"
 
 if [[ ! -f "${PROJECT_DIR}/docker-compose.yml" ]]; then
     echo "rotate-suricata-logs: no docker-compose.yml in ${PROJECT_DIR} (set DS_MONITORING_DIR)" >&2
@@ -78,9 +81,14 @@ status=0
 for log in "$@"; do
     [ -s "$log" ] || continue
     suffix="$stamp"
-    if [ -e "$log.$suffix" ] || [ -e "$log.$suffix.gz" ]; then
-        suffix=$(date +%Y%m%d-%H%M%S)
-    fi
+    # The date-only name is the day's first, so it sorts as the oldest of that day: once any archive of
+    # today exists (the date-only one may already be pruned), the time goes into the name
+    for old in "$log.$stamp" "$log.$stamp.gz" "$log.$stamp"-*; do
+        if [ -e "$old" ]; then
+            suffix=$(date +%Y%m%d-%H%M%S)
+            break
+        fi
+    done
     if mv "$log" "$log.$suffix"; then
         moved="$moved $log.$suffix"
     else
@@ -115,8 +123,18 @@ for f in $moved; do
 done
 
 for log in "$@"; do
-    ls -1 "$log".[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*.gz 2>/dev/null | LC_ALL=C sort -r | tail -n +$((keep + 1)) |
-        while read -r old; do
+    # A name with only a date is the first rotation of its day, so it sorts before that day's timed ones
+    for f in "$log".[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*.gz; do
+        [ -e "$f" ] || continue
+        key=${f#"$log".}
+        key=${key%.gz}
+        case $key in
+            *-*) ;;
+            *) key=$key-000000 ;;
+        esac
+        printf '%s %s\n' "$key" "$f"
+    done | LC_ALL=C sort -r | tail -n +$((keep + 1)) |
+        while read -r _ old; do
             rm -f -- "$old"
         done
 done

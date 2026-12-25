@@ -14,8 +14,8 @@
 # • Shows exact issue counts and examples for each script
 # • ShellCheck is only looked for, never installed (that would need sudo): when it is
 #   missing, the three ShellCheck categories say so, are skipped and end as a warning
-# • The Python file in the script lists (lib/rich_helper.py) is compiled by python3, as
-#   "bash -n" is run on the shell scripts (a warning when python3 does not run)
+# • The Python files in the script lists (lib/rich_helper.py, bridge/ and gatekeeper/) are compiled by
+#   python3, as "bash -n" is run on the shell scripts (a warning when python3 does not run)
 #
 # 🚦 EXIT STATUS 🚦
 # 0   no check failed (warnings are listed in the report and do not fail the run)
@@ -39,8 +39,8 @@
 #   no floating :latest tag for a pinned image, the
 #   abandoned Unbound image only in the rollback and migration code, a CMD (never
 #   CMD-SHELL) Unbound healthcheck, log limits on every template service
-# • No private key, key file, token, personal email or real network address
-#   anywhere in the repository, and no script that writes a sudoers rule
+# • No private key, key file, token, Bridge local_config.json, personal email or real network
+#   address anywhere in the repository, and no script that writes a sudoers rule
 # • The unit tests in tests/ (every tests/*-tests.sh; --skip-tests leaves them out)
 # • config.json's file lists against the real deploy set, and a self-test of the
 #   drift logic in drift_check.sh
@@ -1464,12 +1464,16 @@ check_no_secret_files() {
             continue
         fi
         scanned=$((scanned + 1))
+        if [[ "${file}" == gatekeeper/token ]]; then
+            flagged+=" ${file}"
+            continue
+        fi
         case "${file##*/}" in
-            "fing_api_key" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
+            "fing_api_key" | "local_config.json" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
                 flagged+=" ${file}"
                 continue
                 ;;
-            ssh_host_* | id_rsa* | id_ed25519* | id_ecdsa* | tailscaled.state | authorized_keys | *passkey* | *credential*)
+            ssh_host_* | id_rsa* | id_ed25519* | id_ecdsa* | tailscaled.state | authorized_keys | *known_hosts* | *passkey* | *credential*)
                 flagged+=" ${file}"
                 continue
                 ;;
@@ -1479,7 +1483,9 @@ check_no_secret_files() {
             flagged+=" ${file}"
             continue
         fi
-        hit=$(grep -IE -e "${secret_re}" -- "${file}" | grep -Eiv -e "${placeholder_re}" || true)
+        # NOPASSWD: is a sudoers tag (bridge/app.py shows the rule for its reboot button), not a password,
+        # and an anchored regular expression (_ANNOUNCE_TOKEN_RE) is the shape of a token, not one
+        hit=$(sed -e 's/NOPASSWD://g' -e 's/_RE = re\.compile(r"\^\[[^"]*\$")//g' -- "${file}" | grep -IE -e "${secret_re}" | grep -Eiv -e "${placeholder_re}" || true)
         if [[ -n "${hit}" ]]; then
             flagged+=" ${file}"
         fi
@@ -1511,6 +1517,8 @@ ip_is_allowed() {
                 *) return 1 ;;
             esac
             ;;
+        # The tailnet range in the gatekeeper API's source check, not a machine's address
+        100.64.0.[0]) [[ "${file}" == gatekeeper/gatekeeper_api.py ]] ;;
         *) return 1 ;;
     esac
 }
@@ -1530,7 +1538,7 @@ check_no_personal_data() {
     local email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+'
     local ip_re='[0-9]+(\.[0-9]+){3,}'
     local tailnet_re='[.]ts[.]net|fd7a:115c:a1e[0]'
-    local file entry lineno match domain ip octet valid hits="" scanned=0
+    local file entry lineno match domain ip octet valid public_prefix hits="" scanned=0
     local -a octets=()
 
     while IFS= read -r -d '' file; do
@@ -1538,7 +1546,12 @@ check_no_personal_data() {
             continue
         fi
         scanned=$((scanned + 1))
-        if grep -qE -e "${tailnet_re}" -- "${file}"; then
+        # The gatekeeper API's source check names Tailscale's public IPv6 prefix
+        public_prefix=""
+        if [[ "${file}" == gatekeeper/gatekeeper_api.py ]]; then
+            public_prefix='s|"fd7a:115c:a1e[0]::/48"||g'
+        fi
+        if grep -qE -e "${tailnet_re}" < <(sed -e "${public_prefix}" -- "${file}" || true); then
             hits+=" ${file}(tailnet name)"
         fi
         while IFS= read -r entry; do

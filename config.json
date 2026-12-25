@@ -132,7 +132,20 @@
         "deathstar-pi-hole-setup/lib/stack_versions.sh",
         "deathstar-pi-hole-setup/lib/system_hardening.sh",
         "deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/entrypoint.sh",
-        "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh"
+        "deathstar-pi-hole-setup/stack/internet-monitoring/suricata/rotate-suricata-logs.sh",
+        "bridge/app.py",
+        "bridge/cast-volume.sh",
+        "bridge/cleanup.py",
+        "bridge/eye.py",
+        "bridge/eye_cleanup.py",
+        "bridge/gatekeeper_tab.py",
+        "bridge/image_monitor.py",
+        "bridge/model_idle.py",
+        "bridge/reactor.py",
+        "bridge/restart.sh",
+        "bridge/versions_tab.py",
+        "gatekeeper/gatekeeper_api.py",
+        "gatekeeper/unlock/unlock_server.py"
       ]
     }
   },

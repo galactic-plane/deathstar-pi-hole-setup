@@ -152,6 +152,18 @@ load_deathstar_config() {
     return 0
 }
 
+# The gatekeeper appliance (gatekeeper/ in the repository) is a second Pi with one job: setting up,
+# updating or removing the Death Star stack on it would break it. Either of its units marks it
+ds_refuse_on_gatekeeper() {
+    local unit
+    for unit in gatekeeper-api.service gatekeeper-unlock.service; do
+        if [[ -e "${DS_SYS_ROOT:-}/etc/systemd/system/${unit}" ]]; then
+            echo "Error: this is the gatekeeper appliance (${unit} is installed). This script is for the Death Star Pi only; nothing was changed." >&2
+            exit 1
+        fi
+    done
+}
+
 # Function to display loaded configuration (for debugging)
 show_deathstar_config() {
     echo "Death Star Pi Configuration:"

@@ -37,11 +37,11 @@ docs/
 |--------|---------|---------------|
 | `setup.sh` | Complete installation: Pi-hole, monitoring stack and security stack | [Pi Scripts](pi/README.md#setupsh) |
 | `status.sh` | System health and diagnostics, including the security stack | [Pi Scripts](pi/README.md#statussh) |
-| `pi-audit.sh` | Read-only audit of the security services, Fing agent, Bridge, system hardening and disk encryption (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
+| `pi-audit.sh` | Read-only audit of the security services, Fing agent, Bridge, optional local AI, Tor, netscan and image CVE scan, system hardening and disk encryption (used by `status.sh`) | [Pi Scripts](pi/README.md#pi-auditsh) |
 | `update.sh` | Update all installed services; brings an older install forward to the pinned images | [Pi Scripts](pi/README.md#updatesh) |
 | `remove.sh` | Plan-based removal; removing the monitoring stack removes the security services | [Pi Scripts](pi/README.md#removesh) |
 
-The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). How the twelve services in the version list are pinned from that one list (the Fing agent and the optional Shelly, AirGradient and Starlink exporters are not in it), and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening). An encrypted root set up by hand, and what the scripts check and protect there, is in [Encrypted Root and Remote Unlock](../README.md#encrypted-root-and-remote-unlock).
+The security services (Unbound, Suricata, ntopng, Alertmanager and ntfy) are described in [Pi Scripts: Security Stack](pi/README.md#security-stack). What runs next to the stack and is set up by hand (the Bridge, whose source is mostly in [`bridge/`](../bridge/README.md), the [gatekeeper appliance](pi/README.md#the-gatekeeper-appliance-gatekeeper), whose API and unlock page are in [`gatekeeper/`](../gatekeeper/README.md), the [image CVE monitoring](pi/README.md#image-cve-monitoring), the local AI, Tor and netscan) is in [Outside This Repo](pi/README.md#outside-this-repo-the-bridge-local-ai-tor-and-netscan). How the twelve services in the version list are pinned from that one list (the Fing agent and the optional Shelly, AirGradient and Starlink exporters are not in it), and how `update.sh` moves an older install forward without breaking DNS, is in [Pinned Images and the Migration](pi/README.md#pinned-images-and-the-migration). What the scripts harden on the Pi itself (journal, SSH, firewall, Suricata upkeep, image scan jobs, console login, Raspberry Pi Connect) is in [System Hardening](pi/README.md#system-hardening). An encrypted root set up by hand, and what the scripts check and protect there, is in [Encrypted Root and Remote Unlock](../README.md#encrypted-root-and-remote-unlock).
 
 ---
 
@@ -122,11 +122,11 @@ Each script documentation includes:
 
 | Environment | Scripts | Lines of Code | Documentation |
 |-------------|---------|---------------|---------------|
-| Host | 5 scripts | ~5,100 lines | [Detailed docs](host/README.md) |
-| Pi | 5 main + 10 lib | ~19,700 lines | [Detailed docs](pi/README.md) |
-| **Total** | **20 components** | **~24,800 lines** | |
+| Host | 5 scripts | ~5,200 lines | [Detailed docs](host/README.md) |
+| Pi | 5 main + 10 lib | ~20,900 lines | [Detailed docs](pi/README.md) |
+| **Total** | **20 components** | **~26,100 lines** | |
 
-Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The unit tests in `tests/` (twelve suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
+Counted with `wc -l` over the five host scripts, the Pi's five main scripts and the ten code files in `lib/` (`rich_helper.py` included, `config.json` and `pi.png` not), each row rounded to 100 and the total the sum of the two rows. The Bridge source in `bridge/`, the gatekeeper appliance's programs in `gatekeeper/` and the unit tests in `tests/` (sixteen suites, shared helpers and compose fixtures) are not counted: they are described in the [main README](../README.md#tests) and under [integrity-check.sh](host/README.md#integrity-checksh).
 
 ---
 

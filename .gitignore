@@ -91,3 +91,54 @@ etc-dnsmasq.d/
 
 # Vader/Copilot communication folder (local only)
 vader/
+
+# Death Star Bridge (bridge/): only the reviewed source is tracked. Everything else in the Pi's
+# ~/network-dashboard stays on the Pi: passkey and session files, the backdoor token, CA and server
+# keys and certificates, API keys and passwords, caches, activity state, logs, MP3s, the model
+# assets (eye-assets/) and .bak files
+bridge/*
+!bridge/README.md
+!bridge/app.py
+!bridge/cast-volume.sh
+!bridge/cleanup.py
+!bridge/eye.py
+!bridge/eye_cleanup.py
+!bridge/gatekeeper_tab.py
+!bridge/image_monitor.py
+!bridge/index.html
+!bridge/local_config.example.json
+!bridge/model_idle.py
+!bridge/reactor.py
+!bridge/restart.sh
+!bridge/versions_tab.py
+# The real local config holds the owner's LAN addresses, Cast device UUID and the gatekeeper API's URL and
+# token: never commit it
+bridge/local_config.json
+
+# Gatekeeper appliance API (gatekeeper/): only the reviewed source is tracked. Its token file, and anything
+# else copied from the appliance, never is
+gatekeeper/*
+!gatekeeper/README.md
+!gatekeeper/gatekeeper_api.py
+!gatekeeper/gatekeeper-api.service
+
+# Gatekeeper unlock page (gatekeeper/unlock/): the reviewed source and the placeholder example only. The TLS
+# certificate and key, the SSH unlock key, the pinned initramfs host key and local_config.json (the machine
+# addresses) stay on the appliance
+!gatekeeper/unlock/
+gatekeeper/unlock/*
+!gatekeeper/unlock/gatekeeper-unlock.service
+!gatekeeper/unlock/index.html
+!gatekeeper/unlock/local_config.example.json
+!gatekeeper/unlock/three.min.js
+!gatekeeper/unlock/unlock_server.py
+gatekeeper/unlock/*.pem
+gatekeeper/unlock/*.key
+gatekeeper/unlock/id_ed25519*
+gatekeeper/unlock/*known_hosts*
+gatekeeper/unlock/local_config.json
+
+# Image monitoring state (bridge/image_monitor.py): generated on the Pi, never committed
+local_images_manifest.json
+image_scan_summary.json
+image-scan/

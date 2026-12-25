@@ -25,6 +25,7 @@
 # The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+ds_refuse_on_gatekeeper
 load_deathstar_config || exit 1
 
 # The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches
@@ -664,13 +665,12 @@ cleanup_docker() {
     # are kept - including the locally built ntopng image. That image is in no
     # registry, so it cannot be pulled back, but it can be rebuilt from its
     # Dockerfile (docker compose build ntopng in ~/internet-monitoring, which
-    # the monitoring update above does on every run). The image a rollback of
-    # Unbound needs is kept as well (ds_prune_unused_images): the one the last
-    # checked move replaced - the retired image, or a floating klutchell tag
-    # - and any other retired Unbound image. With DNS down the Pi could not pull it
-    # again. (docker system prune would also delete any
-    # stopped containers and unused networks, including ones you stopped on
-    # purpose.)
+    # the monitoring update above does on every run). The rollback images are
+    # kept as well (ds_prune_unused_images): the one the last checked Unbound
+    # move replaced, any other retired Unbound image (with DNS down the Pi could
+    # not pull it again) and any image tagged rollback. (docker system prune
+    # would also delete any stopped containers and unused networks, including
+    # ones you stopped on purpose.)
     if ds_prune_unused_images; then
         print_success "✅ Cleaned up unused Docker images"
     else

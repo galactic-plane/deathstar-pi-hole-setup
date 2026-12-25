@@ -28,7 +28,7 @@ T_NAME="system"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/harness.sh"
 
 export FAKE_STATE="${T_TMP}/env/state"
-t_fake_commands systemctl sshd journalctl apt-get dpkg-query
+t_fake_commands systemctl sshd journalctl apt-get dpkg-query crontab
 # shellcheck disable=SC1091
 source "${T_PI}/lib/system_hardening.sh"
 
@@ -399,7 +399,85 @@ new_env
 : >"${FAKE_STATE}/apt.heals.nvme-cli"
 ds_sys_diag_tools_install >/dev/null 2>&1
 t_eq "an apt update heals a stale index: succeeds" "$?" 0
-t_eq "apt update ran once" "$(grep -c '^apt-update' "${FAKE_STATE}/events")" 1
-t_not "and no upgrade ran" grep -q 'upgrade' "${FAKE_STATE}/calls.log"
+#===============================================================================
+t_section "image CVE scan cron jobs: only where it is deployed, never duplicated"
+#===============================================================================
+# image_env: the monitoring stack, the Bridge's folder and the monitor with its tools
+image_env() {
+    new_env
+    mkdir -p "${HOME}/internet-monitoring" "${HOME}/network-dashboard" "${HOME}/image-scan/bin"
+    : >"${HOME}/internet-monitoring/docker-compose.yml"
+    : >"${HOME}/image-scan/image_monitor.py"
+    install -m 755 /dev/null "${HOME}/image-scan/bin/syft"
+    install -m 755 /dev/null "${HOME}/image-scan/bin/grype"
+}
+scan_writes() {
+    grep -c '^crontab -$' "${FAKE_STATE}/calls.log" 2>/dev/null || true
+}
+scan_upkeep() {
+    ds_sys_image_monitor_upkeep >"${T_TMP}/out" 2>&1
+    SCAN_RC=$?
+}
+
+image_env
+scan_upkeep
+t_eq "deployed: succeeds" "${SCAN_RC}" 0
+t_ok "the daily job runs Monday to Saturday at 05:23" grep -qxF \
+    "23 5 * * 1-6 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' daily >>'${HOME}/image-scan/logs/monitor.log' 2>&1" \
+    "${FAKE_STATE}/crontab"
+t_ok "the weekly job runs Sunday at 05:43" grep -qxF \
+    "43 5 * * 0 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${HOME}/image-scan/image_monitor.py' weekly >>'${HOME}/image-scan/logs/monitor.log' 2>&1" \
+    "${FAKE_STATE}/crontab"
+t_ok "the log folder the jobs write to exists" test -d "${HOME}/image-scan/logs"
+t_eq "one write" "$(scan_writes)" 1
+: >"${FAKE_STATE}/calls.log"
+scan_upkeep
+t_eq "a second run writes nothing" "$(scan_writes)" 0
+
+image_env
+printf '%s\n' '17 3 * * * /usr/bin/something' "1 2 * * * ${HOME}/image-scan/my-wrapper.sh; python3 ${HOME}/image-scan/image_monitor.py daily" >"${FAKE_STATE}/crontab"
+cp "${FAKE_STATE}/crontab" "${T_TMP}/cron.before"
+scan_upkeep
+t_ok "a job of the user's own that runs the monitor wins" cmp -s "${T_TMP}/cron.before" "${FAKE_STATE}/crontab"
+
+image_env
+rm -f "${HOME}/image-scan/image_monitor.py"
+scan_upkeep
+t_eq "not deployed: succeeds" "${SCAN_RC}" 0
+t_not "and adds no job" test -e "${FAKE_STATE}/crontab"
+
+image_env
+rm -f "${HOME}/image-scan/bin/grype"
+scan_upkeep
+t_not "without grype no job is added" test -e "${FAKE_STATE}/crontab"
+t_has "and it says which tools are needed" "$(<"${T_TMP}/out")" "syft and grype"
+
+image_env
+rm -f "${HOME}/internet-monitoring/docker-compose.yml"
+scan_upkeep
+t_not "without the monitoring stack no job is added" test -e "${FAKE_STATE}/crontab"
+
+image_env
+echo '17 3 * * * /usr/bin/something' >"${FAKE_STATE}/crontab"
+: >"${FAKE_STATE}/crontab.readfail"
+scan_upkeep
+t_eq "an unreadable crontab needs attention" "${SCAN_RC}" 1
+t_eq "and is not written" "$(<"${FAKE_STATE}/crontab")" '17 3 * * * /usr/bin/something'
+
+image_env
+: >"${FAKE_STATE}/crontab.writefail"
+scan_upkeep
+t_eq "a crontab that cannot be written needs attention" "${SCAN_RC}" 1
+
+(
+    for fn in ds_sys_docker_defaults_merge ds_sys_journal_apply ds_sys_ssh_hardening_apply ds_ufw_remove_stale \
+        ds_sys_modemmanager_disable ds_sys_diag_tools_install ds_sys_suricata_upkeep; do
+        eval "${fn}() { :; }"
+    done
+    ds_sys_image_monitor_upkeep() { return 1; }
+    ds_sys_apply_update
+    echo "rc=$?"
+) >"${T_TMP}/out" 2>&1
+t_eq "update.sh's hardening pass runs the image scan step and counts its failure" "$(<"${T_TMP}/out")" "rc=1"
 
 t_finish

@@ -1,0 +1,10 @@
+{
+  "pi_lan_ip": "<pi-lan-ip>",
+  "lan_network": "<lan-network-cidr>",
+  "ignored_device_ips": [],
+  "dns_check_server": "<dns-check-server-ip>",
+  "lan_ip_fallback": "<lan-ip-fallback>",
+  "office_cast_uuid": "<office-cast-uuid>",
+  "gatekeeper_url": "<gatekeeper-api-url>",
+  "gatekeeper_token": "<gatekeeper-api-token>"
+}
