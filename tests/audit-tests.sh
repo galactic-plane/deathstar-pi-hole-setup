@@ -1520,6 +1520,34 @@ t_has "an unreadable passkey store fails" "$(<"${T_TMP}/store")" "[FAIL] The Bri
 t_lacks "and is not passed" "$(<"${T_TMP}/store")" "[PASS] The Bridge has a passkey enrolled"
 
 #===============================================================================
+t_section "the Bridge's Gatekeeper tab"
+#===============================================================================
+gatekeeper_bridge() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    put "${BRIDGE_DIR}/index.html" '<button data-tab="gatekeeper">G</button>'
+    put "${BRIDGE_DIR}/gatekeeper_tab.py" "# tab"
+}
+
+gatekeeper_bridge
+run check_bridge_gatekeeper
+t_has "the tab and its module pass" "${OUT}" "[PASS] The Bridge has the Gatekeeper tab (gatekeeper_tab.py)"
+t_has "and the appliance is not claimed" "${OUT}" "[INFO] The gatekeeper appliance is a separate machine: this audit does not check it"
+counts "the Gatekeeper tab" 1 0 0
+
+reset
+put "${BRIDGE_DIR}/index.html" "<button data-tab=\"eye\">E</button>"
+run check_bridge_gatekeeper
+t_has "a Bridge without the tab is only noted" "${OUT}" "[INFO] The Bridge's Gatekeeper tab not found"
+t_lacks "with nothing about an appliance" "${OUT}" "appliance"
+counts "a Bridge without the Gatekeeper tab" 0 0 0
+
+gatekeeper_bridge
+rm -f "${BRIDGE_DIR}/gatekeeper_tab.py"
+run check_bridge_gatekeeper
+t_has "the tab without its module warns" "${OUT}" "[WARN] The Bridge's page has the Gatekeeper tab, but gatekeeper_tab.py is missing"
+
+#===============================================================================
 t_section "gravity and rule ages are compared to the second: exactly the limit passes, over it warns"
 #===============================================================================
 NOW_HELD=1800000000

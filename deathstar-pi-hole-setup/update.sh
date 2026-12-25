@@ -25,6 +25,7 @@
 # The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+ds_refuse_on_gatekeeper
 load_deathstar_config || exit 1
 
 # The Rich installer utility. It installs packages, so main calls it only once the unlock guard watches

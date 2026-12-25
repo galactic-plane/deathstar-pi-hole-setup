@@ -379,11 +379,13 @@ get_validation_files() {
                 echo "bridge/cleanup.py"
                 echo "bridge/eye.py"
                 echo "bridge/eye_cleanup.py"
+                echo "bridge/gatekeeper_tab.py"
                 echo "bridge/image_monitor.py"
                 echo "bridge/model_idle.py"
                 echo "bridge/reactor.py"
                 echo "bridge/restart.sh"
                 echo "bridge/versions_tab.py"
+                echo "gatekeeper/gatekeeper_api.py"
                 ;;
             "required_files")
                 echo "LICENSE"

@@ -96,6 +96,8 @@ if [[ -f "${SCRIPT_DIR}/lib/config_loader.sh" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/lib/config_loader.sh"
 fi
+# Before anything is changed (--reset included); without config_loader.sh this fails and setup stops
+ds_refuse_on_gatekeeper
 
 # Load stack hardening helpers (passwords in .env files, Pi-hole settings,
 # playbook lock). Required: setup cannot store passwords safely without it.

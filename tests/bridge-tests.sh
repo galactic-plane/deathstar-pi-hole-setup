@@ -15,7 +15,13 @@
 #              Reactor, and a label-less ntopng is read without being started; both
 #              model calls ask for two threads; the server gives each announcement
 #              its own file and a client stalled in the TLS handshake blocks no
-#              other (Cleanup has its own suite, cleanup-tests.sh).
+#              other (Cleanup has its own suite, cleanup-tests.sh). Since
+#              2026-12-25: Fing's "current" filled in from the manifest goes
+#              unknown with it, Reactor says unknown instead of all-clear,
+#              throttled means now, the Cast tab connects to nothing until a
+#              control, speedtest values outlast their hourly scrape and the tab
+#              bar keeps its icons (Gatekeeper has its own suite,
+#              gatekeeper-tests.sh).
 #
 #              The Bridge's Python files are copied to a scratch directory, with
 #              HOME there too. GitHub, Ollama, Docker and the Cast device are
@@ -46,18 +52,23 @@ mkdir -p "${T_TMP}/bridge" "${T_TMP}/home"
 cp "${T_ROOT}"/bridge/*.py "${T_TMP}/bridge/"
 
 # The Python part prints "name<TAB>got<TAB>want" lines, checked below
-HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_TMP}/bridge" >"${T_TMP}/results" <<'PY'
+HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_TMP}/bridge" "${T_ROOT}" >"${T_TMP}/results" <<'PY'
+import html
 import http.client
 import io
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
 import threading
 import time
+import types
+import uuid as uuidlib
 
 here = pathlib.Path(sys.argv[1]).resolve()
+root = pathlib.Path(sys.argv[2])
 sys.path.insert(0, str(here))
 
 
@@ -591,6 +602,215 @@ for image_id, copy_status, want in (("sha256:n", 0, ("drift", 10)), ("sha256:m",
     check("nothing is started and the temporary container goes (copy %d)" % copy_status,
           asked_of_docker, ["create", "cp", "rm"])
 subprocess.run = refuse
+
+
+# What a missing feature raises is a result too, so one gap does not hide the checks after it
+def attempt(name, fn, want):
+    try:
+        got = fn()
+    except Exception as e:
+        got = "raised %s" % type(e).__name__
+    check(name, got, want)
+
+
+# B-021: Fing's identity proof covers a "current" the Versions check proved itself, not one filled in from
+# the manifest because Docker Hub gave no answer
+def from_manifest(change, row_at_check={"state": "error"}):
+    cached = json.loads(json.dumps(overlaid(HOUR, {"state": "current"}, row_at_check, entry=fing_manifest,
+                                            extra=identified)))
+    report = change(json.loads(v.MANIFEST_FILE.read_text()))
+    if report is None:
+        v.MANIFEST_FILE.unlink()
+    else:
+        v.MANIFEST_FILE.write_text(report if isinstance(report, str) else json.dumps(report))
+    data = v._overlay_monitoring(cached)
+    return row_state(data), any(i["kind"] == "upstream-unknown" for i in data["security_updates"])
+
+
+for label, change in (("49 h old", aged), ("marked", failed), ("gone", lambda r: None),
+                      ("an empty file", lambda r: ""), ("an empty object", lambda r: "{}"),
+                      ("old with no entries", lambda r: aged(dict(r, entries=[])))):
+    attempt("Fing current from the manifest, manifest %s: unknown" % label,
+            lambda: from_manifest(change), ("unknown", True))
+attempt("Fing current from a fresh manifest still reads current",
+        lambda: from_manifest(lambda r: r), ("current", False))
+attempt("Fing current proven by the Versions check stands through an empty manifest",
+        lambda: from_manifest(lambda r: "{}", {"state": "current"}), ("current", False))
+
+
+def reactor_fing_versions():
+    v.CACHE_FILE.write_text(json.dumps(overlaid(HOUR, {"state": "current"}, {"state": "error"},
+                                                entry=fing_manifest, extra=identified)))
+    v.MANIFEST_FILE.write_text(json.dumps(aged(json.loads(v.MANIFEST_FILE.read_text()))))
+    v._STATE["data"] = None
+    return reactor._cmd_versions({}).split()[-1]
+
+
+attempt("Reactor /versions says unknown for Fing once that manifest is stale", reactor_fing_versions, "unknown")
+
+
+# Reactor /security: an unknown is said as unknown, next to any high item, and only neither is all-clear
+def security_answer(manifest_age, update):
+    row = {"name": "Pi-hole", "container": "pihole", "image": "pihole/pihole:latest", "update": update}
+    v.CACHE_FILE.write_text(json.dumps({"checked_at": time.time(), "apt": {}, "containers": [row]}))
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - manifest_age, "entries": []}))
+    v._STATE["data"] = None
+    lines = reactor._cmd_security({}).splitlines()
+    return ("No high-priority security updates waiting." in lines, "not an all-clear" in lines[0],
+            any(line.startswith("SECURITY ") for line in lines), any(line.startswith("UNKNOWN ") for line in lines))
+
+
+high_item = {"state": "update", "priority": "high", "tag": "1", "latest": "2"}
+# (all-clear, says not an all-clear, lists SECURITY, lists UNKNOWN)
+for label, age, update, want in (
+        ("a stale manifest and nothing high", 49 * HOUR, {"state": "current"}, (False, True, False, True)),
+        ("a stale manifest and a high item", 49 * HOUR, high_item, (False, False, True, True)),
+        ("a fresh manifest and nothing high", HOUR, {"state": "current"}, (True, False, False, False)),
+        ("a fresh manifest and a high item", HOUR, high_item, (False, False, True, False))):
+    attempt("Reactor /security with %s" % label, lambda: security_answer(age, update), want)
+
+
+# B-023: "Throttled now" is the live bits (0-3) only; the since-boot history bits (16-19) do not count
+def core_throttled(raw):
+    real = app.run
+    app.run = lambda cmd, timeout=8: "throttled=%s" % raw if raw else ""
+    try:
+        app._VITALS_CACHE.update(at=0, data=None)
+        return app.core_vitals()["throttled"]
+    finally:
+        app.run = real
+
+
+for raw, want in (("0x0", False), ("0xe0000", False), ("0xf0000", False), ("0x1", True), ("0x2", True),
+                  ("0x4", True), ("0x8", True), ("0xe0004", True), ("", None), ("zz", None)):
+    attempt("core throttled for get_throttled %r" % raw, lambda: core_throttled(raw), want)
+
+server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def call(path, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+    conn.request("POST" if body else "GET", path, body=json.dumps(body) if body else None,
+                 headers={"Content-Type": "application/json"} if body else {})
+    return json.loads(conn.getresponse().read())
+
+
+attempt("/api/stats carries the core vitals", lambda: sorted(call("/api/stats")["vitals"]),
+        ["cpu_mhz", "cpus", "throttled"])
+page = (root / "bridge" / "index.html").read_text()
+vital_ids = ["vit-mem", "vit-diskfree", "vit-cpu", "vit-throttled", "uptime"]
+attempt("the Overview has the Gatekeeper tab's vitals rows and fills each",
+        lambda: ([i for i in vital_ids if 'id="%s"' % i in page and '$("%s").textContent' % i in page],
+                 "<span>Throttled now</span>" in page),
+        (vital_ids, True))
+
+# B-024: opening the Cast tab, polling it and selecting a device never open a Cast connection (which makes a
+# speaker chime); the first control does
+cast_connections = []
+speaker = types.SimpleNamespace(uuid=uuidlib.UUID(int=1), friendly_name="Office speaker", model_name="speaker",
+                                host="127.0.0.2", manufacturer="maker")
+
+
+class FakeCast:
+    cast_info = speaker
+    status = None
+    socket_client = types.SimpleNamespace(is_connected=True)
+    media_controller = types.SimpleNamespace(status=None, update_status=lambda: None)
+
+    def wait(self, timeout=None):
+        pass
+
+    def disconnect(self):
+        pass
+
+    def set_volume(self, level):
+        pass
+
+
+def connect(*args, **kwargs):
+    cast_connections.append("connect")
+    return FakeCast()
+
+
+app.pychromecast = types.SimpleNamespace(
+    get_chromecast_from_host=connect, get_chromecasts=lambda: ([connect()], object()),
+    discovery=types.SimpleNamespace(discover_chromecasts=lambda: ([speaker], object()),
+                                    stop_discovery=lambda browser: None))
+app.CAST_AVAILABLE = True
+app.CAST_STATE.update(devices=[], devices_updated=0, selected=None, status=None)
+app._CAST_CONN.update(cc=None, uuid=None, last_used=0)
+
+
+def open_cast_tab():
+    devices = call("/api/cast/devices")["devices"]
+    call("/api/cast/status")
+    call("/api/cast", {"action": "select", "uuid": str(speaker.uuid)})
+    status = call("/api/cast/status")
+    return ([d["name"] for d in devices], cast_connections, status.get("connected"), status.get("status"))
+
+
+attempt("opening the Cast tab and selecting a device connect to nothing", open_cast_tab,
+        (["Office speaker"], [], False, None))
+
+
+def first_control():
+    cast_connections.clear()
+    ok = call("/api/cast", {"action": "volume", "level": 30})["ok"]
+    return ok, call("/api/cast/status").get("connected"), cast_connections
+
+
+attempt("the first control connects once and the status then reads it", first_control,
+        (True, True, ["connect"]))
+server.shutdown()
+
+
+# Speedtest runs hourly and Prometheus drops an instant series 5 minutes after its last sample, so the
+# Overview reads the last value in a window
+def speedtest_after(age):
+    scraped = round(time.time() - age)
+
+    def prometheus(expr):
+        if "speedtest_" not in expr:
+            return []
+        window = re.match(r"last_over_time\(.*\[(\d+)h", expr)
+        if age > (int(window.group(1)) * HOUR if window else 300):
+            return []
+        value = scraped if "timestamp(" in expr else 936.5
+        return [{"metric": {}, "value": [time.time(), str(value)]}]
+
+    app.prom_query = prometheus
+    app.firing_alerts = app.docker_status = app.tailnet = app.fing_agent_status = lambda: []
+    app.fing_devices = lambda: {}
+    app.refresh()
+    data = app.CACHE["data"]
+    return (data.get("dl_bps"), data.get("ul_bps"), data.get("ping_ms"),
+            data.get("speedtest_at") == scraped)
+
+
+attempt("speedtest values and their run time stay between the hourly runs",
+        lambda: speedtest_after(50 * 60), (936.5, 936.5, 936.5, True))
+attempt("a speedtest value older than the window is not shown", lambda: speedtest_after(3 * HOUR),
+        (None, None, None, False))
+
+# The page: nine tabs that fit their counts, the footer's HTTPS address and the Cast placeholder
+TABS = ["overview", "fing", "cast", "traffic", "security", "versions", "gatekeeper", "reactor", "eye"]
+attempt("nine tabs, each with its panel, an icon and a label of its own",
+        lambda: [tab for tab, inner in re.findall(r'<button class="tab-btn[^>]*data-tab="(\w+)".*?>(.*?)</button>', page)
+                 if 'id="tab-%s"' % tab in page and inner.startswith("<svg") and '<span class="tab-label">' in inner],
+        TABS)
+attempt("no tab count replaces the button's text, which would erase its icon",
+        lambda: [name for name in re.findall(r"\n(?:async )?function (\w+)", page)
+                 for body in [page.split("function %s" % name, 1)[1].split("\n}", 1)[0]]
+                 if re.search(r'\$\("[\w-]+-tab-btn"\)\.textContent\s*=', body)
+                 or ('-tab-btn")' in body and re.search(r"\bbtn\.textContent\s*=", body))], [])
+attempt("the footer names the HTTPS address",
+        lambda: [port in re.search(r'<span class="note">.*?</span>', page).group() for port in (":8443", ":8080")],
+        [True, False])
+attempt("the empty Cast artwork is a music note screen readers skip",
+        lambda: [(("aria-hidden=\"true\"" in a), html.unescape(t))
+                 for a, t in re.findall(r'<div class="np-art-missing"([^>]*)>([^<]*)</div>', page)],
+        [(True, "\u266a")])
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0

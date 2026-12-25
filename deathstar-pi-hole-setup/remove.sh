@@ -59,6 +59,7 @@ REMOVE_ALL=false
 # The shared configuration comes first: without it every DS_* path and port is empty, so nothing may run
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config_loader.sh" || exit 1
+ds_refuse_on_gatekeeper
 load_deathstar_config || exit 1
 
 # Source the Rich installer utility first to ensure enhanced terminal output

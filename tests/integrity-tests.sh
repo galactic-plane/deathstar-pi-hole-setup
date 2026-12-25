@@ -416,6 +416,41 @@ listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | g
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)
 t_eq "config.json lists every Bridge script" "${listed}" "${bridge_files}"
 t_eq "the fallback without jq lists the same" "${fallback}" "${listed}"
+gatekeeper_files=$(cd "${T_ROOT}" && find gatekeeper -maxdepth 1 -name '*.py' | LC_ALL=C sort)
+listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^gatekeeper/' | LC_ALL=C sort)
+fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^gatekeeper/' | LC_ALL=C sort)
+t_eq "config.json lists every gatekeeper script" "${listed}" "${gatekeeper_files}"
+t_eq "and so does the fallback" "${fallback}" "${listed}"
+
+#-------------------------------------------------------------------------------
+t_section "The gatekeeper API's source check may name the tailnet ranges; its token is never committed"
+#-------------------------------------------------------------------------------
+# Built here, so that no real-looking tailnet address is written into the repository
+ranges="(\"100.$((64)).0.0/10\", \"fd7a:115c:a1e$((0))::/48\")"
+mkdir -p "${T_TMP}/gatekeeper-scan/gatekeeper"
+IN_DIR="${T_TMP}/gatekeeper-scan"
+printf 'ALLOWED = %s\n' "${ranges}" >"${IN_DIR}/gatekeeper/gatekeeper_api.py"
+in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the two ranges in the API's source check pass" "${IN_OUT}" "FAILS=0"
+for address in "100.$((64)).0.7" "\"fd7a:115c:a1e$((0))::7\""; do
+    printf 'ALLOWED = %s\nHOME = %s\n' "${ranges}" "${address}" >"${IN_DIR}/gatekeeper/gatekeeper_api.py"
+    in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+    t_has "a tailnet address there still fails (${address})" "${IN_OUT}" "FAILS=1"
+done
+rm "${IN_DIR}/gatekeeper/gatekeeper_api.py"
+printf 'ALLOWED = %s\n' "${ranges}" >"${IN_DIR}/notes.py"
+in_script 'check_no_personal_data; echo "FAILS=${FAILED_CHECKS}"'
+t_has "the same ranges anywhere else fail" "${IN_OUT}" "FAILS=1"
+printf '0123456789\n' >"${IN_DIR}/gatekeeper/token"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "a token file among the files git would add fails" "${IN_OUT}" "gatekeeper/token"
+IN_DIR="${T_TMP}"
+if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    t_ok "gatekeeper/token is ignored" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/token
+    t_not "the API itself is tracked" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/gatekeeper_api.py
+else
+    t_skip "the gatekeeper ignore rules" "not a git checkout"
+fi
 
 #-------------------------------------------------------------------------------
 t_section "The README's pinned-image table follows the version list"

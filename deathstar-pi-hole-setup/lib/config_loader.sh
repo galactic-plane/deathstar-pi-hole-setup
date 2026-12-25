@@ -152,6 +152,15 @@ load_deathstar_config() {
     return 0
 }
 
+# The gatekeeper appliance (gatekeeper/ in the repository) is a second Pi with one job: setting up,
+# updating or removing the Death Star stack on it would break it. Its API unit marks it
+ds_refuse_on_gatekeeper() {
+    if [[ -e "${DS_SYS_ROOT:-}/etc/systemd/system/gatekeeper-api.service" ]]; then
+        echo "Error: this is the gatekeeper appliance (gatekeeper-api.service is installed). This script is for the Death Star Pi only; nothing was changed." >&2
+        exit 1
+    fi
+}
+
 # Function to display loaded configuration (for debugging)
 show_deathstar_config() {
     echo "Death Star Pi Configuration:"

@@ -138,11 +138,13 @@
         "bridge/cleanup.py",
         "bridge/eye.py",
         "bridge/eye_cleanup.py",
+        "bridge/gatekeeper_tab.py",
         "bridge/image_monitor.py",
         "bridge/model_idle.py",
         "bridge/reactor.py",
         "bridge/restart.sh",
-        "bridge/versions_tab.py"
+        "bridge/versions_tab.py",
+        "gatekeeper/gatekeeper_api.py"
       ]
     }
   },

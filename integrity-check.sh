@@ -14,7 +14,7 @@
 # • Shows exact issue counts and examples for each script
 # • ShellCheck is only looked for, never installed (that would need sudo): when it is
 #   missing, the three ShellCheck categories say so, are skipped and end as a warning
-# • The Python files in the script lists (lib/rich_helper.py and bridge/) are compiled by
+# • The Python files in the script lists (lib/rich_helper.py, bridge/ and gatekeeper/) are compiled by
 #   python3, as "bash -n" is run on the shell scripts (a warning when python3 does not run)
 #
 # 🚦 EXIT STATUS 🚦
@@ -1464,6 +1464,10 @@ check_no_secret_files() {
             continue
         fi
         scanned=$((scanned + 1))
+        if [[ "${file}" == gatekeeper/token ]]; then
+            flagged+=" ${file}"
+            continue
+        fi
         case "${file##*/}" in
             "fing_api_key" | "local_config.json" | *.key | *.pem | *.p12 | *.pfx | *.crt | *.csr | *.rdb | *.pcap | *.db | *.sqlite* | .env | *.env)
                 flagged+=" ${file}"
@@ -1513,6 +1517,8 @@ ip_is_allowed() {
                 *) return 1 ;;
             esac
             ;;
+        # The tailnet range in the gatekeeper API's source check, not a machine's address
+        100.64.0.[0]) [[ "${file}" == gatekeeper/gatekeeper_api.py ]] ;;
         *) return 1 ;;
     esac
 }
@@ -1532,7 +1538,7 @@ check_no_personal_data() {
     local email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+'
     local ip_re='[0-9]+(\.[0-9]+){3,}'
     local tailnet_re='[.]ts[.]net|fd7a:115c:a1e[0]'
-    local file entry lineno match domain ip octet valid hits="" scanned=0
+    local file entry lineno match domain ip octet valid public_prefix hits="" scanned=0
     local -a octets=()
 
     while IFS= read -r -d '' file; do
@@ -1540,7 +1546,12 @@ check_no_personal_data() {
             continue
         fi
         scanned=$((scanned + 1))
-        if grep -qE -e "${tailnet_re}" -- "${file}"; then
+        # The gatekeeper API's source check names Tailscale's public IPv6 prefix
+        public_prefix=""
+        if [[ "${file}" == gatekeeper/gatekeeper_api.py ]]; then
+            public_prefix='s|"fd7a:115c:a1e[0]::/48"||g'
+        fi
+        if grep -qE -e "${tailnet_re}" < <(sed -e "${public_prefix}" -- "${file}" || true); then
             hits+=" ${file}(tailnet name)"
         fi
         while IFS= read -r entry; do

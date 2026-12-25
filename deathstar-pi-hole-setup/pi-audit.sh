@@ -1976,6 +1976,19 @@ check_bridge_login() {
 }
 
 #===============================================================================
+# Gatekeeper tab
+#===============================================================================
+# The tab shows a second Pi (the unlock appliance, gatekeeper/ in the repository) through that Pi's
+# read-only API. Only the tab and its module are checked, on disk: /api/gatekeeper is never requested and
+# local_config.json (which holds the API token) is never read
+check_bridge_gatekeeper() {
+    check_bridge_tab "Gatekeeper" gatekeeper gatekeeper_tab.py
+    if [[ -f "${BRIDGE_DIR}/gatekeeper_tab.py" ]]; then
+        note "The gatekeeper appliance is a separate machine: this audit does not check it"
+    fi
+}
+
+#===============================================================================
 # Cleanup (the Overview tab)
 #===============================================================================
 # Read from disk only. /api/cleanup is never requested: localhost is trusted by the Bridge,
@@ -2109,6 +2122,7 @@ check_bridge() {
     fi
 
     check_bridge_cleanup
+    check_bridge_gatekeeper
 
     if have ufw && have sudo; then
         ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
