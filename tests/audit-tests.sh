@@ -1749,6 +1749,30 @@ else
     t_lacks "its kept clean result is not an all-clear" "${OUT}" "[PASS] No fixable critical"
     t_has "the manifest written by that run still passes" "${OUT}" "[PASS] The local-images manifest reports no upstream drift"
 
+    # A scan counts only for the image_id it scanned: the manifest names the image there is now
+    keyed() {
+        printf '{"key":"running|pihole","name":"pihole","role":"running","image_id":"%s",%s}' "$1" "$2"
+    }
+    now_image=$(keyed sha256:b '"upstream":{"state":"current"},"warnings":[]')
+    MISMATCH="[WARN] pihole: the image changed since the last scan - its CVE state is unknown until a rescan, not all-clear"
+    scan_pi
+    write_manifest "${now_image}" '[]'
+    write_summary 3600 "$(keyed sha256:a '"fixable_critical":3,"fixable_high":4,"kev":1')"
+    image_scan
+    t_has "an image changed since the scan is unknown" "${OUT}" "${MISMATCH}"
+    t_lacks "the old image's findings are not its own" "${OUT}" "3 fixable critical"
+    write_summary 3600 "$(keyed sha256:a '"fixable_critical":0,"fixable_high":0,"kev":0')"
+    image_scan
+    t_has "and so after a clean scan of the image before" "${OUT}" "${MISMATCH}"
+    t_lacks "which is no all-clear" "${OUT}" "[PASS] No fixable critical"
+    write_summary 3600 '{"key":"running|pihole","name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    image_scan
+    t_has "a scan without an image_id proves nothing" "${OUT}" "${MISMATCH}"
+    write_summary 3600 "$(keyed sha256:b '"fixable_critical":0,"fixable_high":0,"kev":0')"
+    image_scan
+    t_has "the scanned image itself passes" "${OUT}" "[PASS] No fixable critical"
+    t_lacks "with no mismatch" "${OUT}" "the image changed since the last scan"
+
     scan_pi
     state crontab "23 5 * * 1-6 /usr/bin/python3 ${IMAGE_SCAN_DIR}/image_monitor.py daily"
     image_scan

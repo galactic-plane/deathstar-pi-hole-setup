@@ -20,7 +20,11 @@
 #              unknown with it, Reactor says unknown instead of all-clear,
 #              throttled means now, the Cast tab connects to nothing until a
 #              control, speedtest values outlast their hourly scrape and the tab
-#              bar keeps its icons (Gatekeeper has its own suite,
+#              bar keeps its icons; a failed registry check is unknown on every
+#              surface, a manifest without the running container keeps no
+#              "current", and a CVE scan counts only for the image_id it scanned,
+#              so rows, Security and the Versions header go unknown together
+#              (the page is run with node; Gatekeeper has its own suite,
 #              gatekeeper-tests.sh).
 #
 #              The Bridge's Python files are copied to a scratch directory, with
@@ -65,6 +69,7 @@ import tarfile
 import threading
 import time
 import types
+import urllib.error
 import uuid as uuidlib
 
 here = pathlib.Path(sys.argv[1]).resolve()
@@ -86,6 +91,7 @@ import reactor
 import versions_tab as v
 
 real_apt_pending = v._apt_pending
+real_check_image = v._check_image
 
 assert v.HERE == here and app.HERE == here
 
@@ -311,8 +317,11 @@ check("an unfixable known-exploited CVE is listed",
       ([t["id"] for t in found["top"]], found.get("kev_unfixable_ids")), (["CVE-1"], ["CVE-1"]))
 
 
+SCANNED = {"key": "running|x", "name": "x", "role": "running", "image_id": "sha256:x"}
+
+
 def monitoring(scan=None, manifest=None, **kw):
-    clean = {"name": "x", "role": "running", "fixable_critical": 0, "fixable_high": 0, "kev": 0}
+    clean = dict(SCANNED, fixable_critical=0, fixable_high=0, kev=0)
     return dict({"manifest": manifest or {"entries": []},
                  "scan": dict({"grype_db_updated": True, "images": [clean]}, **(scan or {})),
                  "scan_stale": False, "scan_age_seconds": 1, "manifest_stale": False}, **kw)
@@ -322,8 +331,8 @@ def security(**kw):
     return kinds(v._security_items([], {}, monitoring(**kw)))
 
 
-exploited = {"name": "x", "role": "running", "fixable_critical": 0, "fixable_high": 0,
-             "kev": 1, "kev_ids": ["CVE-1"], "kev_unfixable_ids": ["CVE-1"]}
+exploited = dict(SCANNED, fixable_critical=0, fixable_high=0, kev=1, kev_ids=["CVE-1"],
+                 kev_unfixable_ids=["CVE-1"])
 check("an unfixable KEV reaches the Security tab", security(scan={"images": [exploited]}), ["cve:high"])
 check("so does a failed Grype database update",
       security(scan={"grype_db_updated": False}), ["grype-db:unknown"])
@@ -331,7 +340,7 @@ check("and a failed run, however fresh the kept findings",
       security(scan={"inventory_error": {"detail": "docker down"}}), ["inventory-error:unknown"])
 v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - 49 * 3600, "entries": []}))
 v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True,
-                                   "images": [{"name": "x", "role": "running"}]}))
+                                   "images": [SCANNED]}))
 check("an old manifest is unknown", kinds(v._security_items([], {}, v._monitoring())), ["manifest-stale:unknown"])
 drifted = lambda days: {"entries": [{"name": "ntopng", "ref": "ntopng-arm64:latest", "role": "running",
                                      "upstream": {"state": "drift", "behind_days": days}}]}
@@ -811,6 +820,180 @@ attempt("the empty Cast artwork is a music note screen readers skip",
         lambda: [(("aria-hidden=\"true\"" in a), html.unescape(t))
                  for a, t in re.findall(r'<div class="np-art-missing"([^>]*)>([^<]*)</div>', page)],
         [(True, "\u266a")])
+
+# B-026: a registry check that fails or cannot be made is unknown priority, on every surface
+
+
+def registry_fails(error):
+    def fail(*args, **kwargs):
+        raise error
+    v._hub_tags = fail
+    return real_check_image("pihole/pihole:latest", "sha256:1", True)
+
+
+def unknown_priority(verdict):
+    return verdict["state"], verdict.get("priority"), "not all-clear" in (verdict.get("priority_detail") or "")
+
+
+attempt("a registry the checker cannot ask, and a failed check, are unknown priority",
+        lambda: [unknown_priority(x) for x in (
+            real_check_image("registry.example.net/x:1", "sha256:1", True),
+            registry_fails(urllib.error.HTTPError("u", 500, "failed", {}, None)),
+            registry_fails(urllib.error.URLError("unreachable")))],
+        [("unknown", "unknown", True), ("error", "unknown", True), ("error", "unknown", True)])
+
+
+def backfilled():
+    def run(cmd, timeout=20):
+        if cmd[1] == "ps":
+            return "p"
+        if cmd[1] == "inspect":
+            return json.dumps([{"Name": "/pihole", "Image": "sha256:p", "State": {"Status": "running"},
+                                "Config": {"Image": "pihole/pihole:latest"}}])
+        return "[]" if cmd[1:3] == ["image", "inspect"] else ""
+    real = v._run, v._check_image
+    v._run = run
+    v._check_image = lambda ref, digest, has, created=None: {"state": "error", "detail": "check failed"}
+    try:
+        row = v._containers()[0][0]
+    finally:
+        v._run, v._check_image = real
+    return row["update"].get("priority"), row.get("image_id")
+
+
+attempt("a container verdict without a priority is made unknown, and the row carries its image_id",
+        backfilled, ("unknown", "sha256:p"))
+
+
+def error_rows():
+    rows = [{"name": n, "image": n + ":1", "update": u} for n, u in
+            (("new", {"state": "error", "priority": "unknown"}), ("old-cache", {"state": "error"}))]
+    return [i["name"] for i in v._security_items(rows, {}, monitoring()) if i["kind"] == "upstream-unknown"]
+
+
+attempt("an error row reaches the Security tab, from a cache without a priority too", error_rows,
+        ["new", "old-cache"])
+v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True, "images": [SCANNED]}))
+attempt("Reactor /security names an old cache's error row, never all-clear",
+        lambda: security_answer(HOUR, {"state": "error"}), (False, True, False, True))
+
+
+def reactor_error_versions():
+    v.CACHE_FILE.write_text(json.dumps({"checked_at": time.time(), "apt": {}, "containers": [
+        {"name": "Pi-hole", "container": "pihole", "image": "pihole/pihole:latest", "update": {"state": "error"}}]}))
+    v._STATE["data"] = None
+    return "unknown (registry error)" in reactor._cmd_versions({})
+
+
+attempt("Reactor /versions says an error row is unknown", reactor_error_versions, True)
+
+
+# B-026: a fresh manifest with no running entry cannot keep the "current" it supposedly proved
+def without_entry(name, container, image, update, extra=None):
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - HOUR, "entries": []}))
+    row = dict({"name": name, "container": container, "image": image, "update": update}, **(extra or {}))
+    data = v._overlay_monitoring({"checked_at": time.time() - HOUR, "apt": {}, "containers": [row]})
+    got = data["containers"][0]["update"]
+    return (got["state"], "no running entry" in (got.get("detail") or ""),
+            any(i["kind"] == "upstream-unknown" and i["name"] == name for i in data["security_updates"]))
+
+
+attempt("a fresh manifest with no running entry leaves a manifest-derived current of ntopng and Fing unknown",
+        lambda: [without_entry("ntopng", "ntopng", "ntopng-arm64:latest",
+                               {"state": "current", "source": "manifest", "repo": "ntopng-arm64"}),
+                 without_entry("Fing", "FingAgent", "fing/fing-agent:latest",
+                               {"state": "current", "source": "manifest", "repo": "fing/fing-agent"},
+                               {"identity": "layers match"})],
+        [("unknown", True, True)] * 2)
+attempt("Fing's identity proof from a fresh Versions check still stands without an entry",
+        lambda: without_entry("Fing", "FingAgent", "fing/fing-agent:latest",
+                              {"state": "current", "repo": "fing/fing-agent"}, {"identity": "layers match"}),
+        ("current", False, False))
+
+# B-026: a CVE scan is only about the image_id it scanned
+TOTALS = {"fixable_critical": 19, "fixable_high": 348, "kev": 1}
+
+
+def scan_image(name, image_id, critical=19, role="running"):
+    return {"key": "%s|%s" % (role, name), "name": name, "ref": name + ":1", "role": role, "image_id": image_id,
+            "fixable_critical": critical, "fixable_high": 0, "kev": 0}
+
+
+def entry_of(name, image_id, role="running"):
+    return {"key": "%s|%s" % (role, name), "name": name, "container": name if role == "running" else None,
+            "ref": name + ":1", "role": role, "image_id": image_id, "upstream": {"state": "current"}}
+
+
+def container_of(name, image_id):
+    return {"name": name, "container": name, "image": name + ":1", "image_id": image_id, "status": "running",
+            "update": {"state": "current"}}
+
+
+def versions_page(rows, entries, images, totals=TOTALS):
+    now = time.time()
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": now, "entries": entries}))
+    report = {"generated_at": now, "grype_db_updated": True, "images": images}
+    if totals is not None:
+        report["totals_running_cron"] = totals
+    v.SCAN_FILE.write_text(json.dumps(report))
+    return v._overlay_monitoring({"checked_at": now, "apt": {}, "containers": rows, "host": [], "packages": []})
+
+
+def guarded(data):
+    def counts(item):
+        scan = item.get("scan") or {}
+        return "unknown" if scan.get("unknown") else scan.get("fixable_critical")
+    items = data["security_updates"]
+    header = data["image_scan"]
+    return ([counts(c) for c in data["containers"]], [counts(e) for e in data["local_images"]],
+            sorted("%s:%s" % (i["kind"], i["priority"]) for i in items if i["kind"] in ("cve", "scan-mismatch")),
+            header["totals_running_cron"], header.get("totals_unknown"), header.get("totals_mismatch"),
+            [i["name"] for i in items if i["kind"] == "scan-mismatch"] == header.get("totals_mismatch"))
+
+
+def scanned_case(row_id, entry_id, scan_id, critical=19):
+    return versions_page([container_of("pihole", row_id)], [entry_of("pihole", entry_id)],
+                         [scan_image("pihole", scan_id, critical)])
+
+
+unscanned = (["unknown"], ["unknown"], ["scan-mismatch:unknown"], None, True, ["pihole"], True)
+attempt("the scanned image keeps its counts and the totals",
+        lambda: guarded(scanned_case("sha256:a", "sha256:a", "sha256:a")),
+        ([19], [19], ["cve:high"], TOTALS, False, [], True))
+attempt("a rebuilt image is not scanned: no old CVE high, unknown in rows, table, Security and header",
+        lambda: guarded(scanned_case("sha256:b", "sha256:b", "sha256:a")), unscanned)
+attempt("a clean scan of the image before is no all-clear",
+        lambda: guarded(scanned_case("sha256:b", "sha256:b", "sha256:a", critical=0)), unscanned)
+attempt("a scan without an image_id proves nothing",
+        lambda: guarded(scanned_case("sha256:a", "sha256:a", None)), unscanned)
+attempt("a row without an image_id is unknown, and so are the totals",
+        lambda: guarded(scanned_case(None, "sha256:a", "sha256:a")),
+        (["unknown"], [19], ["scan-mismatch:unknown"], None, True, ["pihole"], True))
+attempt("a manifest entry without an image_id is unknown, and so are the totals",
+        lambda: guarded(scanned_case("sha256:a", None, "sha256:a")),
+        ([19], ["unknown"], ["scan-mismatch:unknown"], None, True, ["pihole"], True))
+attempt("a cron image is judged by the manifest",
+        lambda: guarded(versions_page([], [entry_of("nmap", "sha256:b", "cron")],
+                                      [scan_image("nmap", "sha256:a", 3, "cron")])),
+        ([], ["unknown"], ["scan-mismatch:unknown"], None, True, ["nmap"], True))
+attempt("a rebuilt rollback image does not touch the totals",
+        lambda: guarded(versions_page(
+            [container_of("pihole", "sha256:a")],
+            [entry_of("pihole", "sha256:a"), entry_of("old", "sha256:b", "rollback")],
+            [scan_image("pihole", "sha256:a"), scan_image("old", "sha256:c", 5, "rollback")])),
+        ([19], [19, "unknown"], ["cve:high"], TOTALS, False, [], True))
+for label, totals in (("empty", {}), ("missing", None)):
+    attempt("totals %s over scanned images are unknown, not zero" % label,
+            lambda: guarded(versions_page([container_of("pihole", "sha256:a")], [entry_of("pihole", "sha256:a")],
+                                          [scan_image("pihole", "sha256:a")], totals)),
+            ([19], [19], ["cve:high"], None, True, [], True))
+
+# The same payloads for the page itself, rendered below
+(here.parent / "page.json").write_text(json.dumps({
+    "match": scanned_case("sha256:a", "sha256:a", "sha256:a"),
+    "rebuilt": scanned_case("sha256:b", "sha256:b", "sha256:a"),
+    "no_totals": versions_page([container_of("pihole", "sha256:a")], [entry_of("pihole", "sha256:a")],
+                               [scan_image("pihole", "sha256:a")], None)}))
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0
@@ -818,6 +1001,59 @@ t_eq "the Python checks ran to the end" "$?" 0
 while IFS=$'\t' read -r name got want; do
     t_eq "${name}" "${got}" "${want}"
 done <"${T_TMP}/results"
+
+#===============================================================================
+t_section "the Versions page, run from bridge/index.html"
+#===============================================================================
+if ! command -v node >/dev/null 2>&1; then
+    t_skip "the Versions header, the rows' CVE scan and the update badge" "node is missing"
+else
+    timeout 60 node - "${T_ROOT}" "${T_TMP}/page.json" >"${T_TMP}/page" <<'JS'
+const fs = require("fs");
+const [root, file] = process.argv.slice(-2);
+const { load, check } = require(root + "/tests/lib/page.js");
+const data = JSON.parse(fs.readFileSync(file, "utf8"));
+const ui = load(root + "/bridge/index.html",
+    ["esc", "escAttr", "kvRow", "agoStr", "dayStr", "verBadge", "scanCell", "renderVersions"],
+    `const els = {}, $ = id => els[id] || (els[id] = {textContent: "", innerHTML: ""}), fmt = String;
+     const setTabLabel = () => {}, renderSecurityUpdates = () => {}, renderLocalImages = () => {},
+           renderVersionPackages = () => {};`);
+const header = name => {
+    ui.renderVersions({data: data[name]});
+    return ui.els["versions-head"].innerHTML.match(/<span>Image CVE scan<\/span><b>(.*?)<\/b>/)[1];
+};
+(async () => {
+    await check("the header shows the totals of the scanned images",
+        () => [header("match").includes("fixable critical 19, high 348, KEV 1"), /UNKNOWN/.test(header("match"))],
+        [true, false]);
+    await check("a rebuilt image: totals UNKNOWN with its name, the old counts gone from the header",
+        () => {
+            const text = header("rebuilt");
+            return [text.includes("totals UNKNOWN"), text.includes("(pihole)"), /fixable critical|348/.test(text)];
+        }, [true, true, false]);
+    await check("missing totals: UNKNOWN, never zeroes",
+        () => [header("no_totals").includes("totals UNKNOWN"), /fixable critical/.test(header("no_totals"))],
+        [true, false]);
+    await check("the rebuilt image's row reads UNKNOWN - NOT SCANNED, not the old counts",
+        () => {
+            header("rebuilt");
+            const rows = ui.els["versions-containers"].innerHTML;
+            return [rows.includes("UNKNOWN \u2014 NOT SCANNED"), rows.includes("critical 19")];
+        }, [true, false]);
+    for (const state of ["repushed", "update"])
+        await check("a " + state + " of unknown priority renders, without a ReferenceError",
+            () => {
+                const badge = ui.verBadge({state, priority: "unknown", priority_detail: "inspect it"});
+                return [badge.includes("ver-detail"), badge.includes("priority unknown (inspect it)")];
+            }, [true, true]);
+    console.log("done\tyes\tyes");
+})();
+JS
+    t_eq "the page checks ran to the end" "$?" 0
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/page"
+fi
 
 # The Bridge started as it starts on the Pi (own ports on localhost, a throwaway certificate, no
 # refresh): one client that stalls in the TLS handshake must not stop HTTPS for everyone else

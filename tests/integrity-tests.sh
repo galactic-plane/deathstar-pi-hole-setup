@@ -416,7 +416,7 @@ listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | g
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)
 t_eq "config.json lists every Bridge script" "${listed}" "${bridge_files}"
 t_eq "the fallback without jq lists the same" "${fallback}" "${listed}"
-gatekeeper_files=$(cd "${T_ROOT}" && find gatekeeper -maxdepth 1 -name '*.py' | LC_ALL=C sort)
+gatekeeper_files=$(cd "${T_ROOT}" && find gatekeeper -maxdepth 2 -name '*.py' | LC_ALL=C sort)
 listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^gatekeeper/' | LC_ALL=C sort)
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^gatekeeper/' | LC_ALL=C sort)
 t_eq "config.json lists every gatekeeper script" "${listed}" "${gatekeeper_files}"
@@ -444,6 +444,10 @@ t_has "the same ranges anywhere else fail" "${IN_OUT}" "FAILS=1"
 printf '0123456789\n' >"${IN_DIR}/gatekeeper/token"
 in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
 t_has "a token file among the files git would add fails" "${IN_OUT}" "gatekeeper/token"
+mkdir -p "${IN_DIR}/gatekeeper/unlock"
+printf 'x\n' >"${IN_DIR}/gatekeeper/unlock/initramfs_known_hosts"
+in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
+t_has "so does the unlock page's pinned initramfs host key" "${IN_OUT}" "gatekeeper/unlock/initramfs_known_hosts"
 IN_DIR="${T_TMP}"
 if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     t_ok "gatekeeper/token is ignored" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/token

@@ -144,7 +144,8 @@
         "bridge/reactor.py",
         "bridge/restart.sh",
         "bridge/versions_tab.py",
-        "gatekeeper/gatekeeper_api.py"
+        "gatekeeper/gatekeeper_api.py",
+        "gatekeeper/unlock/unlock_server.py"
       ]
     }
   },

@@ -1473,7 +1473,7 @@ check_no_secret_files() {
                 flagged+=" ${file}"
                 continue
                 ;;
-            ssh_host_* | id_rsa* | id_ed25519* | id_ecdsa* | tailscaled.state | authorized_keys | *passkey* | *credential*)
+            ssh_host_* | id_rsa* | id_ed25519* | id_ecdsa* | tailscaled.state | authorized_keys | *known_hosts* | *passkey* | *credential*)
                 flagged+=" ${file}"
                 continue
                 ;;

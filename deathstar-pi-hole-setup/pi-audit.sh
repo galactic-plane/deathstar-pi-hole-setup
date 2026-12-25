@@ -2527,6 +2527,17 @@ def failed_run(report, data):
 now = float(sys.argv[3])
 
 state, scan = load(sys.argv[1])
+manifest_state, manifest = load(sys.argv[2])
+
+
+# A scan is only about the exact image it scanned: once the manifest names another image for the same
+# key (rebuilt or recreated, or an image_id is missing), its counts and its clean result say nothing
+def scan_is_current(image):
+    entry = next((e for e in live((manifest or {}).get("entries"))
+                  if image.get("key") and e.get("key") == image["key"]), None)
+    return entry is None or bool(image.get("image_id")) and entry.get("image_id") == image["image_id"]
+
+
 try:
     records = []
     if scan is not None:
@@ -2540,6 +2551,9 @@ try:
         records.append(("scanned", len(images)))
         for im in images:
             name = im.get("name") or im.get("ref") or "?"
+            if not scan_is_current(im):
+                records.append(("scan_mismatch", name))
+                continue
             if im.get("error"):
                 records.append(("scan_error", name, im["error"]))
             crit, high, kev = (int(im.get(k) or 0) for k in ("fixable_critical", "fixable_high", "kev"))
@@ -2551,7 +2565,7 @@ out("summary", state)
 for record in records:
     out(*record)
 
-state, manifest = load(sys.argv[2])
+state = manifest_state
 try:
     records = []
     if manifest is not None:
@@ -2657,6 +2671,11 @@ check_image_scan() {
                 fix "Check that the Pi reaches the internet, then: ${rerun}"
                 ;;
             scanned) scanned="${a}" ;;
+            scan_mismatch)
+                problems=$((problems + 1))
+                warn "${a}: the image changed since the last scan - its CVE state is unknown until a rescan, not all-clear"
+                fix "Run it now: ${rerun}"
+                ;;
             scan_error)
                 problems=$((problems + 1))
                 warn "${a}: the CVE scan failed - its state is unknown (${b})"

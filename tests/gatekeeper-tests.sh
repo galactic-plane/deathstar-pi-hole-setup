@@ -80,15 +80,33 @@ ANSWERS = {
 def stand_in(cmd, timeout=8):
     asked.append(tuple(cmd))
     if cmd[:2] == ["systemctl", "is-active"]:
-        return "active"
+        return UNITS.get(cmd[2], "active")
     return ANSWERS.get(tuple(cmd), "")
+
+
+# apt's answer with its exit status, and /etc/ufw/ufw.conf: what this machine has is never read
+UNITS = {}
+APT = [0, "Listing...\nopenssl/stable 3.5.1 arm64 [upgradable from: 3.5.0]", ""]
+UFW_CONF = ["# comment\nENABLED=yes\nLOGLEVEL=low"]
+
+
+def stand_in_rc(cmd, timeout=8):
+    asked.append(tuple(cmd))
+    return tuple(APT)
+
+
+def stand_in_read(real):
+    return lambda path, default="": UFW_CONF[0] if str(path) == "/etc/ufw/ufw.conf" else real(path, default)
 
 
 key = uuid.uuid4().hex
 hits = []
 server = None
+real_run_rc = getattr(gk, "run_rc", None)
 try:
     gk.run = stand_in
+    gk.run_rc = stand_in_rc
+    gk.read = stand_in_read(gk.read)
     gk.TOKEN_FILE = api_dir / "token"
     gk.TOKEN_FILE.write_text(key + "\n")
 
@@ -208,6 +226,56 @@ for raw, want in (("0x0", False), ("0xe0000", False), ("0xf0000", False), ("0x1"
     attempt("appliance throttled for get_throttled %r" % raw, lambda: throttled(raw), want)
 
 
+# B-026: what the appliance cannot prove reads unknown
+def software_with(conf=None, unit="active", apt=None):
+    UFW_CONF[0] = "ENABLED=yes" if conf is None else conf
+    UNITS["ufw"] = unit
+    APT[:] = apt or [0, "Listing...", ""]
+    gk._cache["software"] = None
+    return status()["software"]
+
+
+def firewall(conf, unit="active"):
+    sw = software_with(conf, unit)
+    return sw["ufw_active"], bool(sw.get("ufw_detail"))
+
+
+for label, conf, unit, want in (
+        ("ENABLED=no is off, even with the unit still active", "ENABLED=no", "active", False),
+        ("ENABLED=yes with the unit active is on", "ENABLED=yes", "active", True),
+        ("ENABLED=yes with the unit inactive is unproven", "ENABLED=yes", "inactive", None),
+        ("an unreadable ufw.conf is unknown", "", "active", None),
+        ("an ENABLED= that is neither is unknown", "ENABLED=maybe", "active", None)):
+    attempt("appliance firewall: %s" % label, lambda: firewall(conf, unit), (want, True))
+
+
+def updates(*apt):
+    sw = software_with(apt=list(apt))
+    error = sw.get("apt_error") or ""
+    return sw["upgradable"], sw["upgradable_count"], "exit %d" % apt[0] in error, "Could not get lock" in error
+
+
+attempt("a failed apt check is unknown with its error, never an empty list",
+        lambda: updates(100, "", "E: Could not get lock /var/lib/apt/lists/lock"), (None, None, True, True))
+attempt("apt answering nothing at all is unknown too", lambda: updates(0, "", ""), (None, None, True, False))
+attempt("apt listing nothing to upgrade is up to date", lambda: updates(0, "Listing...", ""),
+        ([], 0, False, False))
+attempt("a command that cannot run is a failure with its reason, not empty output",
+        lambda: (lambda r: (r[0] != 0, "FileNotFoundError" in r[2]))(real_run_rc(["no-such-command-here"])),
+        (True, True))
+
+# The page renders these three states; the Bridge's tab payload is written for it below
+page_replies = {}
+for name, kwargs in (("off", {"conf": "ENABLED=no"}), ("unproven", {"unit": "inactive"}),
+                     ("apt_failed", {"apt": [100, "", "E: Could not get lock"]}), ("good", {})):
+    try:
+        page_replies[name] = dict(ok=True, configured=True, fetched_at=1, vitals={}, tailscale={},
+                                  software=software_with(**kwargs))
+    except Exception:
+        page_replies[name] = {"ok": False, "error": "no status"}
+software_with()
+
+
 # The Bridge's side of the tab, against the API above
 def url():
     return "http://127.0.0.1:%d/" % server.server_address[1]
@@ -230,6 +298,41 @@ def not_configured():
 
 
 attempt("without URL and token the tab says it is not configured", not_configured, [(False, True)] * 2)
+
+
+def unconfigured(values):
+    configure(**values)
+    hits.clear()
+    tab._cache.update(at=0, data=None)
+    out = tab.payload()
+    return out["ok"], out.get("configured"), "not configured" in out["error"], hits
+
+
+example_config = json.loads((root / "bridge" / "local_config.example.json").read_text())
+for label, values in (("the example config copied as it is", example_config),
+                      ("no URL", {"gatekeeper_token": key}), ("a placeholder token", {
+                          "gatekeeper_url": url(), "gatekeeper_token": "<gatekeeper-api-token>"}),
+                      ("a URL that is not HTTP", {"gatekeeper_url": "gatekeeper.invalid:8787",
+                                                  "gatekeeper_token": key})):
+    attempt("%s: not configured, and nothing is asked" % label, lambda: unconfigured(values),
+            (False, False, True, []))
+page_replies["placeholder"] = tab.payload()
+
+
+def configured_flags():
+    configure(gatekeeper_url=url(), gatekeeper_token=key)
+    reached = pull()
+    configure(gatekeeper_url=url(), gatekeeper_token=key[::-1])
+    stale = pull()
+    tab._cache.update(at=0, data=None)
+    unreachable = tab.payload()
+    page_replies["offline"] = unreachable
+    return reached.get("configured"), stale.get("configured"), stale["stale"], unreachable.get("configured")
+
+
+attempt("a configured tab says so, whether the appliance answers or not", configured_flags,
+        (True, True, True, True))
+(tab_dir.parent / "gk-page.json").write_text(json.dumps(page_replies))
 
 
 def configured():
@@ -285,6 +388,60 @@ PY
 fi
 
 #===============================================================================
+t_section "the Gatekeeper tab, run from bridge/index.html"
+#===============================================================================
+if ! command -v node >/dev/null 2>&1; then
+    t_skip "the Gatekeeper tab's page" "node is missing"
+elif [[ -f "${T_TMP}/gk-page.json" ]]; then
+    timeout 60 node - "${T_ROOT}" "${T_TMP}/gk-page.json" >"${T_TMP}/gk-page" <<'JS'
+const fs = require("fs");
+const [root, file] = process.argv.slice(-2);
+const { load, check } = require(root + "/tests/lib/page.js");
+const replies = JSON.parse(fs.readFileSync(file, "utf8"));
+const ui = load(root + "/bridge/index.html", ["esc", "uptimeStr", "gkKv", "gkBytes", "fetchGatekeeper"],
+    `const els = {}, $ = id => els[id] || (els[id] = {textContent: "", innerHTML: ""});
+     let reply; const fetch = async () => ({json: async () => reply});
+     els.answer = value => { reply = value; };
+     const pct = () => null, fmt = String, fmt1 = String, dateStr = String;`);
+const tab = async name => {
+    for (const el of Object.values(ui.els)) if (typeof el === "object") el.textContent = el.innerHTML = "";
+    ui.els.answer(replies[name]);
+    await ui.fetchGatekeeper();
+    const text = id => (ui.els[id] || {}).innerHTML || "";
+    return {status: ui.els["gk-status"].textContent, network: text("gk-network"), updates: text("gk-updates"),
+            count: (ui.els["gk-updates-count"] || {}).textContent || ""};
+};
+(async () => {
+    await check("placeholders read NOT CONFIGURED", async () => (await tab("placeholder")).status,
+        "NOT CONFIGURED");
+    await check("an appliance that does not answer reads OFFLINE", async () => (await tab("offline")).status,
+        "OFFLINE");
+    await check("a firewall proven off reads INACTIVE",
+        async () => (await tab("off")).network.includes("INACTIVE \u2014 ufw.conf ENABLED=no"), true);
+    await check("an unproven firewall reads unknown with why, never INACTIVE",
+        async () => {
+            const text = (await tab("unproven")).network;
+            return [/<span>Firewall \(UFW\)<\/span><b>unknown \u2014 /.test(text), text.includes("INACTIVE")];
+        }, [true, false]);
+    await check("a failed apt check reads UNKNOWN with the error, never UP TO DATE",
+        async () => {
+            const page = await tab("apt_failed");
+            return [page.count, page.updates.includes("Could not get lock"),
+                    page.updates.includes("No package updates waiting")];
+        }, ["UNKNOWN", true, false]);
+    await check("nothing waiting reads UP TO DATE", async () => (await tab("good")).count, "UP TO DATE");
+    console.log("done\tyes\tyes");
+})();
+JS
+    t_eq "the page checks ran to the end" "$?" 0
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/gk-page"
+else
+    t_fail "no payloads for the Gatekeeper tab's page were written"
+fi
+
+#===============================================================================
 t_section "setup.sh, update.sh and remove.sh refuse to run on the appliance"
 #===============================================================================
 if ! command -v jq >/dev/null 2>&1; then
@@ -293,9 +450,11 @@ else
     FAKE_STATE="${T_TMP}/state"
     export FAKE_STATE
     t_fake_commands sudo apt apt-get docker ufw systemctl crontab
-    mkdir -p "${T_TMP}/pi" "${T_TMP}/appliance/etc/systemd/system" "${T_TMP}/plain" "${T_TMP}/home"
+    mkdir -p "${T_TMP}/pi" "${T_TMP}/appliance/etc/systemd/system" "${T_TMP}/unlock-only/etc/systemd/system" \
+        "${T_TMP}/plain" "${T_TMP}/home"
     cp -r "${T_PI}/lib" "${T_TMP}/pi/"
     : >"${T_TMP}/appliance/etc/systemd/system/gatekeeper-api.service"
+    : >"${T_TMP}/unlock-only/etc/systemd/system/gatekeeper-unlock.service"
     for script in setup update remove; do
         if ! grep -qxF 'ds_refuse_on_gatekeeper' "${T_PI}/${script}.sh"; then
             t_fail "${script}.sh does not refuse to run on the appliance"
@@ -304,11 +463,13 @@ else
         # Only the lines up to the check run: nothing after it can touch this machine
         sed '/^ds_refuse_on_gatekeeper$/q' "${T_PI}/${script}.sh" >"${T_TMP}/pi/${script}.sh"
         echo 'echo went-on' >>"${T_TMP}/pi/${script}.sh"
-        rc=0
-        out=$(HOME="${T_TMP}/home" DS_SYS_ROOT="${T_TMP}/appliance" bash "${T_TMP}/pi/${script}.sh" 2>&1) || rc=$?
-        t_eq "${script}.sh stops with an error on the appliance" "${rc}" 1
-        t_has "${script}.sh says why" "${out}" "this is the gatekeeper appliance"
-        t_lacks "${script}.sh goes no further" "${out}" "went-on"
+        for appliance in appliance unlock-only; do
+            rc=0
+            out=$(HOME="${T_TMP}/home" DS_SYS_ROOT="${T_TMP}/${appliance}" bash "${T_TMP}/pi/${script}.sh" 2>&1) || rc=$?
+            t_eq "${script}.sh stops with an error on the ${appliance}" "${rc}" 1
+            t_has "${script}.sh says why on the ${appliance}" "${out}" "this is the gatekeeper appliance"
+            t_lacks "${script}.sh goes no further on the ${appliance}" "${out}" "went-on"
+        done
         out=$(HOME="${T_TMP}/home" DS_SYS_ROOT="${T_TMP}/plain" bash "${T_TMP}/pi/${script}.sh" 2>&1) || true
         t_has "${script}.sh goes on elsewhere" "${out}" "went-on"
     done

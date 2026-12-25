@@ -386,6 +386,7 @@ get_validation_files() {
                 echo "bridge/restart.sh"
                 echo "bridge/versions_tab.py"
                 echo "gatekeeper/gatekeeper_api.py"
+                echo "gatekeeper/unlock/unlock_server.py"
                 ;;
             "required_files")
                 echo "LICENSE"
