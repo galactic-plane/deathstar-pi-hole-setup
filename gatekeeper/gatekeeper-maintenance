@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""Gatekeeper maintenance helper: allowlisted actions only, JSON out.
+
+Root-owned (/usr/local/sbin, not writable by gate-keeper). The
+gatekeeper API invokes exactly one fixed action argument through
+scoped sudo + systemd-run (see /etc/sudoers.d/gatekeeper-maintenance);
+no request text ever reaches a shell. Preserved by design: the whole
+~/unlock directory (config, certs, keys, known_hosts, backups), the
+gatekeeper API code/token/backups, SSH keys and host keys, Tailscale
+state, apt package lists, and existing conffiles during upgrades
+(--force-confold). No Docker exists on this appliance, so there is
+no Docker category.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import socket
+import stat as statmod
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path("/home/gate-keeper")
+JOB_DIR = Path("/var/lib/gatekeeper-maintenance")
+LOG_DIR = Path("/var/log/gatekeeper-maintenance")
+JOB_FILE = JOB_DIR / "job.json"
+LOCK_FILE = Path("/run/gatekeeper-maintenance.lock")
+APT_ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive",
+               NEEDRESTART_MODE="l", PATH="/usr/local/sbin:/usr/local/bin:"
+               "/usr/sbin:/usr/bin:/sbin:/bin")
+
+
+def run(cmd, timeout=180, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, "%s: %s" % (type(e).__name__, e)
+
+
+def size_of(path):
+    try:
+        if path.is_symlink() or path.is_file():
+            return path.lstat().st_size
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += (Path(root) / f).lstat().st_size
+                except OSError:
+                    pass
+        return total
+    except OSError:
+        return 0
+
+
+def count_files(path):
+    if path.is_file():
+        return 1
+    n = 0
+    for _r, _d, files in os.walk(path):
+        n += len(files)
+    return n
+
+
+# --- APT package cache ----------------------------------------------------
+APT_DIR = Path("/var/cache/apt")
+
+
+def apt_inv():
+    return size_of(APT_DIR), count_files(APT_DIR)
+
+
+def apt_clean():
+    before, _ = apt_inv()
+    rc, out = run(["apt-get", "clean"], timeout=120, env=APT_ENV)
+    for name in ("pkgcache.bin", "srcpkgcache.bin"):
+        (APT_DIR / name).unlink(missing_ok=True)
+    after, _ = apt_inv()
+    return rc == 0, out or "package cache cleared (lists kept; apt update regenerates)", max(0, before - after)
+
+
+# --- Journal + rotated system logs -----------------------------------------
+def rotated_logs():
+    out = []
+    for p in Path("/var/log").rglob("*"):
+        if "journal" in p.parts or p.is_symlink():
+            continue
+        if p.is_file() and (p.name.endswith(".gz") or p.name.endswith(".1")
+                            or p.name.endswith(".old")):
+            out.append(p)
+    return out
+
+
+def journal_inv():
+    _rc, out = run(["journalctl", "--disk-usage"], timeout=30)
+    m = re.search(r"take up ([\d.]+)\s*([KMGT])?B?", out)
+    if m:
+        size = int(float(m.group(1)) * {"K": 1000, "M": 1000**2,
+                                        "G": 1000**3, "T": 1000**4}.get(m.group(2), 1))
+    else:
+        size = size_of(Path("/var/log/journal"))
+    rotated = rotated_logs()
+    # Clean vacuums to 50 MB, so only the excess is reclaimable.
+    return max(0, size - 50_000_000) + sum(size_of(p) for p in rotated), len(rotated)
+
+
+def journal_clean():
+    before, _ = journal_inv()
+    rc, out = run(["journalctl", "--vacuum-size=50M"], timeout=120)
+    removed = 0
+    for p in rotated_logs():
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    after, _ = journal_inv()
+    msg = (out.splitlines()[-1] if out else "journal vacuumed to 50 MB")
+    msg += "; %d rotated log archives deleted" % removed
+    return rc == 0, msg, max(0, before - after)
+
+
+# --- Temp files -------------------------------------------------------------
+TMP_KEEP_PREFIXES = ("systemd-private-", ".X11-unix", ".ICE-unix", ".XIM-unix",
+                     ".font-unix", "snap-private", "ssh-", "tmux-", ".ssh")
+TMP_DIRS = (Path("/tmp"), Path("/var/tmp"))
+
+
+def tmp_is_live_socket_dir(p):
+    try:
+        if statmod.S_ISSOCK(p.lstat().st_mode):
+            return True
+        if p.is_dir() and not p.is_symlink():
+            for child in p.iterdir():
+                try:
+                    if statmod.S_ISSOCK(child.lstat().st_mode):
+                        return True
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
+
+
+def tmp_items():
+    items = []
+    cutoff = time.time() - 6 * 3600
+    for base in TMP_DIRS:
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            if p.name.startswith(TMP_KEEP_PREFIXES) or tmp_is_live_socket_dir(p):
+                continue
+            try:
+                if p.lstat().st_mtime < cutoff:
+                    items.append(p)
+            except OSError:
+                pass
+    return items
+
+
+def tmp_inv():
+    items = tmp_items()
+    return sum(size_of(p) for p in items), len(items)
+
+
+def tmp_clean():
+    removed = freed = failed = 0
+    for p in tmp_items():
+        if p.parent not in TMP_DIRS or p.name.startswith(TMP_KEEP_PREFIXES) \
+                or tmp_is_live_socket_dir(p):
+            continue
+        sz = size_of(p)
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            removed += 1
+            freed += sz
+        except OSError:
+            failed += 1
+    msg = ("%d temp items older than 6 hours removed "
+           "(system sockets/private dirs kept)" % removed)
+    if failed:
+        msg += "; %d could not be removed" % failed
+    return failed == 0, msg, freed
+
+
+# --- User cache -------------------------------------------------------------
+USER_CACHE = HOME / ".cache"
+
+
+def user_cache_inv():
+    return size_of(USER_CACHE), count_files(USER_CACHE)
+
+
+def user_cache_clean():
+    before, _ = user_cache_inv()
+    if USER_CACHE.exists():
+        for p in list(USER_CACHE.iterdir()):
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    after, _ = user_cache_inv()
+    return True, "user cache cleared (shader/browser caches regenerate)", max(0, before - after)
+
+
+# --- Orphaned packages (apt autoremove) --------------------------------------
+def autoremove_pkgs():
+    _rc, out = run(["apt-get", "-s", "autoremove"], timeout=120, env=APT_ENV)
+    return [m.group(1) for m in re.finditer(r"^Remv (\S+)", out, re.M)]
+
+
+def autoremove_inv():
+    pkgs = autoremove_pkgs()
+    total = 0
+    if pkgs:
+        _rc, out = run(["dpkg-query", "-W", "-f=${Installed-Size}\n"] + pkgs,
+                       timeout=60)
+        for line in out.splitlines():
+            try:
+                total += int(line.strip()) * 1024
+            except ValueError:
+                pass
+    return total, len(pkgs)
+
+
+def autoremove_clean():
+    pkgs = autoremove_pkgs()
+    if not pkgs:
+        return True, "no orphaned packages", 0
+    before, _ = autoremove_inv()
+    rc, out = run(["apt-get", "-y", "autoremove"], timeout=600, env=APT_ENV)
+    removed = [m.group(1) for m in re.finditer(r"^Removing (\S+)", out, re.M)]
+    after, _ = autoremove_inv()
+    msg = "removed orphaned packages: " + (", ".join(removed or pkgs))
+    if rc != 0:
+        msg += " (apt exit %d: %s)" % (rc, out.splitlines()[-1] if out else "")
+    return rc == 0, msg, max(0, before - after)
+
+
+CATEGORIES = [
+    ("apt_cache", "APT package cache",
+     "Downloaded package cache cleared; package lists kept", apt_inv, apt_clean),
+    ("journal", "System journal & rotated logs",
+     "Journal vacuumed to 50 MB; rotated /var/log archives deleted",
+     journal_inv, journal_clean),
+    ("tmp", "Temp files",
+     "Items in /tmp and /var/tmp older than 6 hours; system sockets/private dirs kept",
+     tmp_inv, tmp_clean),
+    ("user_cache", "User cache",
+     "~/.cache contents (shader/browser caches); regenerates",
+     user_cache_inv, user_cache_clean),
+    ("autoremove", "Orphaned packages",
+     "apt autoremove: packages no longer needed by anything (no purge; configs kept)",
+     autoremove_inv, autoremove_clean),
+]
+BY_ID = {c[0]: c for c in CATEGORIES}
+
+EXCLUDED = [
+    "Unlock site directory ~/unlock in full: config, certs, keys, known_hosts, backups",
+    "Gatekeeper API code, token and backups; SSH keys/host keys; Tailscale state",
+    "APT package lists (kept so update state stays truthful)",
+    "Installed kernels (apt keeps current + previous) and all package configs",
+]
+
+
+def inventory():
+    cats = []
+    total = 0
+    for cid, label, desc, inv, _clean in CATEGORIES:
+        try:
+            sz, count = inv()
+        except Exception:
+            sz, count = 0, 0
+        total += sz
+        cats.append({"id": cid, "label": label, "desc": desc,
+                     "bytes": sz, "count": count})
+    return {"ok": True, "categories": cats, "total_bytes": total,
+            "excluded": EXCLUDED}
+
+
+def clean(category, dry_run=False):
+    if category != "all" and category not in BY_ID:
+        return {"ok": False, "error": "unknown category"}
+    if dry_run:
+        inv = inventory()
+        if category == "all":
+            return {"ok": True, "dry_run": True,
+                    "would_free_bytes": inv["total_bytes"],
+                    "categories": inv["categories"]}
+        c = next(x for x in inv["categories"] if x["id"] == category)
+        return {"ok": True, "dry_run": True, "would_free_bytes": c["bytes"],
+                "categories": [c]}
+    ids = [c[0] for c in CATEGORIES] if category == "all" else [category]
+    results = []
+    freed_total = 0
+    for cid in ids:
+        _id, label, _desc, _inv, fn = BY_ID[cid]
+        try:
+            ok, msg, freed = fn()
+        except Exception as e:
+            ok, msg, freed = False, str(e), 0
+        freed_total += freed
+        results.append({"id": cid, "label": label, "ok": ok,
+                        "message": str(msg)[-500:], "freed_bytes": freed})
+    return {"ok": all(r["ok"] for r in results), "results": results,
+            "freed_bytes": freed_total, "inventory": inventory()}
+
+
+# --- Service / reboot actions ------------------------------------------------
+def service_active(name):
+    _rc, out = run(["systemctl", "is-active", name], timeout=15)
+    return out.strip() or "unknown"
+
+
+def restart_unlock(dry_run=False):
+    if dry_run:
+        return {"ok": True, "dry_run": True,
+                "message": "would restart gatekeeper-unlock.service "
+                           "(the unlock site) and verify it is active"}
+    rc, out = run(["systemctl", "restart", "gatekeeper-unlock.service"],
+                  timeout=60)
+    state = service_active("gatekeeper-unlock")
+    listening = False
+    for _ in range(15):
+        try:
+            with socket.create_connection(("127.0.0.1", 8443), timeout=2):
+                listening = True
+                break
+        except OSError:
+            time.sleep(1)
+    ok = rc == 0 and state == "active" and listening
+    return {"ok": ok, "service": "gatekeeper-unlock", "state": state,
+            "listening_8443": listening,
+            "message": "unlock site (gatekeeper-unlock) restarted; "
+                       "state=%s, port 8443 %s" % (state, "listening" if listening else "NOT listening")}
+
+
+def schedule(unit_prefix, delay, argv, what, dry_run=False):
+    if dry_run:
+        return {"ok": True, "dry_run": True,
+                "message": "would %s in %s" % (what, delay)}
+    unit = "%s-%d" % (unit_prefix, int(time.time()))
+    rc, out = run(["systemd-run", "--collect", "--on-active=" + delay,
+                   "--unit=" + unit] + argv, timeout=30)
+    return {"ok": rc == 0, "scheduled": rc == 0, "unit": unit,
+            "message": ("%s scheduled in %s" % (what, delay)) if rc == 0
+                       else "could not schedule %s: %s" % (what, out[-300:])}
+
+
+# --- Update Everything ---------------------------------------------------------
+def read_job():
+    try:
+        return json.loads(JOB_FILE.read_text())
+    except Exception:
+        return None
+
+
+def write_job(job):
+    JOB_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = JOB_DIR / "job.json.tmp"
+    tmp.write_text(json.dumps(job))
+    tmp.chmod(0o644)
+    tmp.replace(JOB_FILE)
+
+
+def upgradable_count():
+    rc, out = run(["apt", "list", "--upgradable"], timeout=60, env=APT_ENV)
+    if rc != 0:
+        return None
+    return sum(1 for line in out.splitlines()
+               if "/" in line and "upgradable" in line)
+
+
+def update_dry():
+    rc, out = run(["apt-get", "-s", "full-upgrade"], timeout=180, env=APT_ENV)
+    summary = next((l.strip() for l in out.splitlines()
+                    if "upgraded," in l and "newly installed" in l), "")
+    inst = [m.group(1) for m in re.finditer(r"^Inst (\S+)", out, re.M)]
+    orphans = autoremove_pkgs()
+    return {"ok": rc == 0, "dry_run": True,
+            "message": "simulation against current apt lists (real run "
+                       "does apt-get update first): " + (summary or out[-300:]),
+            "would_install": inst[:50], "would_autoremove": orphans}
+
+
+def update_start():
+    _rc, out = run(["systemctl", "is-active", "gatekeeper-update.service"],
+                   timeout=15)
+    if out.strip() in ("active", "activating"):
+        return {"ok": False, "already_running": True, "job": read_job(),
+                "error": "an update is already running"}
+    rc, out = run(["systemd-run", "--collect", "--unit=gatekeeper-update",
+                   "/usr/local/sbin/gatekeeper-maintenance", "update-run"],
+                  timeout=30)
+    if rc != 0:
+        return {"ok": False, "error": "could not start update: " + out[-300:]}
+    return {"ok": True, "started": True,
+            "message": "Update Everything started: apt-get update, "
+                       "full-upgrade (existing configs kept), autoremove, "
+                       "EEPROM check only. No reboot. Progress shows in "
+                       "this tab."}
+
+
+def update_run():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = LOG_DIR / ("update-%s.log" % stamp)
+    job = {"state": "running", "started_at": time.time(), "finished_at": None,
+           "current_step": "starting", "steps": [], "log": str(log_path),
+           "reboot_required": None, "reboot_pkgs": [],
+           "upgradable_after": None, "services": {}, "eeprom": None}
+    write_job(job)
+    steps = [
+        ("apt-get update", ["apt-get", "update"], 900),
+        ("apt-get full-upgrade",
+         ["apt-get", "-y", "full-upgrade",
+          "-o", "Dpkg::Options::=--force-confold"], 3600),
+        ("apt-get autoremove", ["apt-get", "-y", "autoremove"], 900),
+    ]
+    ok_all = True
+    with open(log_path, "w") as log:
+        for name, cmd, timeout in steps:
+            job["current_step"] = name
+            write_job(job)
+            log.write("\n=== %s ===\n" % name)
+            log.flush()
+            started = time.time()
+            rc, out = run(cmd, timeout=timeout, env=APT_ENV)
+            log.write(out + "\n[exit %d]\n" % rc)
+            log.flush()
+            job["steps"].append({"name": name, "ok": rc == 0, "rc": rc,
+                                 "seconds": round(time.time() - started, 1),
+                                 "tail": out[-1500:]})
+            if rc != 0:
+                ok_all = False
+                break
+        # EEPROM: check and report only. Applying stages a bootloader
+        # update that lands at next reboot; that is Daniel's call.
+        job["current_step"] = "rpi-eeprom-update check"
+        write_job(job)
+        rc, out = run(["rpi-eeprom-update"], timeout=60)
+        log.write("\n=== rpi-eeprom-update (check only) ===\n%s\n[exit %d]\n"
+                  % (out, rc))
+        job["eeprom"] = {"update_available": rc != 0, "detail": out[-800:]}
+    job["current_step"] = None
+    job["upgradable_after"] = upgradable_count()
+    job["services"] = {svc: service_active(svc) for svc in
+                       ("gatekeeper-api", "gatekeeper-unlock", "ssh",
+                        "tailscaled")}
+    job["reboot_required"] = Path("/var/run/reboot-required").exists()
+    try:
+        job["reboot_pkgs"] = Path("/var/run/reboot-required.pkgs") \
+            .read_text().split()
+    except Exception:
+        job["reboot_pkgs"] = []
+    job["state"] = "done" if ok_all else "failed"
+    job["finished_at"] = time.time()
+    write_job(job)
+    # Keep the newest 10 update logs.
+    logs = sorted(LOG_DIR.glob("update-*.log"),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in logs[10:]:
+        old.unlink(missing_ok=True)
+    return {"ok": ok_all, "job": job}
+
+
+ACTIONS = {
+    "inventory": lambda: inventory(),
+    "restart-unlock": lambda: restart_unlock(),
+    "restart-unlock-dry": lambda: restart_unlock(dry_run=True),
+    "restart-api": lambda: schedule(
+        "gatekeeper-api-restart", "2s",
+        ["/usr/bin/systemctl", "restart", "gatekeeper-api.service"],
+        "restart gatekeeper-api.service"),
+    "restart-api-dry": lambda: schedule(
+        "gatekeeper-api-restart", "2s",
+        ["/usr/bin/systemctl", "restart", "gatekeeper-api.service"],
+        "restart gatekeeper-api.service", dry_run=True),
+    "reboot": lambda: schedule(
+        "gatekeeper-reboot", "3s", ["/usr/bin/systemctl", "reboot"],
+        "reboot gatekeeper"),
+    "reboot-dry": lambda: schedule(
+        "gatekeeper-reboot", "3s", ["/usr/bin/systemctl", "reboot"],
+        "reboot gatekeeper", dry_run=True),
+    "update-everything": update_start,
+    "update-everything-dry": update_dry,
+    "update-run": update_run,
+}
+for _cid in list(BY_ID) + ["all"]:
+    ACTIONS["clean-" + _cid] = (lambda c=_cid: clean(c))
+    ACTIONS["clean-" + _cid + "-dry"] = (lambda c=_cid: clean(c, dry_run=True))
+
+# Actions that mutate the box serialize on one lock; inventory and
+# dry-runs do not. update-run holds it for the whole upgrade, so a
+# cleanup or restart during an update is refused, not interleaved.
+LOCKED = {a for a in ACTIONS
+          if not a.endswith("-dry") and a not in ("inventory",
+                                                  "update-everything")}
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ACTIONS:
+        print(json.dumps({"ok": False, "error": "unknown action"}))
+        return 2
+    action = argv[1]
+    lock_fh = None
+    if action in LOCKED:
+        lock_fh = open(LOCK_FILE, "w")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({"ok": False,
+                              "error": "another gatekeeper maintenance "
+                                       "action is already running"}))
+            return 1
+    try:
+        result = ACTIONS[action]()
+    except Exception as e:
+        result = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

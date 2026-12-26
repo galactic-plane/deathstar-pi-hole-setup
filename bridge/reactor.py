@@ -94,13 +94,24 @@ def _versions_cache():
     """
     try:
         import versions_tab
-        cache = versions_tab.versions_payload().get("data")
+        payload = versions_tab.versions_payload()
+        cache = payload.get("data")
+        # A failed refresh keeps serving the previous cache with
+        # payload["error"] set; discarding it let /security read
+        # that stale cache as an all-clear. Carry it through so
+        # callers report unknown alongside any last-known items.
+        payload_error = payload.get("error") or (
+            "versions payload not ok" if payload.get("ok") is False
+            else None)
     except Exception:
         return None
     if not isinstance(cache, dict) or not cache.get("checked_at") \
             or not isinstance(cache.get("containers"), list) \
             or not cache["containers"]:
         return None
+    if payload_error:
+        cache = dict(cache)
+        cache["_payload_error"] = str(payload_error)
     return cache
 
 
@@ -222,6 +233,13 @@ def _cmd_security(ctx):
                              "detail": upd.get("priority_detail")
                              or upd.get("detail")})
             unknown_names.add(c.get("name"))
+    if cache.get("_payload_error"):
+        unknowns.append({
+            "name": "Versions refresh",
+            "detail": ("last Versions refresh failed (%s); the items "
+                       "above are the previous results, so current "
+                       "security state is unknown, not all-clear"
+                       % cache["_payload_error"])})
     lines = []
     if not sec and not unknowns:
         lines.append("No high-priority security updates waiting.")
@@ -280,6 +298,10 @@ def _cmd_versions(ctx):
             state = "update (%s)" % (u.get("priority") or "unknown")
         lines.append("%-18s %-42s %s" % (c.get("name", "?"),
                                          c.get("image", "?"), state))
+    if cache.get("_payload_error"):
+        lines.append("(last Versions refresh failed: %s; rows above "
+                     "are the previous results, current state unknown)"
+                     % cache["_payload_error"])
     return "\n".join(lines)
 
 

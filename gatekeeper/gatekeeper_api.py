@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Gatekeeper status API: read-only vitals/software/updates for the Bridge.
-Bearer-token auth, LAN/tailnet source check, stdlib only. Never acts."""
+"""Gatekeeper API for the Bridge: vitals/software/updates plus
+allowlisted maintenance actions (cleanup, restarts, reboot, Update
+Everything). Bearer-token auth, LAN/tailnet source check, stdlib
+only. Actions run the root-owned /usr/local/sbin/gatekeeper-maintenance
+helper through scoped sudo + systemd-run; request text never reaches
+a shell and only the fixed action names below exist."""
 import hmac, ipaddress, json, os, shutil, socket, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -185,7 +189,8 @@ def software():
     except Exception: pass
     services = {}
     for svc in ("ssh", "tailscaled", "ufw", "gatekeeper-api",
-                "unattended-upgrades", "apt-daily.timer"):
+                "gatekeeper-unlock", "unattended-upgrades",
+                "apt-daily.timer"):
         services[svc] = run(["systemctl", "is-active", svc]) or "unknown"
     failed = [l.split()[0] for l in
               run(["systemctl", "--failed", "--no-legend", "--plain"]).splitlines() if l.strip()]
@@ -219,6 +224,55 @@ def software():
         _cache["software"], _cache["software_at"] = out, now
     return out
 
+# --- Maintenance actions ---------------------------------------------------
+# Public action name -> fixed helper argument. Cleanup categories are
+# validated against CLEAN_CATEGORIES; dry_run appends the helper's
+# -dry variant. The sudoers rule enumerates these exact command
+# lines, so nothing outside this table can run.
+HELPER = "/usr/local/sbin/gatekeeper-maintenance"
+CLEAN_CATEGORIES = ("all", "apt_cache", "journal", "tmp",
+                    "user_cache", "autoremove")
+SIMPLE_ACTIONS = ("restart-unlock", "restart-api", "reboot",
+                  "update-everything")
+JOB_FILE = Path("/var/lib/gatekeeper-maintenance/job.json")
+
+def helper_arg(action, category, dry_run):
+    if action == "clean":
+        if category not in CLEAN_CATEGORIES:
+            return None
+        arg = "clean-" + category
+    elif action in SIMPLE_ACTIONS:
+        arg = action
+    else:
+        return None
+    return arg + "-dry" if dry_run else arg
+
+def run_helper(arg, timeout=300):
+    cmd = ["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--collect",
+           "--pipe", "--quiet", "--unit=gatekeeper-maint-" + arg,
+           HELPER, arg]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout)
+    except Exception as e:
+        return {"ok": False,
+                "error": "maintenance helper failed: %s: %s"
+                         % (type(e).__name__, e)}
+    for line in reversed(r.stdout.strip().splitlines()):
+        try:
+            return json.loads(line)
+        except Exception:
+            continue
+    return {"ok": False,
+            "error": "maintenance helper gave no result (exit %d): %s"
+                     % (r.returncode, (r.stderr or r.stdout)[-300:])}
+
+def maintenance_job():
+    try:
+        return json.loads(JOB_FILE.read_text())
+    except Exception:
+        return None
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _send(self, code, obj):
@@ -228,22 +282,67 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers(); self.wfile.write(body)
-    def do_GET(self):
+    def _authorized(self):
+        """None if the request may proceed, else (code, error dict)."""
         try: src = ipaddress.ip_address(self.client_address[0])
         except Exception: src = None
         if src is None or not any(src in n for n in ALLOWED):
-            return self._send(403, {"ok": False, "error": "source not allowed"})
+            return 403, {"ok": False, "error": "source not allowed"}
         try: token = TOKEN_FILE.read_text().strip()
         except Exception: token = ""
         given = self.headers.get("Authorization", "")
         if not token or not hmac.compare_digest(given, "Bearer " + token):
-            return self._send(401, {"ok": False, "error": "unauthorized"})
+            return 401, {"ok": False, "error": "unauthorized"}
+        return None
+    def do_GET(self):
+        denied = self._authorized()
+        if denied:
+            return self._send(*denied)
         if self.path == "/health":
             return self._send(200, {"ok": True, "hostname": socket.gethostname()})
         if self.path == "/api/v1/status":
+            job = maintenance_job()
+            # A finished update makes the cached software snapshot
+            # stale; drop it so upgradable/reboot state is truthful.
+            if job and job.get("finished_at") and \
+                    job["finished_at"] > _cache["software_at"]:
+                with _lock:
+                    _cache["software"] = None
             return self._send(200, {"ok": True, "vitals": vitals(),
-                                    "tailscale": tailscale(), "software": software()})
+                                    "tailscale": tailscale(),
+                                    "software": software(),
+                                    "maintenance": {"job": job}})
+        if self.path == "/api/v1/cleanup":
+            return self._send(200, run_helper("inventory", timeout=120))
         return self._send(404, {"ok": False, "error": "not found"})
+    def do_POST(self):
+        denied = self._authorized()
+        if denied:
+            return self._send(*denied)
+        if self.path != "/api/v1/actions":
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 4096:
+            return self._send(400, {"ok": False, "error": "bad request"})
+        try:
+            body = json.loads(self.rfile.read(length).decode())
+        except Exception:
+            return self._send(400, {"ok": False, "error": "bad request"})
+        if not isinstance(body, dict):
+            return self._send(400, {"ok": False, "error": "bad request"})
+        arg = helper_arg(body.get("action"), body.get("category"),
+                         body.get("dry_run") is True)
+        if arg is None:
+            return self._send(400, {"ok": False, "error": "unknown action"})
+        timeout = 600 if arg.startswith("clean-") else 300
+        result = run_helper(arg, timeout=timeout)
+        if not arg.endswith("-dry"):
+            with _lock:
+                _cache["software"] = None
+        return self._send(200 if result.get("ok") else 502, result)
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

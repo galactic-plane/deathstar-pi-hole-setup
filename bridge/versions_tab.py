@@ -60,6 +60,21 @@ def _run(cmd, timeout=20):
         return ""
 
 
+def _run_rc(cmd, timeout=20):
+    """(returncode, stdout, stderr); returncode None if it could not run.
+
+    _run drops the exit code, so a failed command reads exactly
+    like a successful one with empty output. Callers where empty
+    output could read as an all-clear (apt: 0 pending = CURRENT)
+    must use this and check the code.
+    """
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return None, "", "%s: %s" % (type(e).__name__, e)
+
+
 def _http_json(url, timeout=10, headers=None):
     req = urllib.request.Request(url, headers={"User-Agent": "deathstar-bridge/1.0",
                                                **(headers or {})})
@@ -89,7 +104,16 @@ def _dpkg_packages():
 
 def _apt_pending():
     """Pending updates from the EXISTING apt lists. Never apt update."""
-    out = _run(["apt", "list", "--upgradable"], timeout=60)
+    rc, out, err = _run_rc(["apt", "list", "--upgradable"], timeout=60)
+    # A failed apt (broken lists, lock, missing binary) prints
+    # nothing parseable; without the exit code that read as
+    # 0 pending = CURRENT. Failed = unknown, counts None.
+    apt_error = None
+    if rc != 0:
+        apt_error = ("apt list --upgradable failed (%s)%s"
+                     % ("exit %s" % rc if rc is not None else "could not run",
+                        ": " + err[:200] if err else ""))
+        out = ""
     pending = []
     for line in out.splitlines():
         # name/suite1,suite2 candidate arch [upgradable from: installed]
@@ -110,8 +134,11 @@ def _apt_pending():
     newest = max((_mtime(str(p)) or 0) for p in lists) if lists else None
     stamp = _mtime("/var/lib/apt/periodic/update-stamp")
     return {"pending": pending,
-            "count": len(pending),
-            "security_count": sum(1 for p in pending if p["security"]),
+            "count": None if apt_error else len(pending),
+            "security_count": (None if apt_error else
+                               sum(1 for p in pending if p["security"])),
+            "error": apt_error,
+            "unknown": bool(apt_error),
             "lists_newest": newest or None,
             "update_stamp": stamp,
             "unattended_enabled": _run(["systemctl", "is-enabled", "unattended-upgrades"]) or None,
@@ -165,7 +192,7 @@ HOST_SOFTWARE = [
 ]
 
 
-def _host_rows(pkgs, pending):
+def _host_rows(pkgs, pending, apt_error=None):
     by_name = {p["name"]: p for p in pkgs}
     pend = {p["name"]: p for p in pending}
     rows = []
@@ -178,6 +205,15 @@ def _host_rows(pkgs, pending):
                      "note": note,
                      "update": ({"state": "update", "detail": up["candidate"],
                                  "security": up["security"]} if up else
+                                {"state": "unknown",
+                                 "detail": ("apt check failed (%s); update "
+                                            "state unknown, not current"
+                                            % apt_error),
+                                 "priority": "unknown",
+                                 "priority_detail": ("apt check failed; "
+                                                     "security priority "
+                                                     "unknown, not all-clear")}
+                                if apt_error else
                                 {"state": "current", "detail": "no apt candidate"})})
     # pychromecast lives in a venv, not dpkg.
     v = _run(["/home/r2-d2/cast-venv/bin/python", "-c",
@@ -243,16 +279,39 @@ def _ghcr(repo, tag):
                      "application/vnd.docker.distribution.manifest.list.v2+json,"
                      "application/vnd.oci.image.manifest.v1+json,"
                      "application/vnd.docker.distribution.manifest.v2+json"}
-    d, _h = _http_json("https://ghcr.io/v2/%s/tags/list?n=1000" % repo, headers=hdr)
+    try:
+        d, _h = _http_json("https://ghcr.io/v2/%s/tags/list?n=1000" % repo,
+                           headers=hdr)
+    except urllib.error.HTTPError as e:
+        e._bridge_stage = "repository"
+        raise
     tags = d.get("tags") or []
     req = urllib.request.Request("https://ghcr.io/v2/%s/manifests/%s" % (repo, tag),
                                  method="HEAD",
                                  headers={"User-Agent": "deathstar-bridge/1.0", **hdr})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return tags, r.headers.get("Docker-Content-Digest")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return tags, r.headers.get("Docker-Content-Digest")
+    except urllib.error.HTTPError as e:
+        e._bridge_stage = "tag"
+        raise
 
 
-def _check_image(ref, local_digest, has_registry_digest, created=None):
+def _norm_repo(repo):
+    """Repo name comparable across ref and RepoDigest spellings."""
+    repo = (repo or "").strip().lower()
+    for prefix in ("docker.io/", "registry-1.docker.io/",
+                   "index.docker.io/"):
+        if repo.startswith(prefix):
+            repo = repo[len(prefix):]
+            break
+    if repo and "/" not in repo:
+        repo = "library/" + repo
+    return repo
+
+
+def _check_image(ref, local_digest, has_registry_digest, created=None,
+                 digest_repo=None):
     """Return an honest update verdict for one image reference."""
     pinned_digest = None
     if "@" in ref:
@@ -263,15 +322,30 @@ def _check_image(ref, local_digest, has_registry_digest, created=None):
     else:
         repo, tag = ref, "latest"
     if not has_registry_digest:
-        return {"state": "local", "detail": "built on the Pi; no registry to ask",
+        # No RepoDigest: never pulled from (or pushed to) a
+        # registry under any name. That, and only that, proves a
+        # local build without asking a registry.
+        return {"state": "local",
+                "detail": "built on the Pi; no RepoDigest, no registry to ask",
                 "repo": repo, "tag": tag}
+    if digest_repo and _norm_repo(digest_repo) != _norm_repo(repo):
+        # Pulled under a different name, then retagged/built on
+        # locally: the registry has no repository for THIS ref,
+        # so a 404 for it would say nothing about upstream.
+        return {"state": "local", "repo": repo, "tag": tag,
+                "detail": ("locally built/retagged as %s; its RepoDigest "
+                           "belongs to %s, so there is no registry "
+                           "repository for this ref to check"
+                           % (repo, digest_repo))}
     registry = "docker.io"
     if "/" in repo and ("." in repo.split("/")[0] or ":" in repo.split("/")[0]):
         registry, repo = repo.split("/", 1)
+    stage = "repository"
     try:
         if registry in ("docker.io", "registry-1.docker.io", "index.docker.io"):
             hub_repo = repo if "/" in repo else "library/" + repo
             tags = _hub_tags(hub_repo)
+            stage = "tag"
             remote_digest, pushed = _hub_digest(hub_repo, tag)
         elif registry == "ghcr.io":
             tags, remote_digest = _ghcr(repo, tag)
@@ -284,11 +358,32 @@ def _check_image(ref, local_digest, has_registry_digest, created=None):
                                        "unknown, not all-clear"}
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            # A locally built image still carries a RepoDigest, so it
-            # reaches the registry check; the registry simply has no
-            # such repository. That is a local build, not an error.
-            return {"state": "local", "repo": repo, "tag": tag,
-                    "detail": "built on the Pi; not in any registry"}
+            # Reaching here means a RepoDigest for this very repo
+            # is on record: the image WAS pulled from this
+            # registry (a proven local build/retag returned
+            # "local" above without asking). A 404 now means the
+            # repository/tag was deleted, renamed, or made
+            # private upstream -- unknown, never a local build
+            # and never an all-clear.
+            stage = getattr(e, "_bridge_stage", stage)
+            if stage == "tag":
+                detail = ("registry repository %s exists but tag %s "
+                          "is gone (HTTP 404) -- deleted or renamed "
+                          "upstream; this image was pulled (RepoDigest "
+                          "on record), so it is not a proven local "
+                          "build; update state unknown, not all-clear"
+                          % (repo, tag))
+            else:
+                detail = ("registry has no repository %s (HTTP 404) "
+                          "-- deleted, renamed, or made private "
+                          "upstream; this image was pulled (RepoDigest "
+                          "on record), so it is not a proven local "
+                          "build; update state unknown, not all-clear"
+                          % repo)
+            return {"state": "unknown", "repo": repo, "tag": tag,
+                    "detail": detail, "priority": "unknown",
+                    "priority_detail": detail + "; security priority "
+                                       "unknown, not all-clear"}
         detail = "registry check failed (HTTP %s)" % e.code
         return {"state": "error", "repo": repo, "tag": tag,
                 "detail": detail, "priority": "unknown",
@@ -819,6 +914,7 @@ def _containers():
                               labels.get("org.opencontainers.image.version") or None),
             "app_version": apps.get(short) or apps.get(name),
             "_digest": digests[0].split("@", 1)[1] if digests and "@" in digests[0] else None,
+            "_digest_repo": digests[0].split("@", 1)[0] if digests and "@" in digests[0] else None,
             "_has_digest": bool(digests),
             "_created": im.get("Created"),
             "identity": None,
@@ -838,6 +934,7 @@ def _containers():
                                         "fing/fing-agent:latest on disk")
                 if td and "@" in td[0]:
                     rows[-1]["_digest"] = td[0].split("@", 1)[1]
+                    rows[-1]["_digest_repo"] = td[0].split("@", 1)[0]
                     rows[-1]["_has_digest"] = True
                 else:
                     rows[-1]["_identity_unknown"] = (
@@ -856,7 +953,8 @@ def _containers():
                     "priority_detail": row["_identity_unknown"],
                     "detail": row["_identity_unknown"]}
         v = _check_image(row["image"], row["_digest"], row["_has_digest"],
-                         created=row.get("_created"))
+                         created=row.get("_created"),
+                         digest_repo=row.get("_digest_repo"))
         if row.get("identity"):
             v["detail"] = (row["identity"] + "; " + (v.get("detail") or ""))
         if v.get("state") in ("error", "unknown") and not v.get("priority"):
@@ -884,6 +982,7 @@ def _containers():
     for r, v in zip(rows, verdicts):
         r["update"] = v
         r.pop("_digest"), r.pop("_has_digest"), r.pop("_created", None)
+        r.pop("_digest_repo", None)
         r.pop("_identity_unknown", None)
     rows.sort(key=lambda r: r["name"].lower())
     used = {c["Image"] for c in cs}
@@ -979,6 +1078,142 @@ def _scan_image_mismatches(containers, manifest, scan):
     return mismatches
 
 
+def _live_scan_images(scan):
+    return [im for im in (scan or {}).get("images") or []
+            if im.get("role") in ("running", "cron")]
+
+
+def _unscanned_live(containers, manifest, scan,
+                    versions_checked_at=None):
+    """Running/cron images with no CVE scan row at all.
+
+    The mismatch check above only sees scan rows whose image
+    changed; a container added since the last scan (or a cron /
+    manifest entry the scan never covered) has no scan row, so
+    nothing flagged it and the header totals silently excluded
+    it. A container is covered by a scan row of the same name
+    (a changed image_id there is the mismatch case, not this
+    one), or -- renamed/replaced with the identical image -- by
+    a same-ref, same-image_id row whose scanned container is no
+    longer present. A second container sharing a still-present
+    container's image is NOT covered by that container's row:
+    it was not in the last scan or its totals.
+    Returns [{name, image, role, container, key, detail}].
+    """
+    live = _live_scan_images(scan)
+    by_name = {im.get("name"): im for im in live}
+    by_key = {im.get("key"): im for im in live}
+    present = {c.get("container") for c in containers or []}
+    # Timing guards: a container list / manifest that predates
+    # the scan may show a ghost removed before the scan ran --
+    # the scan inventory would have covered it had it still
+    # existed then, so its absence proves removal, not an
+    # unscanned image. Only a list at least as fresh as the
+    # scan proves "present but never scanned".
+    scan_at = (scan or {}).get("generated_at")
+    containers_proven = not (
+        isinstance(scan_at, (int, float))
+        and isinstance(versions_checked_at, (int, float))
+        and versions_checked_at < scan_at)
+    manifest_at = (manifest or {}).get("generated_at")
+    manifest_proven = not (
+        isinstance(scan_at, (int, float))
+        and isinstance(manifest_at, (int, float))
+        and manifest_at < scan_at)
+    unscanned = []
+    for c in containers or []:
+        if not containers_proven:
+            break
+        if by_name.get(c.get("container")) is not None:
+            continue
+        covered = any(
+            im.get("ref") == c.get("image")
+            and im.get("name") not in present
+            and c.get("image_id")
+            and im.get("image_id") == c.get("image_id")
+            for im in live)
+        if covered:
+            continue
+        same = next((im for im in live
+                     if c.get("image_id")
+                     and im.get("image_id") == c.get("image_id")), None)
+        detail = ("no CVE scan on record for this container (added "
+                  "since the last image scan, or the scan did not "
+                  "cover it); its CVE state is unknown, not "
+                  "all-clear -- rescan needed")
+        if same is not None:
+            detail += ("; the same image_id was scanned as %s, but "
+                       "this container is not in the last scan or "
+                       "its totals" % same.get("name"))
+        unscanned.append({"name": c.get("container") or c.get("name"),
+                          "image": c.get("image"), "role": "running",
+                          "container": c.get("container"), "key": None,
+                          "detail": detail})
+    flagged = {u["container"] for u in unscanned}
+    for e in (manifest or {}).get("entries") or []:
+        if not manifest_proven:
+            break
+        if e.get("role") not in ("running", "cron"):
+            continue
+        if by_key.get(e.get("key")) is not None:
+            continue
+        if e.get("container") and e.get("container") in present:
+            # The container row above decides: already flagged
+            # unscanned, covered under another key, or a mismatch.
+            continue
+        if e.get("container") in flagged:
+            continue
+        unscanned.append({
+            "name": e.get("name") or e.get("ref"),
+            "image": e.get("ref"), "role": e.get("role"),
+            "container": e.get("container"), "key": e.get("key"),
+            "detail": ("no CVE scan on record for this %s image "
+                       "(added since the last image scan, or the "
+                       "scan did not cover it); its CVE state is "
+                       "unknown, not all-clear -- rescan needed"
+                       % e.get("role"))})
+    return unscanned
+
+
+def _orphan_scan_images(containers, manifest, scan,
+                        manifest_stale=False, versions_checked_at=None):
+    """Scan rows for images a fresher manifest no longer lists.
+
+    Only proven when the manifest is fresh, not error-marked,
+    and at least as new as the scan (e.g. a manifest-only run
+    after a container was removed): then the row's counts -- or
+    its high CVE item -- describe an image that is no longer
+    running/cron, so totals are unknown and the item reads
+    unknown, not a current high. A fresher Versions container
+    list that still shows the container overrides the manifest.
+    """
+    manifest = manifest or {}
+    scan = scan or {}
+    man_at = manifest.get("generated_at")
+    scan_at = scan.get("generated_at")
+    if (manifest_stale or manifest.get("inventory_error")
+            or not isinstance(man_at, (int, float))
+            or not isinstance(scan_at, (int, float))
+            or man_at < scan_at):
+        return []
+    manifest_keys = {e.get("key") for e in manifest.get("entries") or []}
+    versions_fresher = (isinstance(versions_checked_at, (int, float))
+                        and versions_checked_at > man_at)
+    orphans = []
+    for im in _live_scan_images(scan):
+        if im.get("key") in manifest_keys:
+            continue
+        if versions_fresher and any(
+                c.get("container") == im.get("name")
+                or (c.get("image") == im.get("ref")
+                    and c.get("image_id")
+                    and c.get("image_id") == im.get("image_id"))
+                for c in containers or []):
+            continue
+        orphans.append(im)
+    return orphans
+
+
 def _security_items(containers, apt, mon, versions_checked_at=None):
     """Everything the Security tab + daily audit must not miss.
 
@@ -1061,7 +1296,22 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                                     if scan.get("grype_db_error") else ""))})
     mismatch_by_id = {id(im): (label, aid) for im, label, aid in
                       _scan_image_mismatches(containers, manifest, scan)}
+    orphan_ids = {id(im) for im in _orphan_scan_images(
+        containers, manifest, scan,
+        manifest_stale=bool(mon.get("manifest_stale")),
+        versions_checked_at=versions_checked_at)}
     for im in live_images:
+        if id(im) in orphan_ids:
+            items.append({
+                "kind": "scan-orphan", "name": im.get("name"),
+                "image": im.get("ref"), "priority": "unknown",
+                "detail": ("last CVE scan covers this image, but a "
+                           "fresher local-image manifest no longer "
+                           "lists it as running/cron; whether it is "
+                           "still present is unknown, so its scan "
+                           "result is not counted as current -- "
+                           "rescan needed")})
+            continue
         if id(im) in mismatch_by_id:
             label, aid = mismatch_by_id[id(im)]
             items.append({
@@ -1104,6 +1354,17 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                     ("; KEV with no fix available: %s"
                      % ", ".join(unfixable)) if unfixable else "",
                     ("; e.g. " + top) if top else "")})
+    # A container/cron image with no scan row at all (added since
+    # the last scan) is unknown, never silently absent. When the
+    # scan covered nothing at all, the global scan-stale /
+    # scan-empty / inventory-error items above already say so;
+    # per-image duplicates would only bury them.
+    if live_images:
+        for u in _unscanned_live(containers, manifest, scan,
+                                 versions_checked_at=versions_checked_at):
+            items.append({"kind": "scan-unscanned", "name": u["name"],
+                          "image": u["image"], "priority": "unknown",
+                          "detail": u["detail"]})
     # Images already flagged as a release/repush from the container
     # check (ntopng/Fing verdicts are overlaid from the manifest)
     # must not be duplicated as upstream-drift below.
@@ -1160,7 +1421,16 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                           "priority": "unknown", "detail": b.get("detail"),
                           "current": b.get("installed"),
                           "latest": b.get("upstream_latest")})
-    for pend in (apt or {}).get("pending") or []:
+    apt = apt or {}
+    apt_err = apt.get("error") or (
+        "apt check failed" if apt.get("unknown")
+        or ("count" in apt and apt.get("count") is None) else None)
+    if apt_err:
+        items.append({"kind": "apt-unknown", "name": "OS packages (apt)",
+                      "priority": "unknown",
+                      "detail": ("%s; pending OS/security updates are "
+                                 "unknown, not all-clear" % apt_err)})
+    for pend in apt.get("pending") or []:
         if pend.get("security_check_required"):
             items.append({"kind": "host-browser", "name": pend["name"],
                           "priority": "unknown",
@@ -1242,7 +1512,55 @@ def _overlay_monitoring(data):
                           "CVE state is unknown, not all-clear"
                           % ((e.get("image_id") or "missing")[:19],
                              (im.get("image_id") or "missing")[:19]))}
+    # A manifest newer than the cached Versions row is the fresher
+    # authority on what is actually running. If it shows a
+    # different image for a container (recreated since the cache
+    # was written), or no longer lists the container at all, the
+    # cached row's scan counts describe the old image: showing
+    # them until the next Versions refresh would contradict the
+    # mismatch/orphan unknown the Security items and header
+    # totals already report. The row itself reads unknown.
+    manifest_running = {e.get("container"): e
+                        for e in manifest.get("entries") or []
+                        if e.get("role") == "running"}
+    manifest_at = manifest.get("generated_at")
+    checked_at = data.get("checked_at")
+    manifest_newer = (isinstance(manifest_at, (int, float))
+                      and (not isinstance(checked_at, (int, float))
+                           or manifest_at > checked_at))
+    manifest_trusted = (manifest_newer and manifest.get("entries")
+                        and not mon.get("manifest_stale")
+                        and not manifest_inv_err)
     for c in data.get("containers") or []:
+        if manifest_trusted:
+            entry = manifest_running.get(c.get("container"))
+            if entry is None:
+                c["scan"] = {
+                    "unknown": True, "stale": True,
+                    "error": ("fresher local-image manifest (newer "
+                              "than this cached Versions row) no "
+                              "longer lists this container; the old "
+                              "scan counts are not shown and its CVE "
+                              "state is unknown, not all-clear -- "
+                              "refresh Versions / rescan needed")}
+                continue
+            if not entry.get("image_id") \
+                    or entry.get("image_id") != c.get("image_id"):
+                c["scan"] = {
+                    "unknown": True, "stale": True,
+                    "error": ("fresher local-image manifest (newer "
+                              "than this cached Versions row) shows "
+                              "a different image for this container "
+                              "(manifest %s, cached row %s); the old "
+                              "scan counts do not describe the "
+                              "running image and are not shown -- "
+                              "refresh Versions / rescan needed, CVE "
+                              "state unknown, not all-clear"
+                              % (str(entry.get("image_id")
+                                     or "missing")[:19],
+                                 str(c.get("image_id")
+                                     or "missing")[:19]))}
+                continue
         im = scan_by_ref.get(c.get("image"))
         if im is None:  # Fing/speedtest refs differ in form; match by name
             im = next((x for x in scan.get("images") or []
@@ -1270,6 +1588,26 @@ def _overlay_monitoring(data):
                           "CVE state is unknown, not all-clear"
                           % (str(c.get("image_id") or "missing")[:19],
                              str(im.get("image_id") or "missing")[:19]))}
+    # No scan row at all (new container / cron image): the row
+    # itself reads unknown with the reason, overriding any scan
+    # inherited by shared ref from a different container.
+    unscanned = _unscanned_live(data.get("containers") or [],
+                                manifest, scan,
+                                versions_checked_at=data.get("checked_at"))
+    unscanned_by_container = {u["container"]: u for u in unscanned
+                              if u.get("container")}
+    unscanned_by_key = {u["key"]: u for u in unscanned if u.get("key")}
+    for c in data.get("containers") or []:
+        u = unscanned_by_container.get(c.get("container"))
+        if u is not None:
+            c["scan"] = {"unknown": True, "stale": True,
+                         "error": u["detail"]}
+    for e in entries:
+        u = unscanned_by_key.get(e.get("key")) \
+            or unscanned_by_container.get(e.get("container"))
+        if u is not None and not e.get("scan"):
+            e["scan"] = {"unknown": True, "stale": True,
+                         "error": u["detail"]}
     # ntopng (local build) has no registry verdict of its own in
     # _check_image, and Fing's is only proven when its identity is;
     # their upstream verdict is the manifest comparison (ntop
@@ -1457,20 +1795,65 @@ def _overlay_monitoring(data):
                            "checked_at": manifest_checked}
     data["local_images"] = entries
     data["host_browsers"] = manifest.get("host_browsers") or []
-    # Header totals guard, same image_id logic as the rows above:
-    # totals_running_cron sums the scanned images, so if any
-    # running/cron image has changed since the scan (or identity
-    # cannot be proven) those counts describe images that are no
-    # longer running. The header must read unknown, never the old
-    # counts -- and never zero counts when a scan covering live
-    # images carries no totals at all.
+    # Header totals guard, same coverage logic as the rows and
+    # Security items above: totals_running_cron sums the scanned
+    # images, so the counts are only the current totals when the
+    # scan actually covered exactly the current running/cron set
+    # and every scan succeeded. Otherwise the header reads
+    # unknown with the reason -- never the old counts, and never
+    # zero counts fabricated from an empty/failed first run
+    # (the monitor's error stub carries totals {} and a fresh
+    # generated_at, which used to render as "critical 0, high 0,
+    # KEV 0"). A merely stale scan or a failed Grype DB update
+    # keeps its counts, labelled as such in the header.
     totals_mismatch = _scan_image_mismatches(
         data.get("containers") or [], manifest, scan)
     scan_totals = scan.get("totals_running_cron")
-    totals_unknown = bool(totals_mismatch) or bool(
-        scan and any(im.get("role") in ("running", "cron")
-                     for im in scan.get("images") or [])
-        and not (isinstance(scan_totals, dict) and scan_totals))
+    live_scan = _live_scan_images(scan)
+    orphans = _orphan_scan_images(
+        data.get("containers") or [], manifest, scan,
+        manifest_stale=bool(mon.get("manifest_stale")),
+        versions_checked_at=data.get("checked_at"))
+    scan_errors = [im for im in live_scan if im.get("error")]
+    totals_reasons = []
+    if not scan or not scan.get("generated_at"):
+        totals_reasons.append("no image scan on record")
+    elif not live_scan:
+        totals_reasons.append(
+            "last scan covered no running/cron image")
+    if scan.get("inventory_error") or manifest.get("inventory_error"):
+        totals_reasons.append(
+            "last image-monitor run could not prove the Docker "
+            "inventory; previous findings are preserved, current "
+            "totals are unknown")
+    if scan.get("generated_at") and not (
+            isinstance(scan_totals, dict) and all(
+                isinstance(scan_totals.get(k), int)
+                and not isinstance(scan_totals.get(k), bool)
+                for k in ("fixable_critical", "fixable_high", "kev"))):
+        # Only when a scan exists: with no scan on record the
+        # reason above already says so, and "totals missing"
+        # would imply counts existed and were lost.
+        totals_reasons.append("scan totals missing or incomplete")
+    if totals_mismatch:
+        totals_reasons.append(
+            "image changed since the scan (%s)"
+            % ", ".join(str(im.get("name"))
+                        for im, _label, _aid in totals_mismatch))
+    if unscanned and live_scan:
+        totals_reasons.append(
+            "not scanned yet (%s); totals do not include it"
+            % ", ".join(str(u["name"]) for u in unscanned))
+    if orphans:
+        totals_reasons.append(
+            "scan includes an image a fresher manifest no longer "
+            "lists (%s)"
+            % ", ".join(str(im.get("name")) for im in orphans))
+    if scan_errors:
+        totals_reasons.append(
+            "CVE scan failed for %s; totals are partial"
+            % ", ".join(str(im.get("name")) for im in scan_errors))
+    totals_unknown = bool(totals_reasons)
     data["image_scan"] = {
         "generated_at": scan.get("generated_at"),
         "age_seconds": mon["scan_age_seconds"], "stale": mon["scan_stale"],
@@ -1480,8 +1863,10 @@ def _overlay_monitoring(data):
         or manifest.get("inventory_error"),
         "totals_running_cron": None if totals_unknown else scan_totals,
         "totals_unknown": totals_unknown,
+        "totals_unknown_reason": "; ".join(totals_reasons) or None,
         "totals_mismatch": [im.get("name")
                             for im, _label, _aid in totals_mismatch],
+        "totals_unscanned": [u["name"] for u in unscanned],
         "manifest_generated_at": manifest.get("generated_at"),
         "manifest_age_seconds": mon.get("manifest_age_seconds"),
         "manifest_stale": mon.get("manifest_stale")}
@@ -1514,9 +1899,12 @@ def _collect():
     compose = _run(["docker", "compose", "version", "--short"])
     docker["compose"] = compose or None
     pend = {p["name"]: p for p in apt["pending"]}
-    docker["pending"] = [pend[n] for n in ("docker-ce", "docker-ce-cli",
-                                           "containerd.io", "docker-compose-plugin")
-                         if n in pend]
+    docker["pending"] = (None if apt.get("error") else
+                         [pend[n] for n in ("docker-ce", "docker-ce-cli",
+                                            "containerd.io",
+                                            "docker-compose-plugin")
+                          if n in pend])
+    docker["pending_unknown"] = bool(apt.get("error"))
     rules_mtime = None
     out = _run(["docker", "exec", "internet-monitoring-suricata-1", "stat", "-c", "%Y",
                 "/var/lib/suricata/rules/suricata.rules"])
@@ -1543,7 +1931,8 @@ def _collect():
         },
         "apt": apt, "docker": docker, "containers": containers, "images": images,
         "security_updates": [],
-        "host": _host_rows(pkgs, apt["pending"]), "packages": pkgs,
+        "host": _host_rows(pkgs, apt["pending"], apt.get("error")),
+        "packages": pkgs,
         "suricata_rules": rules_mtime,
     }
 

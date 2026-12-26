@@ -866,7 +866,10 @@ def main():
         log("inventory failed, preserving previous reports: " + detail)
         mark = {"at": time.time(), "detail": detail}
         for path, stub in ((MANIFEST, {"entries": [], "host_browsers": []}),
-                           (SUMMARY, {"images": [], "totals_running_cron": {}})):
+                           # totals None, never {}: an empty dict
+                           # rendered as zero CVEs in the header.
+                           (SUMMARY, {"images": [],
+                                      "totals_running_cron": None})):
             try:
                 data = json.loads(path.read_text())
                 if not isinstance(data, dict):
@@ -895,7 +898,7 @@ def main():
                     raise ValueError("not an object")
             except Exception:
                 data = {"generated_at": time.time(), "images": [],
-                        "totals_running_cron": {}}
+                        "totals_running_cron": None}
             data["inventory_error"] = {"at": time.time(), "detail": detail}
             atomic_json(SUMMARY, data)
             return 2

@@ -988,7 +988,7 @@ return r;};})();
 
     <section class="card s4">
       <h2 data-detail="alerts">Alerts</h2>
-      <div id="alerts"><div class="clear">ALL CLEAR</div></div>
+      <div id="alerts"><div class="kv"><span>checking alerts&hellip;</span><b>UNKNOWN</b></div></div>
     </section>
 
     <section class="card s6">
@@ -1316,7 +1316,7 @@ return r;};})();
       <section class="card s12">
         <h2>Gatekeeper &mdash; unlock Pi <b id="gk-status">LOADING</b></h2>
         <div id="gk-head"><div class="kv"><span>contacting gatekeeper&hellip;</span><b>&mdash;</b></div></div>
-        <div class="fing-note">Read-only live pull from gatekeeper&rsquo;s own status API over the LAN, refreshed every 5 seconds while this tab is open. No unlock page yet &mdash; vitals, software and updates only.</div>
+        <div class="fing-note">Live pull from gatekeeper&rsquo;s own API over the LAN, refreshed every 5 seconds while this tab is open. Cleanup, update and command buttons below ask first and run allowlisted actions on gatekeeper; the browser never holds gatekeeper&rsquo;s token.</div>
       </section>
       <section class="card s4">
         <h2>Vitals</h2>
@@ -1333,7 +1333,36 @@ return r;};})();
       <section class="card s12">
         <h2>Operating system updates <b id="gk-updates-count">&mdash;</b></h2>
         <div id="gk-updates"></div>
-        <div class="fing-note">From the apt lists already on gatekeeper; opening this tab never runs apt update. Unattended security updates handle themselves.</div>
+        <div id="gk-update-job"></div>
+        <button class="cleanup-master" id="gk-update-all">UPDATE EVERYTHING</button>
+        <div class="fing-note">List above is from the apt lists already on gatekeeper; opening this tab never runs apt update. UPDATE EVERYTHING asks first, then runs apt-get update + full-upgrade (existing configs kept) + autoremove on gatekeeper, checks the bootloader EEPROM without staging it, and never reboots on its own &mdash; if a reboot is needed it says so here and offers it separately.</div>
+      </section>
+      <section class="card s12" id="gk-cleanup">
+        <h2>Gatekeeper cleanup &mdash; reclaim disk <b id="gk-cleanup-total">&mdash;</b></h2>
+        <div class="admin-note">Sizes are live from gatekeeper. Each button asks first. The unlock directory (config, certs, keys, backups), gatekeeper API code/token, SSH/Tailscale state, apt lists and kernels are never touched. No Docker on gatekeeper, so no Docker category.</div>
+        <div id="gk-cleanup-list"><div class="kv"><span>loading cleanup inventory&hellip;</span><b>&mdash;</b></div></div>
+        <button class="cleanup-master" id="gk-cleanup-all">CLEAN EVERYTHING</button>
+        <button class="mini-btn" id="gk-cleanup-refresh">Refresh sizes</button>
+        <div class="admin-log" id="gk-cleanup-log">No gatekeeper cleanup run yet.</div>
+      </section>
+      <section class="card s12" id="gk-command">
+        <h2>Gatekeeper command <b>USE WITH CARE</b></h2>
+        <div class="admin-note">The unlock site and the unlock service are the same thing (gatekeeper-unlock.service), so one button restarts both. Every button asks first and runs an allowlisted action on gatekeeper via its token API; nothing here can run arbitrary commands. deathstar.core is never touched by these.</div>
+        <div class="admin-groups">
+          <div class="admin-group">
+            <h3>Unlock site</h3>
+            <button class="admin-btn danger" id="gk-restart-unlock">Restart unlock site<small>gatekeeper-unlock.service &mdash; the unlock page itself</small></button>
+          </div>
+          <div class="admin-group">
+            <h3>Gatekeeper API</h3>
+            <button class="admin-btn" id="gk-restart-api">Restart gatekeeper API<small>gatekeeper-api.service &mdash; this tab&rsquo;s data feed</small></button>
+          </div>
+          <div class="admin-group">
+            <h3>Appliance</h3>
+            <button class="admin-btn danger" id="gk-reboot">Reboot gatekeeper<small>unlock page down ~1 minute; deathstar.core unaffected</small></button>
+          </div>
+        </div>
+        <div class="admin-log" id="gk-command-log">No gatekeeper commands run yet.</div>
       </section>
     </div>
   </div>
@@ -2093,6 +2122,13 @@ async function tick(){
     if(!r.ok) throw new Error("http " + r.status);
     const payload = await r.json();
     const d = payload.data || {};
+    // A Prometheus/stats outage arrives as payload.error with
+    // data.ok === false and empty alerts/services: that is
+    // UNKNOWN, never the ALL CLEAR an empty alert list would
+    // otherwise render. No ok flag at all = no refresh yet.
+    const statsError = payload.error ||
+      (d.ok === false ? "Prometheus/stats refresh failed" :
+       d.ok !== true ? "awaiting first Prometheus/stats refresh" : null);
     lastUpdated = payload.updated ? payload.updated * 1000 : Date.now();
     lastData = d;
     fails = 0; $("banner").classList.remove("on");
@@ -2159,7 +2195,11 @@ async function tick(){
       if(jobs.length) $("services").insertAdjacentHTML("beforeend","<div class='card-foot'><b>"+up+" / "+jobs.length+"</b> service groups up"+(up===jobs.length?" · all reporting":" · <b>"+(jobs.length-up)+"</b> down")+"</div>"); }
 
     const al = d.alerts || [];
-    $("alerts").innerHTML = al.length
+    $("alerts").innerHTML = statsError
+      ? "<div class='alert-item'><b>UNKNOWN</b> &mdash; alert state unknown, not all-clear<br>" +
+        esc(statsError) + "</div><div class='clear-sub'>Prometheus/stats data is not current; " +
+        "<b>0</b> alerts firing cannot be claimed.</div>"
+      : al.length
       ? al.map(a => "<div class='alert-item' data-detail='alerts' data-key='" + esc(a.name) + "' title='Click for details'><b>" + esc(a.name) + "</b> &mdash; " + esc(a.state) +
           (a.summary ? "<br>" + esc(a.summary) : "") + "</div>").join("")
       : "<div class='clear'>ALL CLEAR</div><div class='clear-sub'><b>0</b> alerts firing · <b>" +
@@ -2191,7 +2231,11 @@ async function tick(){
     }
   }catch(e){
     fails++;
-    if(fails >= 2) $("banner").classList.add("on");
+    if(fails >= 2){
+      $("banner").classList.add("on");
+      $("alerts").innerHTML = "<div class='alert-item'><b>UNKNOWN</b> &mdash; alert state unknown, not all-clear<br>" +
+        "stats request failing; last alert state is not current.</div>";
+    }
   }
 }
 
@@ -2993,7 +3037,7 @@ function renderSecurityUpdates(containers, d){
   const scan = (d && d.image_scan) || {};
   const rest = ups.length - ups.filter(c => c.update.priority === "high").length;
   html += "<div class='sec-foot'><div>Last image CVE scan <b>" +
-    (scan.generated_at ? agoStr(scan.generated_at) + (scan.stale ? " — STALE, state unknown" : "") : "never — state unknown") +
+    (scan.generated_at ? agoStr(scan.generated_at) + (scan.stale ? " — STALE, state unknown" : "") + (scan.inventory_error ? " — last monitor run failed, state unknown" : (scan.totals_unknown ? " — totals unknown, rescan needed" : "")) : "never — state unknown") +
     "</b></div>" +
     (rest ? "<div>Other updates waiting <b>" + rest + " — see Versions tab</b></div>" : "") +
     "</div>";
@@ -3064,38 +3108,65 @@ function renderVersions(j){
   const containers = d.containers || [], host = d.host || [];
   const imageUpdates = containers.filter(c => c.update && (c.update.state === "update" || c.update.state === "repushed")).length;
   const eepromUpdate = sys.eeprom && sys.eeprom.status && !/up to date/i.test(sys.eeprom.status) ? 1 : 0;
-  const total = (apt.count || 0) + imageUpdates + eepromUpdate;
+  // A failed apt check carries count null + error: unknown,
+  // never 0 waiting / CURRENT / ALL CURRENT.
+  const aptUnknown = !!(apt.error || apt.unknown ||
+    apt.count === null || apt.count === undefined);
+  const total = (aptUnknown ? 0 : (apt.count || 0)) + imageUpdates + eepromUpdate;
   const secItems = d.security_updates || [];
   const highCount = secItems.filter(i => i.priority === "high").length;
   const unknownCount = secItems.filter(i => i.priority === "unknown").length;
+  const unknownShown = unknownCount +
+    (aptUnknown && !secItems.some(i => i.kind === "apt-unknown") ? 1 : 0);
   const imgScan = d.image_scan || {};
   const scanTotals = imgScan.totals_running_cron || {};
-  // Totals are unknown when a running/cron image changed since the
-  // scan (image_id mismatch): the old counts describe images no
-  // longer running, so the header says unknown, never those counts
-  // and never zeroes in their place.
+  // Totals are unknown whenever the scan did not provably cover
+  // exactly the current running/cron set (image changed, new
+  // container not scanned yet, scan failed/empty, monitor could
+  // not prove the inventory): the header says unknown with the
+  // backend's reason, never the old counts and never zeroes in
+  // their place. The missing/incomplete and inventory_error
+  // checks are defence in depth for a failed first monitor run,
+  // whose stub carries a fresh generated_at and totals {} -- and
+  // for partial totals, whose absent keys must not render as 0.
+  const totalsMissing = !imgScan.totals_running_cron ||
+    ["fixable_critical", "fixable_high", "kev"].some(k =>
+      typeof scanTotals[k] !== "number" || !isFinite(scanTotals[k]));
   const totalsUnknown = imgScan.totals_unknown === true ||
-    (imgScan.generated_at && !imgScan.totals_running_cron);
+    !!imgScan.inventory_error ||
+    (!!imgScan.generated_at && totalsMissing);
   const totalsMismatch = (imgScan.totals_mismatch || []).filter(Boolean);
+  const totalsReason = imgScan.totals_unknown_reason ||
+    (totalsMismatch.length ? "image changed since the scan (" + totalsMismatch.join(", ") + ")" :
+     totalsMissing ? "scan totals missing or incomplete in the scan record" :
+     "scan state unknown");
+  // Wording: "old counts not shown" only when counts existed but
+  // no longer cover the running set; missing totals never had
+  // counts to withhold.
+  const totalsSuffix = /image changed|not scanned yet|no longer lists|scan failed|inventory/.test(totalsReason)
+    ? "; old counts not shown, rescan needed"
+    : "; no counts to show, rescan needed";
   $("versions-summary").textContent = highCount ?
     highCount + " SECURITY ITEM" + (highCount === 1 ? "" : "S") :
-    (unknownCount ? unknownCount + " UNKNOWN — CHECK" :
+    (unknownShown ? unknownShown + " UNKNOWN — CHECK" :
     (total ? total + " UPDATE" + (total === 1 ? "" : "S") + " AVAILABLE" : "ALL CURRENT"));
   setTabLabel("versions-tab-btn",total ? "Versions (" + total + ")" : "Versions");
   $("versions-head").innerHTML =
     kvRow("Checked", agoStr(d.checked_at) + " · " + new Date(d.checked_at*1000).toLocaleString("en-US")) +
-    kvRow("OS packages waiting", (apt.count || 0) + (apt.security_count ? " (" + apt.security_count + " security)" : "")) +
+    kvRow("OS packages waiting", aptUnknown ?
+      "unknown — apt check failed" + (apt.error ? ": " + apt.error : "") :
+      (apt.count || 0) + (apt.security_count ? " (" + apt.security_count + " security)" : "")) +
     kvRow("Container images with something newer", imageUpdates) +
     kvRow("Image CVE scan", imgScan.generated_at ?
       agoStr(imgScan.generated_at) + (imgScan.stale ? " — STALE (unknown, not all-clear)" : "") +
       (totalsUnknown ?
-        " · totals UNKNOWN — image changed since the scan" +
-        (totalsMismatch.length ? " (" + totalsMismatch.join(", ") + ")" : "") +
-        "; old counts not shown, rescan needed" :
+        " · totals UNKNOWN — " + totalsReason + totalsSuffix :
         " · fixable critical " + (scanTotals.fixable_critical || 0) +
         ", high " + (scanTotals.fixable_high || 0) +
-        ", KEV " + (scanTotals.kev || 0)) : "never — unknown, not all-clear") +
-    kvRow("Security items (high / unknown)", highCount + " / " + unknownCount) +
+        ", KEV " + (scanTotals.kev || 0) +
+        (imgScan.grype_db_updated === false ?
+          " · Grype DB update failed — newer CVEs unknown" : "")) : "never — totals unknown, not all-clear") +
+    kvRow("Security items (high / unknown)", highCount + " / " + unknownShown) +
     kvRow("Reboot required", apt.reboot_required ? "yes" : "no");
 
   const ee = sys.eeprom || {};
@@ -3110,17 +3181,21 @@ function renderVersions(j){
     kvRow("Installed packages", (sys.package_count || 0).toLocaleString("en-US")) +
     kvRow("Suricata rules (ET Open)", d.suricata_rules ? dayStr(d.suricata_rules) + " · " + agoStr(d.suricata_rules) : null);
 
-  let ah = kvRow("Packages waiting", apt.count) +
-    kvRow("Of those, security", apt.security_count) +
+  let ah = kvRow("Packages waiting", aptUnknown ? "unknown — apt check failed" : apt.count) +
+    kvRow("Of those, security", aptUnknown ? "unknown" : apt.security_count) +
+    (aptUnknown && apt.error ? kvRow("Apt error", apt.error) : "") +
     kvRow("Apt lists last refreshed", apt.update_stamp ? agoStr(apt.update_stamp) : (apt.lists_newest ? agoStr(apt.lists_newest) : null)) +
     kvRow("Unattended upgrades", (apt.unattended_enabled || "—") + (apt.unattended_last ? " · last ran " + agoStr(apt.unattended_last) : "")) +
     kvRow("Reboot required", apt.reboot_required ? "yes" : "no");
-  $("versions-apt-count").textContent = apt.count ? apt.count + " WAITING" : "CURRENT";
+  $("versions-apt-count").textContent = aptUnknown ? "UNKNOWN" :
+    apt.count ? apt.count + " WAITING" : "CURRENT";
   if((apt.pending || []).length){
     ah += "<details class='ver-details'><summary>Show the " + apt.pending.length + " waiting package" + (apt.pending.length === 1 ? "" : "s") + "</summary>" +
       "<div class='ver-scroll'><table class='fing-table ver-table'><thead><tr><th>Package</th><th>Installed</th><th>Candidate</th><th>Suite</th></tr></thead><tbody>" +
       apt.pending.map(p => "<tr><td class='ver-name'>" + esc(p.name) + (p.security_check_required ? " <span class='ver-badge unknown'>SECURITY-CHECK</span>" : (p.security ? " <span class='ver-badge update'>SECURITY</span>" : "")) + "</td><td data-label='Installed'>" + esc(p.installed) + "</td><td data-label='Candidate'>" + esc(p.candidate) + "</td><td data-label='Suite'>" + esc(p.suites) + "</td></tr>").join("") +
       "</tbody></table></div></details>";
+  } else if(aptUnknown) {
+    ah += "<div class='kv'><span>apt check failed; pending OS/security updates unknown, not all-clear</span><b>UNKNOWN</b></div>";
   } else {
     ah += "<div class='kv'><span>nothing waiting in the current apt lists</span><b>OK</b></div>";
   }
@@ -3146,7 +3221,8 @@ function renderVersions(j){
     kvRow("Compose", dk.compose ? "v" + dk.compose : null) +
     kvRow("containerd", dk.containerd) + kvRow("runc", dk.runc) +
     kvRow("docker-init", dk.docker_init) + kvRow("API", dk.api) + kvRow("Go", dk.go) +
-    kvRow("Apt updates waiting", (dk.pending || []).length ? dk.pending.map(p => p.name + " " + p.candidate).join(", ") : "none");
+    kvRow("Apt updates waiting", (aptUnknown || dk.pending_unknown) ? "unknown — apt check failed" :
+      (dk.pending || []).length ? dk.pending.map(p => p.name + " " + p.candidate).join(", ") : "none");
 
   const images = d.images || [];
   $("versions-images").innerHTML =
@@ -3292,7 +3368,8 @@ async function fetchGatekeeper(){
       gkKv([["Memory", gkBytes((v.mem_total||0)-(v.mem_avail||0))+" / "+gkBytes(v.mem_total)],
             ["Disk free", gkBytes(v.disk_free)+" of "+gkBytes(v.disk_total)],
             ["CPU", (v.cpus||"\u2014")+" cores"+(v.cpu_mhz?" @ "+fmt(v.cpu_mhz)+" MHz":"")],
-            ["Throttled now", v.throttled===true?"yes":v.throttled===false?"no":"\u2014"]]);
+            ["Throttled now", v.throttled===true?"yes":v.throttled===false?"no":"\u2014"],
+            ["Uptime", uptimeStr(v.uptime_s)]]);
     $("gk-system").innerHTML=gkKv([
       ["OS", sw.os||"\u2014"],["Kernel", sw.kernel||"\u2014"],["Arch", sw.arch||"\u2014"],
       ["Packages", sw.packages!=null?fmt(sw.packages):"\u2014"],
@@ -3307,6 +3384,7 @@ async function fetchGatekeeper(){
       ["Tailscale", (ts.state||"\u2014")+(ts.peers_total!=null?" \u00b7 "+ts.peers_online+"/"+ts.peers_total+" peers online":"")],
       ["Firewall (UFW)", (sw.ufw_active===true?"active":sw.ufw_active===false?"INACTIVE":"unknown")+(sw.ufw_detail?" \u2014 "+sw.ufw_detail:"")],
       ["SSH", svc.ssh||"\u2014"],["Gatekeeper API", svc["gatekeeper-api"]||"\u2014"],
+      ["Unlock site", svc["gatekeeper-unlock"]||"\u2014"],
       ["Unattended upgrades", svc["unattended-upgrades"]||"\u2014"],
 ]);
     const listening = sw.listening || [];
@@ -3317,12 +3395,149 @@ async function fetchGatekeeper(){
       :ups.length?gkKv(ups.slice(0,50).map(u=>[u.name,u.candidate||""]))
       :"<div class='kv'><span>No package updates waiting</span><b>\u2014</b></div>")+
       gkKv([["apt lists age", sw.apt_lists_age_s!=null?uptimeStr(sw.apt_lists_age_s):"\u2014"]]);
+    renderGkJob(j.maintenance?j.maintenance.job:null, sw);
   }catch(e){ $("gk-status").textContent="OFFLINE";
     $("gk-head").innerHTML="<div class='kv'><span>Bridge could not reach gatekeeper</span><b>\u2014</b></div>"; }
 }
-function gatekeeperOpen(){ fetchGatekeeper(); }
+function gatekeeperOpen(){ fetchGatekeeper(); loadGkCleanup(); }
 function gatekeeperTick(){ if(!$("tab-gatekeeper").hidden) fetchGatekeeper(); }
 setInterval(gatekeeperTick, 5000);
+
+/* ---- Gatekeeper cleanup + command (POST /api/gatekeeper/action) ---- */
+let gkCleanupData = null, gkCleanupBusy = false, gkBusy = false, gkJobLoggedFor = null;
+function gkLog(id, ok, out){
+  const log = $(id);
+  const time = new Date().toLocaleTimeString("en-US", {hour12:false});
+  const line = document.createElement("div");
+  line.innerHTML = "<span class='" + (ok ? "ok" : "bad") + "'>[" + time + "] " +
+    (ok ? "OK" : "FAILED") + "</span>" + (out ? "\n" + esc(String(out)) : "");
+  if(log.children.length === 0 || log.textContent.indexOf("No gatekeeper") === 0) log.innerHTML = "";
+  log.prepend(line);
+  while(log.children.length > 8) log.removeChild(log.lastChild);
+}
+function renderGkCleanup(inv){
+  gkCleanupData = inv;
+  $("gk-cleanup-total").textContent = fmtBytes(inv.total_bytes) + " reclaimable";
+  $("gk-cleanup-list").innerHTML = inv.categories.map(c =>
+    "<div class='cleanup-row'><div class='grow'><b>" + esc(c.label) + "</b><small>" + esc(c.desc) + "</small></div>" +
+    "<div class='cleanup-size'>" + esc(fmtBytes(c.bytes)) + "<small>" + fmt(c.count) + " items</small></div>" +
+    "<button class='admin-btn danger' data-gk-cleanup='" + esc(c.id) + "'" + (gkCleanupBusy ? " disabled" : "") + ">Clean</button></div>"
+  ).join("");
+  document.querySelectorAll("[data-gk-cleanup]").forEach(b =>
+    b.addEventListener("click", () => runGkCleanup(b.dataset.gkCleanup)));
+  $("gk-cleanup-all").disabled = gkCleanupBusy;
+  $("gk-cleanup-all").textContent = "CLEAN EVERYTHING — " + fmtBytes(inv.total_bytes);
+}
+async function loadGkCleanup(){
+  try{
+    const r = await fetch("/api/gatekeeper/cleanup", {cache:"no-store"});
+    const j = await r.json();
+    if(j.ok) renderGkCleanup(j);
+    else gkLog("gk-cleanup-log", false, j.error || "gatekeeper cleanup inventory failed");
+  }catch(e){ gkLog("gk-cleanup-log", false, "gatekeeper cleanup inventory failed: " + e.message); }
+}
+async function runGkCleanup(category){
+  if(gkCleanupBusy || !gkCleanupData) return;
+  let prompt;
+  if(category === "all"){
+    prompt = "Clean EVERYTHING on gatekeeper (" + fmtBytes(gkCleanupData.total_bytes) + ")?\n\n" +
+      gkCleanupData.categories.map(c => "• " + c.label + ": " + fmtBytes(c.bytes)).join("\n") +
+      "\n\nThe unlock directory (config, certs, keys, backups), gatekeeper API code/token, SSH/Tailscale state, apt lists and kernels are kept.";
+  }else{
+    const c = gkCleanupData.categories.find(x => x.id === category);
+    if(!c) return;
+    prompt = "Clean " + c.label + " on gatekeeper (" + fmtBytes(c.bytes) + ", " + c.count + " items)?\n" + c.desc;
+  }
+  if(!confirm(prompt)) return;
+  gkCleanupBusy = true;
+  renderGkCleanup(gkCleanupData);
+  gkLog("gk-cleanup-log", true, "running " + (category === "all" ? "CLEAN EVERYTHING" : category) + " on gatekeeper …");
+  try{
+    const r = await fetch("/api/gatekeeper/action", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({action:"clean", category}), cache:"no-store"});
+    const j = await r.json();
+    if(j.results){
+      gkLog("gk-cleanup-log", !!j.ok, "freed " + fmtBytes(j.freed_bytes) + "\n" +
+        j.results.map(x => (x.ok ? "✓ " : "✗ ") + x.label + ": " + fmtBytes(x.freed_bytes) + " — " + x.message).join("\n"));
+    }else{
+      gkLog("gk-cleanup-log", false, j.error || "gatekeeper cleanup failed");
+    }
+    if(j.inventory) renderGkCleanup(j.inventory);
+  }catch(e){
+    gkLog("gk-cleanup-log", false, "gatekeeper cleanup request failed: " + e.message);
+  }
+  gkCleanupBusy = false;
+  if(gkCleanupData) renderGkCleanup(gkCleanupData);
+  loadGkCleanup(); fetchGatekeeper();
+}
+async function gkAction(action, label, confirmText){
+  if(gkBusy) return;
+  if(!confirm(confirmText)) return;
+  gkBusy = true;
+  ["gk-update-all","gk-restart-unlock","gk-restart-api","gk-reboot"].forEach(id => { const b = $(id); if(b) b.disabled = true; });
+  gkLog("gk-command-log", true, "running " + label + " …");
+  try{
+    const r = await fetch("/api/gatekeeper/action", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({action}), cache:"no-store"});
+    const j = await r.json();
+    gkLog("gk-command-log", !!j.ok, j.message || j.error || label + " done");
+  }catch(e){
+    gkLog("gk-command-log", false, label + " request failed: " + e.message);
+  }
+  gkBusy = false;
+  ["gk-update-all","gk-restart-unlock","gk-restart-api","gk-reboot"].forEach(id => { const b = $(id); if(b) b.disabled = false; });
+  setTimeout(fetchGatekeeper, 3000);
+}
+function renderGkJob(job, sw){
+  const box = $("gk-update-job");
+  if(!box) return;
+  const rebootBtn = "<button class='admin-btn danger' id='gk-job-reboot'>Reboot gatekeeper now<small>only when you say so &mdash; the update never reboots by itself</small></button>";
+  if(job && job.state === "running"){
+    $("gk-update-all").disabled = true;
+    $("gk-update-all").textContent = "UPDATE RUNNING…";
+    box.innerHTML = gkKv([["Update Everything", "running — " + (job.current_step || "starting")],
+      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "—"]]);
+    return;
+  }
+  if(!gkBusy){ $("gk-update-all").disabled = false; $("gk-update-all").textContent = "UPDATE EVERYTHING"; }
+  if(job && (job.state === "done" || job.state === "failed")){
+    const steps = (job.steps || []).map(x => (x.ok ? "✓ " : "✗ ") + x.name).join(" · ");
+    const svc = job.services || {};
+    const rows = [["Last update", job.state + (job.finished_at ? " — " + dateStr(new Date(job.finished_at*1000).toISOString()) : "")],
+      ["Steps", steps || "—"],
+      ["Updates still waiting", job.upgradable_after != null ? String(job.upgradable_after) : "unknown"],
+      ["Services after", Object.keys(svc).map(k => k + ": " + svc[k]).join(" · ") || "—"]];
+    if(job.eeprom) rows.push(["Bootloader EEPROM", job.eeprom.update_available ? "update available (checked only, not staged)" : "up to date"]);
+    rows.push(["Reboot required", job.reboot_required ? "YES" + ((job.reboot_pkgs || []).length ? " (" + job.reboot_pkgs.join(", ") + ")" : "") : "no"]);
+    box.innerHTML = gkKv(rows) + (job.reboot_required ? rebootBtn : "");
+    if(job.finished_at && gkJobLoggedFor !== job.finished_at){
+      gkJobLoggedFor = job.finished_at;
+      gkLog("gk-command-log", job.state === "done",
+        "Update Everything " + job.state + "; updates still waiting: " +
+        (job.upgradable_after != null ? job.upgradable_after : "unknown") +
+        "; reboot required: " + (job.reboot_required ? "YES — offered separately, not done" : "no") +
+        (job.eeprom && job.eeprom.update_available ? "; EEPROM update available (not staged)" : ""));
+      loadGkCleanup();
+    }
+  }else if(sw && sw.reboot_required){
+    box.innerHTML = gkKv([["Reboot required", "YES"]]) + rebootBtn;
+  }else{
+    box.innerHTML = "";
+  }
+  const rb = $("gk-job-reboot");
+  if(rb) rb.addEventListener("click", () => gkAction("reboot", "Reboot gatekeeper", GK_REBOOT_CONFIRM));
+}
+const GK_REBOOT_CONFIRM = "Reboot gatekeeper?\n\nThe unlock page and this tab's gatekeeper data will be down for about a minute. deathstar.core keeps running. If deathstar.core is waiting to be unlocked, wait until it is up before rebooting gatekeeper.";
+$("gk-cleanup-all").addEventListener("click", () => runGkCleanup("all"));
+$("gk-cleanup-refresh").addEventListener("click", loadGkCleanup);
+$("gk-update-all").addEventListener("click", () => gkAction("update-everything", "Update Everything",
+  "Update EVERYTHING on gatekeeper?\n\nRuns apt-get update, then full-upgrade (existing config files are kept), then autoremove of orphaned packages. The bootloader EEPROM is only checked, never staged. It does NOT reboot — if a reboot is needed afterwards, this tab will say so and offer it separately.\n\nTakes a few minutes; progress shows here. SSH, Tailscale or the unlock site may restart briefly if their packages update. deathstar.core is not touched."));
+$("gk-restart-unlock").addEventListener("click", () => gkAction("restart-unlock", "Restart unlock site",
+  "Restart the unlock site (gatekeeper-unlock.service)?\n\nThe unlock page will be down for a few seconds. deathstar.core keeps running; only unlocking it after a reboot would wait."));
+$("gk-restart-api").addEventListener("click", () => gkAction("restart-api", "Restart gatekeeper API",
+  "Restart the gatekeeper API (gatekeeper-api.service)?\n\nThis tab's gatekeeper data will pause for a few seconds. The unlock site is not touched."));
+$("gk-reboot").addEventListener("click", () => gkAction("reboot", "Reboot gatekeeper", GK_REBOOT_CONFIRM));
+
 if(location.hash==="#gatekeeper") showTab("gatekeeper");
 
 if(location.hash === "#reactor") showTab("reactor");

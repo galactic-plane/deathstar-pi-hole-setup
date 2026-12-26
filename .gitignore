@@ -121,6 +121,8 @@ gatekeeper/*
 !gatekeeper/README.md
 !gatekeeper/gatekeeper_api.py
 !gatekeeper/gatekeeper-api.service
+!gatekeeper/gatekeeper-maintenance
+!gatekeeper/gatekeeper-maintenance.sudoers
 
 # Gatekeeper unlock page (gatekeeper/unlock/): the reviewed source and the placeholder example only. The TLS
 # certificate and key, the SSH unlock key, the pinned initramfs host key and local_config.json (the machine

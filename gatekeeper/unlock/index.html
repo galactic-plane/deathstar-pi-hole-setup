@@ -66,60 +66,100 @@ window.addEventListener('pagehide',clearPass);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPass();});
 clearPass();
 
-let coreState='down',warpMode='idle',warpStartedAt=0,redirectTimer=0,upSeenAt=0,submitWarp=false;
+let coreState='down',warpMode='idle',warpStartedAt=0,exitTimer=0,redirectTimer=0,
+    warpGen=0,upSeenAt=null,submitWarp=false;
 const BRIDGE_URL='https://bridge.empire:8443/';
+/* Both Bridge timers are stored so any stop/rejection/failure can cancel
+   them; warpGen additionally invalidates a callback already queued. */
+function cancelBridgeTimers(){
+  if(exitTimer){clearTimeout(exitTimer);exitTimer=0;}
+  if(redirectTimer){clearTimeout(redirectTimer);redirectTimer=0;}
+}
 function startWarp(reason){
-  if(warpMode==='warping'||warpMode==='exit')return;
+  if(warpMode!=='idle')return;
+  warpGen++;cancelBridgeTimers();
   warpMode='warping';warpStartedAt=performance.now();
   document.body.classList.add('warping');
   msg.textContent=reason||'Entering warp…';
 }
 function stopWarp(message){
-  if(warpMode==='exit')return;
-  warpMode='idle';submitWarp=false;
-  document.body.classList.remove('warping');
+  warpGen++;cancelBridgeTimers();
+  warpMode='idle';submitWarp=false;upSeenAt=null;
+  document.body.classList.remove('warping','warp-exit');
+  btn.disabled=coreState!=='waiting';
   if(message)msg.textContent=message;
+}
+/* Core is no longer verified up while an exit is pending: cancel the
+   redirect. An accepted unlock keeps warping and re-verifies via poll;
+   an auto-warp (core was already up) stops outright. */
+function abortExit(message){
+  if(warpMode!=='exit-pending'&&warpMode!=='exit')return;
+  warpGen++;cancelBridgeTimers();
+  document.body.classList.remove('warp-exit');
+  if(submitWarp){
+    warpMode='warping';document.body.classList.add('warping');
+    if(message)msg.textContent=message;
+  }else stopWarp(message);
 }
 function warpToBridge(){
   if(warpMode==='exit'||warpMode==='exit-pending')return;
+  if(coreState!=='up')return; /* Bridge only on a verified-up core */
+  const gen=++warpGen;
   const elapsed=performance.now()-warpStartedAt;
   const wait=Math.max(0,3200-elapsed);
   warpMode='exit-pending';
-  setTimeout(()=>{
+  exitTimer=setTimeout(()=>{
+    exitTimer=0;
+    if(gen!==warpGen||warpMode!=='exit-pending')return;
+    if(coreState!=='up'){abortExit('Core no longer verified up — holding in warp…');return;}
     warpMode='exit';document.body.classList.add('warp-exit');
     msg.textContent='Core verified — arriving at the Bridge…';
-    setTimeout(()=>{location.replace(BRIDGE_URL);},650);
+    redirectTimer=setTimeout(()=>{
+      redirectTimer=0;
+      if(gen!==warpGen||warpMode!=='exit')return;
+      if(coreState!=='up'){abortExit('Core no longer verified up — holding in warp…');return;}
+      location.replace(BRIDGE_URL);
+    },650);
   },wait);
 }
 async function poll(){
   try{
     const r=await fetch('/api/status',{cache:'no-store'});
-    const d=await r.json(); coreState=d.state;
+    const d=await r.json();
+    if(!r.ok||!d.state)throw new Error(d.error||'status');
+    coreState=d.state;
     dot.className='dot '+coreState;
     stateText.textContent = coreState==='up' ? 'deathstar.core is UP — no unlock needed'
       : coreState==='waiting' ? 'deathstar.core is WAITING for its passkey'
       : 'deathstar.core is DOWN — not waiting yet';
     btn.disabled = coreState!=='waiting'||warpMode!=='idle';
     if(coreState==='up'){
-      if(!upSeenAt)upSeenAt=performance.now();
+      if(upSeenAt===null)upSeenAt=performance.now();
       if(submitWarp){warpToBridge();}
       else if(warpMode==='idle'&&performance.now()-upSeenAt>=2500){
         startWarp('Core is up — entering warp to the Bridge…');
         warpToBridge();
       }
     }else{
-      upSeenAt=0;
-      if(warpMode==='exit-pending'&&!submitWarp)stopWarp();
+      upSeenAt=null;
+      abortExit(submitWarp?'Core not verified up yet — holding in warp…'
+                          :'Core no longer verified up — warp cancelled.');
     }
-  }catch(e){ dot.className='dot down'; stateText.textContent='Gatekeeper status unreachable'; }
+  }catch(e){
+    coreState='down';upSeenAt=null;
+    dot.className='dot down';stateText.textContent='Gatekeeper status unreachable';
+    abortExit(submitWarp?'Core not verified up yet — holding in warp…'
+                        :'Core no longer verified up — warp cancelled.');
+    if(warpMode==='idle')btn.disabled=true;
+  }
 }
 poll(); setInterval(poll,2000);
 
-let firing=0;
+let firing=0,firingTimer=0;
 document.getElementById('form').addEventListener('submit',async(ev)=>{
   ev.preventDefault();
-  const value=pass.value; clearPass();
-  if(!value)return;
+  let value=pass.value; clearPass();
+  if(!value||warpMode!=='idle')return;
   btn.disabled=true; submitWarp=true; startWarp('Passkey transmitted — entering warp while the core wakes…'); firing=1;
   try{
     const r=await fetch('/api/unlock',{method:'POST',cache:'no-store',
@@ -129,11 +169,12 @@ document.getElementById('form').addEventListener('submit',async(ev)=>{
     if(d.ok){
       firing=2;
       msg.textContent='Unlock accepted — warping until deathstar.core is verified up…';
-      if(d.state==='up')warpToBridge();
+      if(d.state==='up'){coreState='up';warpToBridge();}
     }else{
       firing=0;stopWarp(d.message||d.error||'Unlock failed');
     }
   }catch(e){ firing=0;stopWarp('Transmission failed'); }
+  value='';clearPass();
   poll();
 });
 
@@ -532,7 +573,8 @@ const clock=new THREE.Clock();
   dishGlow.material.opacity=coreState==='waiting'?.80+.18*pulse:.82;
   const target=firing===2?.95:firing===1?.5:(coreState==='waiting'?.13*pulse:0);
   beamMat.opacity+=(target-beamMat.opacity)*.06;
-  if(firing===2&&beamMat.opacity>.9)setTimeout(()=>{firing=0;},2600);
+  if(firing===2&&beamMat.opacity>.9&&!firingTimer)
+    firingTimer=setTimeout(()=>{firing=0;firingTimer=0;},2600);
   renderer.render(scene,camera);
 })();
 })();

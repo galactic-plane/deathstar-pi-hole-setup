@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Bridge Gatekeeper tab: pull read-only status from gatekeeper's API.
-URL + token live in local_config.json (0600), never in source or browser."""
-import json, re, threading, time, urllib.request
+"""Bridge Gatekeeper tab: status, cleanup and allowlisted actions
+via gatekeeper's API. URL + token live in local_config.json (0600),
+never in source or browser; the browser only talks to the Bridge
+(passkey session), the Bridge holds the gatekeeper token."""
+import json, re, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 # local_config.example.json ships angle-bracket placeholders. Copied
@@ -62,3 +64,60 @@ def payload():
             return out
         return {"ok": False, "configured": True,
                 "error": "Gatekeeper unreachable: %s" % e}
+
+def _endpoint():
+    """(url, token, error-dict-or-None) from local_config.json."""
+    cfg = _config()
+    url = str(cfg.get("gatekeeper_url") or "").strip().rstrip("/")
+    token = str(cfg.get("gatekeeper_token") or "").strip()
+    if _is_placeholder(url) or _is_placeholder(token) \
+            or not url.startswith(("http://", "https://")):
+        return None, None, {"ok": False, "configured": False,
+                            "error": "Gatekeeper API not configured in "
+                                     "local_config.json"}
+    return url, token, None
+
+def _call(path, body=None, timeout=60):
+    url, token, err = _endpoint()
+    if err:
+        return err
+    req = urllib.request.Request(
+        url + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer " + token,
+                 "Content-Type": "application/json"},
+        method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode())
+        except Exception:
+            return {"ok": False, "error": "gatekeeper HTTP %d" % e.code}
+    except Exception as e:
+        return {"ok": False, "configured": True,
+                "error": "Gatekeeper unreachable: %s" % e}
+
+def cleanup_inventory():
+    return _call("/api/v1/cleanup", timeout=120)
+
+# Same allowlist the gatekeeper API enforces; checked here too so a
+# bad request never leaves the Bridge.
+ACTIONS = ("restart-unlock", "restart-api", "reboot", "update-everything")
+CATEGORIES = ("all", "apt_cache", "journal", "tmp", "user_cache",
+              "autoremove")
+
+def action(name, category=None, dry_run=False):
+    if name == "clean":
+        if category not in CATEGORIES:
+            return {"ok": False, "error": "unknown category"}
+    elif name not in ACTIONS:
+        return {"ok": False, "error": "unknown action"}
+    timeout = 660 if name == "clean" else 360
+    out = _call("/api/v1/actions",
+                {"action": name, "category": category,
+                 "dry_run": dry_run is True}, timeout=timeout)
+    with _lock:
+        _cache["data"] = None
+    return out

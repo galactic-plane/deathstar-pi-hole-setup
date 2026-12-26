@@ -2487,6 +2487,31 @@ class Handler(BaseHTTPRequestHandler):
             out = cleanup.clean(body.get("category"), dry_run=body.get("dry_run") is True)
             self._send(json.dumps(out), "application/json")
             return
+        if self.path == "/api/gatekeeper/action":
+            # Gatekeeper cleanup/command/update. Auth already enforced
+            # by _auth_gate above, same as /api/cleanup; the action
+            # allowlist lives in gatekeeper_tab and again on
+            # gatekeeper itself.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 4096:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode())
+            except Exception:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            if not isinstance(body, dict):
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            out = gatekeeper_tab.action(body.get("action"),
+                                        body.get("category"),
+                                        dry_run=body.get("dry_run") is True)
+            self._send(json.dumps(out), "application/json")
+            return
         if self.path == "/api/versions/refresh":
             started = versions_tab.start_refresh()
             self._send(json.dumps({"ok": True, "checking": True, "started": started}),
@@ -2711,6 +2736,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(cleanup.inventory()), "application/json")
         elif self.path == "/api/gatekeeper":
             self._send(json.dumps(gatekeeper_tab.payload()), "application/json")
+        elif self.path == "/api/gatekeeper/cleanup":
+            self._send(json.dumps(gatekeeper_tab.cleanup_inventory()),
+                       "application/json")
         elif self.path == "/api/versions":
             self._send(json.dumps(versions_tab.versions_payload()), "application/json")
         elif self.path == "/api/health":

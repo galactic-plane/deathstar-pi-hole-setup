@@ -1,5 +1,5 @@
 [Unit]
-Description=Gatekeeper status API (read-only, for Death Star Bridge)
+Description=Gatekeeper API (status + allowlisted maintenance, for Death Star Bridge)
 After=network-online.target tailscaled.service
 Wants=network-online.target
 [Service]
@@ -7,7 +7,11 @@ User=gate-keeper
 ExecStart=/usr/bin/python3 /home/gate-keeper/gatekeeper-api/gatekeeper_api.py
 Restart=always
 RestartSec=3
-NoNewPrivileges=true
+# NoNewPrivileges must stay off: the API sudoes the scoped maintenance
+# helper (/etc/sudoers.d/gatekeeper-maintenance). ProtectSystem=strict,
+# ProtectHome=read-only and PrivateTmp stay on; the helper itself runs
+# in a transient unit outside this sandbox.
+NoNewPrivileges=false
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only

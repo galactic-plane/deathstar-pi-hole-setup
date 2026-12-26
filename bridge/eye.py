@@ -397,8 +397,11 @@ def vitals():
         out = subprocess.run(["sudo", "-n", "vcgencmd", "get_throttled"], capture_output=True,
                              text=True, timeout=3).stdout.strip()
         val = int(out.split("=")[1], 16)
-        throttle_now = bool(val & 0x7)
-        throttled_ever = bool(val & 0x70000)
+        # Bits 0-3 now / 16-19 since boot: under-voltage, freq
+        # capped, throttling, soft temperature limit. 0x7/0x70000
+        # omitted the soft-temp bits 3/19.
+        throttle_now = bool(val & 0xF)
+        throttled_ever = bool(val & 0xF0000)
         throttled = out
     except Exception:
         pass
