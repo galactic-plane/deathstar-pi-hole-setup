@@ -1716,6 +1716,38 @@ else
     t_has "an empty manifest (Docker was down) is unknown" "${OUT}" "[WARN] The local-images manifest lists no running or cron image"
     t_lacks "not a clean manifest" "${OUT}" "[PASS] The local-images manifest"
 
+    # B-028: every running and cron image needs a scan row, and a scan row the newer manifest no longer
+    # lists is not a current result
+    entry() {
+        printf '{"key":"running|%s","name":"%s","role":"running","ref":"%s","image_id":"%s","upstream":{"state":"current"}}' \
+            "$1" "$1" "$2" "$3"
+    }
+    row() {
+        printf '{"key":"running|%s","name":"%s","role":"running","ref":"%s","image_id":"%s","fixable_critical":%s,"fixable_high":0,"kev":0}' \
+            "$1" "$1" "$2" "$3" "$4"
+    }
+    scan_pi
+    write_manifest "$(entry pihole p:1 sha256:a),$(entry grafana g:1 sha256:g)" '[]'
+    write_summary 3600 "$(row pihole p:1 sha256:a 0)"
+    image_scan
+    t_has "a container added since the scan is unknown" "${OUT}" "[WARN] grafana: no CVE scan on record"
+    t_lacks "and the scan is no all-clear" "${OUT}" "[PASS] No fixable critical"
+    scan_pi
+    write_manifest "$(entry pihole-new p:1 sha256:a)" '[]'
+    write_summary 3600 "$(row pihole p:1 sha256:a 0)"
+    image_scan
+    t_lacks "a renamed container of the identical image stays covered" "${OUT}" "no CVE scan on record"
+    scan_pi
+    write_manifest "$(entry pihole p:1 sha256:a)" '[]'
+    write_summary 3600 "$(row pihole p:1 sha256:a 0),$(row old o:1 sha256:o 5)"
+    image_scan
+    t_has "a row the newer manifest no longer lists is unknown" "${OUT}" "[WARN] old: the newer local-images manifest no longer lists it"
+    t_lacks "its counts are not current" "${OUT}" "old: 5 fixable critical"
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": $((NOW_HELD - 7200)), \"entries\": [$(entry pihole p:1 sha256:a)], \"host_browsers\": []}"
+    image_scan
+    t_has "an older manifest proves nothing gone" "${OUT}" "[WARN] old: 5 fixable critical"
+
     # A run that failed (Docker down) marks the reports it kept, as image_monitor.py writes them
     MARK='"inventory_error": {"at": 1, "detail": "InventoryError: docker ps failed (rc=1)"}'
     scan_pi
@@ -1782,6 +1814,19 @@ else
     image_scan
     t_has "and a missing daily job" "${OUT}" "[WARN] No daily image scan cron job"
 fi
+
+#===============================================================================
+t_section "OS updates"
+#===============================================================================
+reset
+apt() { return 100; }
+run check_os_updates
+t_has "a failed apt list is unknown" "${OUT}" "[WARN] apt list --upgradable failed"
+t_lacks "never no updates waiting" "${OUT}" "No package updates are waiting"
+apt() { echo "Listing..."; }
+run check_os_updates
+t_has "apt listing nothing is up to date" "${OUT}" "[PASS] No package updates are waiting"
+unset -f apt
 
 #===============================================================================
 t_section "disk encryption: an encrypted root as it should be"

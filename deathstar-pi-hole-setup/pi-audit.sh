@@ -1979,8 +1979,9 @@ check_bridge_login() {
 # Gatekeeper tab
 #===============================================================================
 # The tab shows a second Pi (the unlock appliance, gatekeeper/ in the repository) through that Pi's
-# read-only API. Only the tab and its module are checked, on disk: /api/gatekeeper is never requested and
-# local_config.json (which holds the API token) is never read
+# token API (status and allowlisted maintenance actions). Only the tab and its module are checked, on
+# disk: no /api/gatekeeper route is requested, so no action is ever sent, and local_config.json (which
+# holds the API token) is never read
 check_bridge_gatekeeper() {
     check_bridge_tab "Gatekeeper" gatekeeper gatekeeper_tab.py
     if [[ -f "${BRIDGE_DIR}/gatekeeper_tab.py" ]]; then
@@ -2477,10 +2478,11 @@ check_netscan() {
 #===============================================================================
 # Image CVE scan
 #===============================================================================
-# Reads the summary ($1) and the manifest ($2) the image monitor writes, judged at time $3, and
-# prints one record per line, fields separated by the unit separator. Read-only: nothing is run.
+# Reads the summary ($1) and the manifest ($2) the image monitor writes, judged at time $3 with a
+# manifest age limit of $4 seconds, and prints one record per line, fields separated by the unit
+# separator. Read-only: nothing is run.
 image_scan_facts() {
-    python3 - "$1" "$2" "$3" <<'PY'
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json
 import sys
 
@@ -2549,8 +2551,18 @@ try:
             records.append(("db_failed",))
         images = live(scan.get("images"))
         records.append(("scanned", len(images)))
+        entries = (manifest or {}).get("entries") or []
+        listed = {e.get("key") for e in entries if isinstance(e, dict)}
+        man_at, scan_at = (manifest or {}).get("generated_at"), scan.get("generated_at")
+        timed = isinstance(man_at, (int, float)) and isinstance(scan_at, (int, float))
+        # Only a fresh, unmarked manifest at least as new as the scan proves an image is gone
+        gone_proven = (timed and man_at >= scan_at and now - man_at <= float(sys.argv[4])
+                       and not manifest.get("inventory_error"))
         for im in images:
             name = im.get("name") or im.get("ref") or "?"
+            if gone_proven and im.get("key") and im["key"] not in listed:
+                records.append(("scan_orphan", name))
+                continue
             if not scan_is_current(im):
                 records.append(("scan_mismatch", name))
                 continue
@@ -2559,6 +2571,18 @@ try:
             crit, high, kev = (int(im.get(k) or 0) for k in ("fixable_critical", "fixable_high", "kev"))
             if crit or high or kev:
                 records.append(("cve", name, crit, high, kev))
+        # A running or cron image with no scan row was added since the last scan (a renamed container of
+        # the identical image stays covered). A manifest older than the scan may still list removed ones
+        if images and not (timed and man_at < scan_at):
+            keys = {im.get("key") for im in images}
+            names = {e.get("name") for e in live(entries)}
+            for entry in live(entries):
+                if not entry.get("key") or entry["key"] in keys:
+                    continue
+                if not any(im.get("ref") == entry.get("ref") and im.get("name") not in names
+                           and entry.get("image_id") and im.get("image_id") == entry["image_id"]
+                           for im in images):
+                    records.append(("scan_unscanned", entry.get("name") or entry.get("ref") or "?"))
 except Exception:
     state, records = "unreadable", []
 out("summary", state)
@@ -2637,7 +2661,7 @@ check_image_scan() {
     check_image_scan_schedule
     now=$(date +%s)
     limit=$((IMAGE_SCAN_MAX_AGE_HOURS * 3600))
-    if ! have python3 || ! facts=$(image_scan_facts "${summary}" "${manifest}" "${now}" 2>/dev/null); then
+    if ! have python3 || ! facts=$(image_scan_facts "${summary}" "${manifest}" "${now}" "${limit}" 2>/dev/null); then
         warn "The image scan's reports could not be read (python3 is needed) - CVE state is unknown"
         fix "sudo apt install python3"
         return 0
@@ -2674,6 +2698,16 @@ check_image_scan() {
             scan_mismatch)
                 problems=$((problems + 1))
                 warn "${a}: the image changed since the last scan - its CVE state is unknown until a rescan, not all-clear"
+                fix "Run it now: ${rerun}"
+                ;;
+            scan_unscanned)
+                problems=$((problems + 1))
+                warn "${a}: no CVE scan on record (added since the last scan) - its CVE state is unknown until a rescan, not all-clear"
+                fix "Run it now: ${rerun}"
+                ;;
+            scan_orphan)
+                problems=$((problems + 1))
+                warn "${a}: the newer local-images manifest no longer lists it - its last scan result is not counted, not all-clear"
                 fix "Run it now: ${rerun}"
                 ;;
             scan_error)
@@ -3505,7 +3539,11 @@ check_os_updates() {
         pass "No reboot is pending"
     fi
     if have apt; then
-        apt_out=$(apt list --upgradable 2>/dev/null) || apt_out=""
+        if ! apt_out=$(apt list --upgradable 2>/dev/null); then
+            warn "apt list --upgradable failed - whether updates are waiting is unknown, not all-clear"
+            fix "sudo apt update, and read its errors"
+            return 0
+        fi
         pending=$(grep -c '/' <<<"${apt_out}") || pending=0
         if [[ "${pending}" =~ ^[0-9]+$ && "${pending}" -gt 0 ]]; then
             note "${pending} package updates are available (as of the last apt update)"

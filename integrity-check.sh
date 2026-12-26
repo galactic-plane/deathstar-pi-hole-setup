@@ -14,7 +14,8 @@
 # • Shows exact issue counts and examples for each script
 # • ShellCheck is only looked for, never installed (that would need sudo): when it is
 #   missing, the three ShellCheck categories say so, are skipped and end as a warning
-# • The Python files in the script lists (lib/rich_helper.py, bridge/ and gatekeeper/) are compiled by
+# • The Python files in the script lists (lib/rich_helper.py, bridge/ and gatekeeper/, including
+#   files with a python3 shebang) are compiled by
 #   python3, as "bash -n" is run on the shell scripts (a warning when python3 does not run)
 #
 # 🚦 EXIT STATUS 🚦
@@ -763,10 +764,11 @@ check_syntax() {
         fi
     done < <(get_scripts_for_check "executable" || true)
 
-    # The Python files in the list. compile() writes no __pycache__ next to them
+    # The Python files in the list: *.py, or a python3 shebang (gatekeeper/gatekeeper-maintenance).
+    # compile() writes no __pycache__ next to them
     local python_error
     for script in "${SCRIPTS[@]}"; do
-        if [[ "${script}" != *.py ]]; then
+        if [[ "${script}" != *.py ]] && ! grep -qs '^#!.*python3' < <(head -n 1 -- "${script}" || true); then
             continue
         fi
         if ! check_file_exists "${script}"; then

@@ -59,6 +59,7 @@ cp "${T_ROOT}"/bridge/*.py "${T_TMP}/bridge/"
 HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_TMP}/bridge" "${T_ROOT}" >"${T_TMP}/results" <<'PY'
 import html
 import http.client
+import inspect
 import io
 import json
 import pathlib
@@ -106,6 +107,7 @@ v.CACHE_FILE.write_text(OLD)
 v._dpkg_packages = lambda: {}
 v._apt_pending = lambda: {"pending": []}
 v._os_release = lambda: {}
+real_host_rows = v._host_rows
 v._host_rows = lambda *a: []
 v._eeprom = lambda: None
 real_run = v._run
@@ -114,6 +116,8 @@ v._refresh_worker()
 v._run = real_run
 check("a failed Docker inventory keeps the old cache", v.CACHE_FILE.read_text(), OLD)
 check("and says why", "docker" in (v._STATE["error"] or ""), True)
+# the failed refresh above must not stay on the payloads the checks below read
+v._STATE["error"] = None
 
 
 sent = []
@@ -244,17 +248,31 @@ kinds = lambda items: sorted("%s:%s" % (i["kind"], i["priority"]) for i in items
 check("no scan on record is unknown, not all-clear",
       kinds(v._security_items([], {}, {"manifest": None, "scan": None, "scan_stale": True,
                                         "scan_age_seconds": None})), ["scan-stale:unknown"])
-repushed = [{"name": "suricata", "image": "jasonish/suricata:8.0.9",
-             "update": {"state": "repushed", "priority": "unknown"}}]
+repushed = [{"name": "suricata", "container": "suricata", "image": "jasonish/suricata:8.0.9",
+             "image_id": "sha256:s", "update": {"state": "repushed", "priority": "unknown"}}]
 check("a same-tag repush is unknown, to be inspected",
       kinds(v._security_items(repushed, {}, {"manifest": None, "scan_stale": False, "scan_age_seconds": 1,
                                              "scan": {"grype_db_updated": True,
-                                                      "images": [{"name": "x", "role": "running"}]}})),
+                                                      "images": [{"name": "suricata", "role": "running",
+                                                                  "image_id": "sha256:s"}]}})),
       ["repushed:unknown"])
-real_run = v._run
-v._run = lambda cmd, timeout=20: "firefox/stable 162.0-1 arm64 [upgradable from: 161.0-1]"
-real_apt = real_apt_pending()["pending"]
-v._run = real_run
+# apt answers through either reader; the exit status is what tells a failed check from an empty one
+def with_apt(rc, out, err, fn):
+    saved = v._run, getattr(v, "_run_rc", None)
+    v._run = lambda cmd, timeout=20: out if rc == 0 else ""
+    v._run_rc = lambda cmd, timeout=20: (rc, out, err)
+    try:
+        return fn()
+    finally:
+        v._run = saved[0]
+        if saved[1] is None:
+            del v._run_rc
+        else:
+            v._run_rc = saved[1]
+
+
+real_apt = with_apt(0, "firefox/stable 162.0-1 arm64 [upgradable from: 161.0-1]", "",
+                    lambda: real_apt_pending()["pending"])
 check("a browser update from a suite not named -security is a security check",
       [(p["name"], p["security"], p["security_check_required"]) for p in real_apt], [("firefox", True, True)])
 
@@ -299,6 +317,19 @@ rc = monitor.main()
 s = json.loads(monitor.SUMMARY.read_text())
 check("with no earlier report the empty one is marked too",
       (rc, s["images"], "inventory_error" in s), (2, [], True))
+check("B-028: and its totals are null, never an empty object", s.get("totals_running_cron", "absent"), None)
+
+# B-028: a scan that fails after the manifest, with no earlier summary, writes null totals too
+saved = monitor.check_upstream, monitor.inventory, monitor.scan, monitor.host_browsers
+monitor.check_upstream = lambda entries, prev: []
+monitor.inventory = monitor.host_browsers = lambda: []
+monitor.scan = refuse
+monitor.SUMMARY.unlink()
+rc = monitor.main()
+s = json.loads(monitor.SUMMARY.read_text())
+check("B-028: a failed scan with no earlier summary has null totals",
+      (rc, s.get("totals_running_cron", "absent"), "inventory_error" in s), (2, None, True))
+monitor.check_upstream, monitor.inventory, monitor.scan, monitor.host_browsers = saved
 docker["docker ps -aq"] = subprocess.CompletedProcess([], 0, "a\nb\n", "")
 docker["docker inspect a"] = subprocess.CompletedProcess(
     [], 0, json.dumps([{"Name": "/a", "Image": "sha256:a", "Config": {"Image": "a:1"}}]), "")
@@ -342,10 +373,14 @@ v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - 49 * 3600, 
 v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True,
                                    "images": [SCANNED]}))
 check("an old manifest is unknown", kinds(v._security_items([], {}, v._monitoring())), ["manifest-stale:unknown"])
-drifted = lambda days: {"entries": [{"name": "ntopng", "ref": "ntopng-arm64:latest", "role": "running",
+drifted = lambda days: {"entries": [{"key": "running|ntopng", "name": "ntopng", "container": "ntopng",
+                                     "ref": "ntopng-arm64:latest", "role": "running", "image_id": "sha256:n",
                                      "upstream": {"state": "drift", "behind_days": days}}]}
+ntopng_scanned = {"images": [dict(SCANNED, fixable_critical=0, fixable_high=0, kev=0),
+                             {"key": "running|ntopng", "name": "ntopng", "role": "running",
+                              "image_id": "sha256:n"}]}
 check("an ntopng more than 7 days behind ntop is high",
-      (security(manifest=drifted(7)), security(manifest=drifted(8))),
+      (security(manifest=drifted(7), scan=ntopng_scanned), security(manifest=drifted(8), scan=ntopng_scanned)),
       (["upstream-drift:unknown"], ["upstream-drift:high"]))
 v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time(), "entries": [{
     "name": "ntopng", "container": "ntopng", "repo": "ntopng-arm64", "ref": "ntopng-arm64:latest",
@@ -383,7 +418,7 @@ check("an image with no RepoDigest is unknown, not drifted", bare["upstream"]["s
 # The Versions tab proves Fing by its layers too, and never calls a different image local
 asked = []
 v._app_versions = lambda: {}
-v._check_image = lambda ref, digest, has, created=None: asked.append(digest) or {"state": "current"}
+v._check_image = lambda ref, digest, has, created=None, **kw: asked.append(digest) or {"state": "current"}
 running_fing = json.dumps([{"Name": "/FingAgent", "Image": "sha256:run", "State": {"Status": "running"},
                             "Config": {"Image": "fing/fing-agent:latest"}}])
 
@@ -660,9 +695,13 @@ attempt("Reactor /versions says unknown for Fing once that manifest is stale", r
 
 # Reactor /security: an unknown is said as unknown, next to any high item, and only neither is all-clear
 def security_answer(manifest_age, update):
-    row = {"name": "Pi-hole", "container": "pihole", "image": "pihole/pihole:latest", "update": update}
+    row = {"name": "Pi-hole", "container": "pihole", "image": "pihole/pihole:latest", "image_id": "sha256:p",
+           "update": update}
     v.CACHE_FILE.write_text(json.dumps({"checked_at": time.time(), "apt": {}, "containers": [row]}))
     v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time() - manifest_age, "entries": []}))
+    v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True, "images": [{
+        "key": "running|pihole", "name": "pihole", "ref": "pihole/pihole:latest", "role": "running",
+        "image_id": "sha256:p", "fixable_critical": 0, "fixable_high": 0, "kev": 0}]}))
     v._STATE["data"] = None
     lines = reactor._cmd_security({}).splitlines()
     return ("No high-priority security updates waiting." in lines, "not an all-clear" in lines[0],
@@ -853,7 +892,7 @@ def backfilled():
         return "[]" if cmd[1:3] == ["image", "inspect"] else ""
     real = v._run, v._check_image
     v._run = run
-    v._check_image = lambda ref, digest, has, created=None: {"state": "error", "detail": "check failed"}
+    v._check_image = lambda ref, digest, has, created=None, **kw: {"state": "error", "detail": "check failed"}
     try:
         row = v._containers()[0][0]
     finally:
@@ -988,12 +1027,379 @@ for label, totals in (("empty", {}), ("missing", None)):
                                           [scan_image("pihole", "sha256:a")], totals)),
             ([19], [19], ["cve:high"], None, True, [], True))
 
+
+# B-028: the totals and Security cover exactly the running and cron images of the last scan
+def page_at(rows, entries, images, checked_ago=0, manifest_ago=60, scan_ago=60, totals=TOTALS, failed=None):
+    now = time.time()
+    manifest = {"generated_at": now - manifest_ago, "entries": entries}
+    if failed:
+        manifest["inventory_error"] = {"at": now, "detail": failed}
+    v.MANIFEST_FILE.write_text(json.dumps(manifest))
+    v.SCAN_FILE.write_text(json.dumps({"generated_at": now - scan_ago, "grype_db_updated": True,
+                                       "images": images, "totals_running_cron": totals}))
+    return v._overlay_monitoring({"checked_at": now - checked_ago, "apt": {},
+                                  "containers": json.loads(json.dumps(rows)), "host": [], "packages": []})
+
+
+def coverage(data):
+    def counts(row):
+        scan = row.get("scan") or {}
+        return "unknown" if scan.get("unknown") else scan.get("fixable_critical")
+    header = data["image_scan"]
+    return ({c["container"]: counts(c) for c in data["containers"]},
+            sorted("%s:%s:%s" % (i["kind"], i["priority"], i["name"]) for i in data["security_updates"]
+                   if i["kind"] in ("cve", "scan-unscanned", "scan-orphan", "scan-mismatch")),
+            header["totals_running_cron"] is None, header.get("totals_unknown"))
+
+
+def case(rows, entries, images, **kw):
+    return coverage(page_at(rows, entries, images, **kw))
+
+
+pihole = ([container_of("pihole", "sha256:a")], [entry_of("pihole", "sha256:a")], [scan_image("pihole", "sha256:a")])
+
+
+def plus(rows=(), entries=(), images=()):
+    return (pihole[0] + list(rows), pihole[1] + list(entries), pihole[2] + list(images))
+
+
+kept = ({"pihole": 19}, ["cve:high:pihole"], False, False)
+attempt("B-028: a container added since the scan is unknown in Security, its row and the totals",
+        lambda: case(*plus(rows=[container_of("grafana", "sha256:g")])),
+        ({"pihole": 19, "grafana": "unknown"}, ["cve:high:pihole", "scan-unscanned:unknown:grafana"], True, True))
+attempt("B-028: the header names what was not scanned",
+        lambda: "not scanned yet (grafana)" in (page_at(*plus(rows=[container_of("grafana", "sha256:g")]))
+                                                ["image_scan"].get("totals_unknown_reason") or ""), True)
+
+
+def shared_image():
+    second = dict(container_of("pihole", "sha256:a"), name="pihole-2", container="pihole-2")
+    return case(*plus(rows=[second]))
+
+
+attempt("B-028: a second container of a scanned image is not covered by the first one's row", shared_image,
+        ({"pihole": 19, "pihole-2": "unknown"}, ["cve:high:pihole", "scan-unscanned:unknown:pihole-2"],
+         True, True))
+renamed = dict(container_of("pihole", "sha256:a"), name="pihole-new", container="pihole-new")
+attempt("B-028: a renamed container of the identical scanned image stays covered",
+        lambda: case([renamed], pihole[1], pihole[2], manifest_ago=120),
+        ({"pihole-new": 19}, ["cve:high:pihole"], False, False))
+attempt("B-028: a cron image with no scan row is unknown",
+        lambda: case(*plus(entries=[entry_of("nmap", "sha256:n", "cron")]), manifest_ago=0),
+        ({"pihole": 19}, ["cve:high:pihole", "scan-unscanned:unknown:nmap"], True, True))
+attempt("B-028: a container list and manifest older than the scan do not flag a removed ghost",
+        lambda: case(*plus(rows=[container_of("ghost", "sha256:0")], entries=[entry_of("ghost", "sha256:0")]),
+                     checked_ago=3600, manifest_ago=3600),
+        ({"pihole": 19, "ghost": None}, ["cve:high:pihole"], False, False))
+
+with_old = plus(images=[scan_image("old", "sha256:o", 5)])
+attempt("B-028: a scan row the fresher manifest no longer lists is unknown, not a current high",
+        lambda: case(*with_old, manifest_ago=0),
+        ({"pihole": 19}, ["cve:high:pihole", "scan-orphan:unknown:old"], True, True))
+attempt("B-028: a fresher Versions list still showing that container overrides the manifest",
+        lambda: case(pihole[0] + [container_of("old", "sha256:o")], pihole[1], with_old[2], manifest_ago=30),
+        ({"pihole": 19, "old": 5}, ["cve:high:old", "cve:high:pihole"], False, False))
+
+
+def not_orphaned(**kw):
+    items = case(*with_old, **kw)[1]
+    return [i for i in items if i.startswith(("scan-orphan", "cve:high:old"))]
+
+
+attempt("B-028: a stale, error-marked or older manifest proves no orphan",
+        lambda: [not_orphaned(manifest_ago=49 * HOUR, scan_ago=50 * HOUR),
+                 not_orphaned(manifest_ago=0, failed="docker down"), not_orphaned(manifest_ago=120)],
+        [["cve:high:old"]] * 3)
+
+
+def partial_totals(totals):
+    header = page_at(*pihole, totals=totals)["image_scan"]
+    return header["totals_running_cron"], header.get("totals_unknown")
+
+
+attempt("B-028: partial or non-numeric totals are unknown, never read as zero",
+        lambda: [partial_totals(t) for t in ({"fixable_critical": 1}, dict(TOTALS, kev="0"),
+                                             dict(TOTALS, fixable_high=None))],
+        [(None, True)] * 3)
+
+
+def never_scanned():
+    v.SCAN_FILE.unlink()
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time(), "entries": pihole[1]}))
+    header = v._overlay_monitoring({"checked_at": time.time(), "apt": {}, "containers": pihole[0],
+                                    "host": [], "packages": []})["image_scan"]
+    return header.get("totals_unknown"), header.get("totals_unknown_reason")
+
+
+attempt("B-028: with no scan on record the reason says so, and nothing about lost totals", never_scanned,
+        (True, "no image scan on record"))
+attempt("B-028: matching, fully scanned images keep their totals",
+        lambda: case(*pihole), kept)
+
+# B-029: a cached Versions row against a fresher trusted manifest
+def cached_row(manifest_ago=0, checked_ago=HOUR, entries=None, failed=None):
+    entries = [entry_of("pihole", "sha256:a")] if entries is None else entries
+    data = page_at(pihole[0], entries, pihole[2], checked_ago=checked_ago, manifest_ago=manifest_ago,
+                   scan_ago=checked_ago + 60, failed=failed)
+    scan = data["containers"][0].get("scan") or {}
+    return ("unknown" if scan.get("unknown") else scan.get("fixable_critical"),
+            "fresher local-image manifest" in (scan.get("error") or ""))
+
+
+attempt("B-029: a fresher manifest with another image for the row hides the old counts",
+        lambda: cached_row(entries=[entry_of("pihole", "sha256:b")]), ("unknown", True))
+attempt("B-029: so does one that no longer lists the container",
+        lambda: cached_row(entries=[entry_of("grafana", "sha256:g")]), ("unknown", True))
+attempt("B-029: an older, stale, error-marked or empty manifest leaves the row alone",
+        lambda: [cached_row(manifest_ago=2 * HOUR, entries=[entry_of("grafana", "sha256:g")]),
+                 cached_row(manifest_ago=49 * HOUR, checked_ago=50 * HOUR,
+                            entries=[entry_of("grafana", "sha256:g")]),
+                 cached_row(entries=[entry_of("grafana", "sha256:g")], failed="docker down"),
+                 cached_row(entries=[])],
+        [(19, False)] * 4)
+
+# B-029: a failed apt check is unknown everywhere, never "0 waiting"
+apt_answers = [(100, "", "E: Could not get lock"), (None, "", "FileNotFoundError: apt"), (0, "Listing...", "")]
+apt_broken = {"pending": [], "count": None, "security_count": None, "unknown": True,
+              "error": "apt list --upgradable failed (exit 100)"}
+
+
+def apt_check(answer):
+    a = with_apt(*answer, fn=real_apt_pending)
+    return a["count"], a["security_count"], a.get("unknown"), bool(a.get("error"))
+
+
+attempt("B-029: a failed or unrunnable apt check is unknown, a listed nothing is 0",
+        lambda: [apt_check(a) for a in apt_answers],
+        [(None, None, True, True), (None, None, True, True), (0, 0, False, False)])
+attempt("B-029: Security names a failed apt check",
+        lambda: kinds(v._security_items([], apt_broken, monitoring())), ["apt-unknown:unknown"])
+attempt("B-029: Security reads an old cache with no apt count as unknown",
+        lambda: kinds(v._security_items([], {"pending": [], "count": None}, monitoring())),
+        ["apt-unknown:unknown"])
+
+
+def collected(apt):
+    saved = v._apt_pending, v._host_rows, v._containers, v._run
+    v._apt_pending = lambda: apt
+    v._host_rows = real_host_rows
+    v._containers = lambda: ([], [])
+    v._dpkg_packages = lambda: {}
+    v._run = lambda cmd, timeout=20: ""
+    pkgs = [{"name": "tailscale", "version": "1.90.1"}]
+    try:
+        data = v._collect()
+        rows = real_host_rows(pkgs, apt["pending"], apt.get("error"))
+    finally:
+        v._apt_pending, v._host_rows, v._containers, v._run = saved
+    return (data["docker"]["pending"], data["docker"].get("pending_unknown"),
+            [(r["update"]["state"], r["update"].get("priority")) for r in rows])
+
+
+attempt("B-029: Docker pending and host rows are unknown when apt failed, current when it listed nothing",
+        lambda: [collected(apt_broken), collected({"pending": [], "count": 0, "security_count": 0})],
+        [(None, True, [("unknown", "unknown")]), ([], False, [("current", None)])])
+
+# B-029: Reactor cannot all-clear on the cache a failed refresh keeps serving
+def reactor_after_failed_refresh():
+    v.CACHE_FILE.write_text(json.dumps({"checked_at": time.time(), "apt": {}, "containers": [
+        {"name": "Pi-hole", "container": "pihole", "image": "pihole:1", "image_id": "sha256:a",
+         "update": {"state": "current"}}]}))
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time(), "entries": [entry_of("pihole",
+                                                                                           "sha256:a")]}))
+    v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "grype_db_updated": True,
+                                       "images": [scan_image("pihole", "sha256:a", 0)],
+                                       "totals_running_cron": TOTALS}))
+    v._STATE.update(data=None, error=None)
+    clean = reactor._cmd_security({}).splitlines()[0]
+    v._STATE.update(data=None, error="OSError: docker is gone")
+    try:
+        security, versions = reactor._cmd_security({}), reactor._cmd_versions({})
+    finally:
+        v._STATE["error"] = None
+    return (clean.startswith("No high-priority"), "No high-priority" in security,
+            "UNKNOWN   Versions refresh" in security, "Pi-hole" in versions, "previous results" in versions)
+
+
+attempt("B-029: a failed Versions refresh is unknown in Reactor, next to the last rows",
+        reactor_after_failed_refresh, (True, False, True, True, True))
+
+# B-029: a 404 for an image that was pulled is unknown; only a missing or foreign RepoDigest is local
+takes_repo = "digest_repo" in inspect.signature(real_check_image).parameters
+
+
+def not_found(stage):
+    def fail(*args, **kwargs):
+        raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+    if stage == "tag":
+        v._hub_tags = lambda repo: []
+        v._hub_digest = fail
+    else:
+        v._hub_tags = v._hub_digest = fail
+
+
+def verdict_404(ref, digest_repo, stage="repository", has=True):
+    saved = v._hub_tags, v._hub_digest
+    not_found(stage)
+    try:
+        out = real_check_image(ref, "sha256:1", has, **({"digest_repo": digest_repo} if takes_repo else {}))
+    finally:
+        v._hub_tags, v._hub_digest = saved
+    detail = out.get("detail") or ""
+    said = "repository" if "no repository" in detail else "tag" if "is gone" in detail else None
+    return out["state"], out.get("priority"), said
+
+
+attempt("B-029: no RepoDigest, or one of another repository, is a local build",
+        lambda: [verdict_404("mine:1", None, has=False)[0], verdict_404("mine:1", "nginx")[0]],
+        ["local", "local"])
+attempt("B-029: a pulled image whose repository or tag now 404s is unknown, never local",
+        lambda: [verdict_404("pihole/pihole:latest", "pihole/pihole"),
+                 verdict_404("pihole/pihole:latest", "pihole/pihole", "tag")],
+        [("unknown", "unknown", "repository"), ("unknown", "unknown", "tag")])
+attempt("B-029: docker.io and library spellings name the same repository",
+        lambda: [verdict_404(ref, digest)[0] for ref, digest in (
+            ("nginx:1", "docker.io/library/nginx"), ("docker.io/library/nginx:1", "nginx"),
+            ("library/nginx:1", "index.docker.io/library/nginx"))],
+        ["unknown"] * 3)
+
+
+def ghcr_404(stage):
+    def http_json(url, timeout=10, headers=None):
+        if "/token" in url:
+            return {"token": "t"}, {}
+        if stage == "repository":
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return {"tags": ["1"]}, {}
+
+    def head(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+    saved = v._http_json, v.urllib.request.urlopen
+    v._http_json, v.urllib.request.urlopen = http_json, head
+    try:
+        out = real_check_image("ghcr.io/owner/app:1", "sha256:1", True,
+                               **({"digest_repo": "ghcr.io/owner/app"} if takes_repo else {}))
+    finally:
+        v._http_json, v.urllib.request.urlopen = saved
+    return out["state"], "no repository" in out["detail"], "is gone" in out["detail"]
+
+
+attempt("B-029: ghcr.io tells a gone repository from a gone tag",
+        lambda: [ghcr_404("repository"), ghcr_404("tag")], [("unknown", True, False), ("unknown", False, True)])
+
+
+def pulled_row():
+    def run(cmd, timeout=20):
+        if cmd[1] == "ps":
+            return "p"
+        if cmd[1] == "inspect":
+            return json.dumps([{"Name": "/pihole", "Image": "sha256:p", "State": {"Status": "running"},
+                                "Config": {"Image": "pihole/pihole:latest"}}])
+        if cmd[1:3] == ["image", "inspect"]:
+            return json.dumps([{"Id": "sha256:p", "RepoDigests": ["pihole/pihole@sha256:" + "a" * 64]}])
+        return ""
+    saved = v._run, v._check_image, v._hub_tags, v._hub_digest
+    v._run, v._check_image = run, real_check_image
+    not_found("repository")
+    try:
+        return v._containers()[0][0]["update"]["state"]
+    finally:
+        v._run, v._check_image, v._hub_tags, v._hub_digest = saved
+
+
+attempt("B-029: the Versions row of a pulled image whose repository is gone is unknown", pulled_row, "unknown")
+
+
+# B-029: the throttle bits include the soft temperature limit (3 now, 19 since boot)
+def eye_throttle(raw):
+    import eye
+    saved = eye.subprocess.run, eye.urllib.request.urlopen
+    eye.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "throttled=%s\n" % raw, "")
+
+    def no_ollama(*args, **kwargs):
+        raise OSError("no ollama")
+    eye.urllib.request.urlopen = no_ollama
+    try:
+        out = eye.vitals()
+    finally:
+        eye.subprocess.run, eye.urllib.request.urlopen = saved
+    return out["throttling_now"], out["throttled_since_boot"]
+
+
+attempt("B-029: the Eye counts soft-temperature bits 3 and 19, and no other bit",
+        lambda: [eye_throttle(r) for r in ("0x0", "0x8", "0x80000", "0x1", "0x40000", "0xf0", "0xf00")],
+        [(False, False), (True, False), (False, True), (True, False), (False, True), (False, False),
+         (False, False)])
+
+
+# B-030: the Bridge's Gatekeeper routes are behind the same passkey gate as every other one
+def gatekeeper_routes():
+    calls = []
+    saved = getattr(app.gatekeeper_tab, "action", None), getattr(app.gatekeeper_tab, "cleanup_inventory", None)
+    app.gatekeeper_tab.action = lambda name, category=None, dry_run=False: (
+        calls.append((name, category, dry_run)) or {"ok": True})
+    app.gatekeeper_tab.cleanup_inventory = lambda: calls.append("inventory") or {"ok": True}
+    session = app._auth_session
+    app._auth_session = lambda cookie: {"user": "u"} if cookie == "bridge_session=good" else None
+
+    class Lan(app.Handler):
+        def _is_localhost(self):
+            return False
+
+        def _lan_http_blocked(self):
+            return False
+
+    lan = app.ThreadingHTTPServer(("127.0.0.1", 0), Lan)
+    threading.Thread(target=lan.serve_forever, daemon=True).start()
+
+    def send(method, path, cookie=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", lan.server_address[1], timeout=30)
+        headers = {"Cookie": cookie} if cookie else {}
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read() or b"null")
+
+    action = json.dumps({"action": "clean", "category": "tmp", "dry_run": True})
+    try:
+        refused = [send("POST", "/api/gatekeeper/action", body=action)[0],
+                   send("GET", "/api/gatekeeper/cleanup")[0],
+                   send("POST", "/api/gatekeeper/action", "bridge_session=bad", action)[0], list(calls)]
+        good = [send("POST", "/api/gatekeeper/action", "bridge_session=good", action),
+                send("GET", "/api/gatekeeper/cleanup", "bridge_session=good"),
+                (send("POST", "/api/gatekeeper/action", "bridge_session=good", "[1]")[1] or {}).get("error")]
+    finally:
+        lan.shutdown()
+        lan.server_close()
+        app._auth_session = session
+        app.gatekeeper_tab.action, app.gatekeeper_tab.cleanup_inventory = saved
+    return refused, good, calls
+
+
+attempt("B-030: the Gatekeeper routes need a passkey session, and only a well-formed action is passed on",
+        gatekeeper_routes,
+        ([401, 401, 401, []], [(200, {"ok": True}), (200, {"ok": True}), "bad request"],
+         [("clean", "tmp", True), "inventory"]))
+
 # The same payloads for the page itself, rendered below
+def stub_page(totals):
+    v.MANIFEST_FILE.write_text(json.dumps({"generated_at": time.time(), "entries": [],
+                                           "inventory_error": {"at": time.time(), "detail": "docker down"}}))
+    v.SCAN_FILE.write_text(json.dumps({"generated_at": time.time(), "images": [], "totals_running_cron": totals,
+                                       "inventory_error": {"at": time.time(), "detail": "docker down"}}))
+    return v._overlay_monitoring({"checked_at": time.time(), "apt": {}, "containers": [], "host": [],
+                                  "packages": []})
+
+
+failed_apt = page_at(pihole[0], pihole[1], [scan_image("pihole", "sha256:a", 0)])
+failed_apt.update(security_updates=v._security_items([], apt_broken, monitoring()), apt=dict(apt_broken),
+                  docker={"pending": None, "pending_unknown": True})
 (here.parent / "page.json").write_text(json.dumps({
     "match": scanned_case("sha256:a", "sha256:a", "sha256:a"),
     "rebuilt": scanned_case("sha256:b", "sha256:b", "sha256:a"),
     "no_totals": versions_page([container_of("pihole", "sha256:a")], [entry_of("pihole", "sha256:a")],
-                               [scan_image("pihole", "sha256:a")], None)}))
+                               [scan_image("pihole", "sha256:a")], None),
+    "stub": stub_page({}), "partial": page_at(*pihole, totals={"fixable_critical": 1}),
+    "unscanned": page_at(*plus(rows=[container_of("grafana", "sha256:g")])), "apt_failed": failed_apt}))
 print("done", "yes", "yes", sep="\t")
 PY
 t_eq "the Python checks ran to the end" "$?" 0
@@ -1046,6 +1452,65 @@ const header = name => {
                 const badge = ui.verBadge({state, priority: "unknown", priority_detail: "inspect it"});
                 return [badge.includes("ver-detail"), badge.includes("priority unknown (inspect it)")];
             }, [true, true]);
+    await check("B-028: a failed first run's empty totals read UNKNOWN, never zero CVEs",
+        () => [header("stub").includes("totals UNKNOWN"), /critical 0|KEV 0/.test(header("stub"))], [true, false]);
+    await check("B-028: partial totals read UNKNOWN with no counts to show",
+        () => {
+            const text = header("partial");
+            return [text.includes("totals UNKNOWN"), text.includes("no counts to show"), /high 0/.test(text)];
+        }, [true, true, false]);
+    await check("B-028: changed or unscanned images say the old counts are not shown, and name them",
+        () => ["rebuilt", "unscanned"].map(name => header(name).includes("old counts not shown")),
+        [true, true]);
+    await check("B-028: the unscanned container is named in the header",
+        () => header("unscanned").includes("not scanned yet (grafana)"), true);
+    await check("B-029: a failed apt check reads UNKNOWN in the summary, header, apt card and Docker",
+        () => {
+            header("apt_failed");
+            const text = id => (ui.els[id] || {}).innerHTML || (ui.els[id] || {}).textContent || "";
+            return [ui.els["versions-summary"].textContent.includes("UNKNOWN"),
+                    /OS packages waiting<\/span><b>unknown/.test(text("versions-head")),
+                    ui.els["versions-apt-count"].textContent,
+                    /Apt updates waiting<\/span><b>unknown/.test(text("versions-docker")),
+                    Object.keys(ui.els).some(id => text(id).includes("nothing waiting in the current apt lists"))];
+        }, [true, true, "UNKNOWN", true, false]);
+
+    // B-029: the Overview's alerts box, driven through tick()
+    const page = fs.readFileSync(root + "/bridge/index.html", "utf8");
+    const overview = load(root + "/bridge/index.html", ["esc", "tick"],
+        `const make = () => ({textContent: "", innerHTML: "", hidden: true, style: {},
+                              classList: {add: () => {}, remove: () => {}}, insertAdjacentHTML: () => {}});
+         const els = {}, $ = id => els[id] || (els[id] = make());
+         let reply, lastUpdated = null, fails = 0, lastData = null;
+         const fetch = async () => { if (reply instanceof Error) throw reply;
+                                     return {ok: true, json: async () => reply}; };
+         els.answer = value => { reply = value; };
+         const fmt = String, fmt1 = String, pct = () => null, uptimeStr = String, gkBytes = String,
+               dateStr = String, bars = () => {}, barFoot = () => {}, renderDnsHealth = () => {},
+               renderQtypes = () => {}, renderFing = () => {}, refreshDetailRows = () => {},
+               applyDetailView = () => {}, detail = {}, SERVICE_NAMES = {};`);
+    const alerts = async replies => {
+        for (const value of replies) {
+            overview.els.answer(value);
+            await overview.tick();
+        }
+        const text = overview.els.alerts.innerHTML;
+        return [text.includes("UNKNOWN"), text.includes("ALL CLEAR")];
+    };
+    const quiet = {data: {ok: true, alerts: [], services: [], probes: []}};
+    await check("B-029: the alerts box starts UNKNOWN, not ALL CLEAR",
+        () => {
+            const box = page.match(/<div id="alerts">(.*)<\/div>/)[1];
+            return [box.includes("UNKNOWN"), box.includes("ALL CLEAR")];
+        }, [true, false]);
+    await check("B-029: before the first refresh and on a Prometheus error the alerts are UNKNOWN",
+        async () => [await alerts([{data: null}]),
+                     await alerts([{error: "URLError", data: {ok: false}}]),
+                     await alerts([{data: {ok: false}}])],
+        [[true, false], [true, false], [true, false]]);
+    await check("B-029: a proven empty refresh is ALL CLEAR", () => alerts([quiet]), [false, true]);
+    await check("B-029: repeated failed stats requests replace the last alerts with UNKNOWN",
+        () => alerts([quiet, new Error("down"), new Error("down")]), [true, false]);
     console.log("done\tyes\tyes");
 })();
 JS

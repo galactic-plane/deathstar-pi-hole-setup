@@ -145,6 +145,7 @@
         "bridge/restart.sh",
         "bridge/versions_tab.py",
         "gatekeeper/gatekeeper_api.py",
+        "gatekeeper/gatekeeper-maintenance",
         "gatekeeper/unlock/unlock_server.py"
       ]
     }

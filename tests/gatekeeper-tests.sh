@@ -109,6 +109,7 @@ try:
     gk.read = stand_in_read(gk.read)
     gk.TOKEN_FILE = api_dir / "token"
     gk.TOKEN_FILE.write_text(key + "\n")
+    gk.JOB_FILE = api_dir / "job.json"
 
     class Counting(gk.Handler):
         def do_GET(self):
@@ -141,8 +142,8 @@ def refused_without_token():
 
 attempt("only the right bearer token is answered, and none when the token file is empty or gone",
         refused_without_token, [401, 401, 401, 200, 401, 401])
-attempt("there is nothing to post to: the API never acts",
-        lambda: request("/api/v1/status", "Bearer " + key, "POST")[0], 501)
+attempt("only /api/v1/actions takes a POST",
+        lambda: request("/api/v1/status", "Bearer " + key, "POST")[0], 404)
 
 # Addresses are assembled here so that no real-looking one is written into the repository
 ALLOWED = ["127.0.0.1", "::1", "192.168.%d.%d" % (0, 20), "100.%d.0.9" % 64, "100.%d.255.254" % 127,
@@ -182,8 +183,8 @@ def shape():
             sw["upgradable"], sw["ufw_active"], sorted(set(sw["services"].values())))
 
 
-attempt("the status has vitals, Tailscale and software as the commands answered", shape,
-        (["ok", "software", "tailscale", "vitals"], False, ("Running", 1, 2),
+attempt("the status has vitals, Tailscale, software and the maintenance job as the commands answered", shape,
+        (["maintenance", "ok", "software", "tailscale", "vitals"], False, ("Running", 1, 2),
          [{"name": "openssl", "candidate": "3.5.1"}], True, ["active"]))
 
 
@@ -211,6 +212,111 @@ READ_ONLY = [("ip", "-j", "addr"), ("tailscale", "status", "--json"), ("tailscal
 attempt("the API runs only commands that read",
         lambda: (bool(asked), sorted({" ".join(c) for c in asked if not any(c[:len(r)] == r for r in READ_ONLY)})),
         (True, []))
+
+# B-030: the action routes. run_helper is a stand-in here; its command line is checked on its own
+real_run_helper = getattr(gk, "run_helper", None)
+helped = []
+
+
+def helper_stand_in(arg, timeout=300):
+    helped.append(arg)
+    return {"ok": True, "action": arg}
+
+
+gk.run_helper = helper_stand_in
+
+
+def post(body, auth="Bearer " + key, path="/api/v1/actions"):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+    data = body if isinstance(body, str) else json.dumps(body)
+    conn.request("POST", path, body=data, headers={"Authorization": auth} if auth else {})
+    response = conn.getresponse()
+    response.read()
+    return response.status
+
+
+def action_auth():
+    helped.clear()
+    codes = [post({"action": "reboot"}, None), post({"action": "reboot"}, "Bearer " + key[::-1]),
+             request("/api/v1/cleanup")[0]]
+    for address in ("198.51.100.7", "10.%d.0.7" % 1):
+        class Probe(gk.Handler):
+            def __init__(self):
+                self.client_address, self.path, self.code = (address, 0), "/api/v1/actions", None
+                self.headers = {"Authorization": "Bearer " + key, "Content-Length": "20"}
+
+            def _send(self, code, obj):
+                self.code = code
+        probe = Probe()
+        probe.do_POST()
+        codes.append(probe.code)
+    return codes, helped
+
+
+attempt("actions and the cleanup inventory need the token and an allowed source, and run nothing without",
+        action_auth, ([401, 401, 401, 403, 403], []))
+
+
+def refused_actions():
+    helped.clear()
+    bodies = ["", "not json", "[]", '"reboot"', "x" * 5000, {"action": "shell"}, {"action": "clean"},
+              {"action": "clean", "category": "all; reboot"}, {"action": "clean", "category": "../tmp"},
+              {"action": "clean-tmp"}, {"action": ["reboot"]}, {"action": "update-run"},
+              {"action": "inventory"}]
+    return sorted(set(post(b) for b in bodies)), helped
+
+
+attempt("only the allowlisted actions and categories are taken", refused_actions, ([400], []))
+
+
+def allowed_actions():
+    helped.clear()
+    codes = [post({"action": "clean", "category": c}) for c in
+             ("all", "apt_cache", "journal", "tmp", "user_cache", "autoremove")]
+    codes += [post({"action": a}) for a in ("restart-unlock", "restart-api", "reboot", "update-everything")]
+    codes += [post({"action": "reboot", "dry_run": True}),
+              post({"action": "clean", "category": "tmp", "dry_run": True}),
+              post({"action": "reboot", "category": "tmp; rm -rf /"})]
+    cleanup = request("/api/v1/cleanup", "Bearer " + key)[1]
+    return sorted(set(codes)), helped, cleanup["action"]
+
+
+attempt("each allowed action reaches the helper as its one fixed name", allowed_actions,
+        ([200], ["clean-all", "clean-apt_cache", "clean-journal", "clean-tmp", "clean-user_cache",
+                 "clean-autoremove", "restart-unlock", "restart-api", "reboot", "update-everything", "reboot-dry",
+                 "clean-tmp-dry", "reboot", "inventory"], "inventory"))
+
+
+def helper_command():
+    ran = []
+    real = gk.subprocess.run
+    gk.subprocess.run = lambda cmd, **kw: ran.append(cmd) or gk.subprocess.CompletedProcess(
+        cmd, 0, 'noise\n{"ok": true}\n', "")
+    try:
+        answers = [real_run_helper("clean-tmp"), real_run_helper("reboot-dry")]
+        gk.subprocess.run = lambda cmd, **kw: gk.subprocess.CompletedProcess(cmd, 1, "", "sudo: a password")
+        answers.append(real_run_helper("reboot")["ok"])
+    finally:
+        gk.subprocess.run = real
+    return answers, ran[0]
+
+
+attempt("the helper runs only through sudo and systemd-run with a fixed command line, and no result is a failure",
+        helper_command,
+        ([{"ok": True}, {"ok": True}, False],
+         ["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--collect", "--pipe", "--quiet",
+          "--unit=gatekeeper-maint-clean-tmp", "/usr/local/sbin/gatekeeper-maintenance", "clean-tmp"]))
+
+
+def job_in_status():
+    gk.JOB_FILE.write_text(json.dumps({"state": "done", "finished_at": 1}))
+    try:
+        return status()["maintenance"]["job"]
+    finally:
+        gk.JOB_FILE.unlink()
+
+
+attempt("the status carries the update job", job_in_status, {"state": "done", "finished_at": 1})
 
 
 def throttled(raw):
@@ -360,6 +466,37 @@ attempt("a failed pull shows the last good data, marked stale with the error", r
         (True, True, True, True, True, False))
 
 
+def tab_actions():
+    configure(gatekeeper_url=url(), gatekeeper_token=key)
+    pull()
+    helped.clear()
+    hits.clear()
+    refused = [tab.action("shell"), tab.action("clean", "all; reboot"), tab.action("clean"),
+               tab.action("update-run"), tab.action("inventory")]
+    sent = (list(helped), [r["ok"] for r in refused])
+    out = [tab.action("clean", "tmp")["ok"], tab.action("reboot", dry_run=True)["ok"],
+           tab.cleanup_inventory()["ok"]]
+    return sent, out, helped, tab._cache["data"] is None, key in json.dumps(refused)
+
+
+attempt("the tab refuses anything off the allowlist before it leaves the Bridge, and passes the rest on",
+        tab_actions,
+        (([], [False] * 5), [True, True, True], ["clean-tmp", "reboot-dry", "inventory"], True, False))
+
+
+def not_configured_actions():
+    configure(gatekeeper_url="<gatekeeper-api-url>", gatekeeper_token="<gatekeeper-api-token>")
+    helped.clear()
+    try:
+        out = [tab.action("reboot"), tab.cleanup_inventory()]
+    finally:
+        configure(gatekeeper_url=url(), gatekeeper_token=key)
+    return [(a["ok"], a.get("configured")) for a in out], helped
+
+
+attempt("an unconfigured tab sends no action", not_configured_actions, ([(False, False)] * 2, []))
+
+
 def never_reached():
     server.shutdown()
     server.server_close()
@@ -379,12 +516,394 @@ def example():
 
 attempt("the example config holds placeholders only, the gatekeeper's included", example,
         (["gatekeeper_token", "gatekeeper_url"], []))
-print("done", "yes", "yes", sep="\t")
+print("done", "yes", "yes", sep="\t", flush=True)
 PY
     t_eq "the Python checks ran to the end" "$?" 0
+    t_has "every Python check reported" "$(<"${T_TMP}/results")" $'done\tyes\tyes'
     while IFS=$'\t' read -r name got want; do
         t_eq "${name}" "${got}" "${want}"
     done <"${T_TMP}/results"
+fi
+
+#===============================================================================
+t_section "the root helper, with stand-ins for every command it runs"
+#===============================================================================
+# The helper's files are redirected into the scratch directory and every command it would run is recorded
+# instead of run: nothing here touches apt, systemd, the journal, /tmp of this machine or a reboot
+if ! command -v python3 >/dev/null 2>&1; then
+    t_skip "the maintenance helper" "python3 is missing"
+elif [[ ! -f "${T_ROOT}/gatekeeper/gatekeeper-maintenance" ]]; then
+    t_fail "gatekeeper/gatekeeper-maintenance is missing"
+else
+    mkdir -p "${T_TMP}/appliance-root"
+    PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_ROOT}" "${T_TMP}/appliance-root" >"${T_TMP}/helper" <<'PY'
+import contextlib
+import fcntl
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import socket
+import sys
+import time
+import types
+
+root, box = (pathlib.Path(p) for p in sys.argv[1:3])
+loader = importlib.machinery.SourceFileLoader("maint", str(root / "gatekeeper" / "gatekeeper-maintenance"))
+maint = importlib.util.module_from_spec(importlib.util.spec_from_loader("maint", loader))
+loader.exec_module(maint)
+sys.path.insert(0, str(root / "gatekeeper"))
+sys.path.insert(0, str(root / "bridge"))
+import gatekeeper_api as api
+import gatekeeper_tab as tab
+
+
+def attempt(name, fn, want):
+    try:
+        got = fn()
+    except Exception as e:
+        got = "raised %s" % type(e).__name__
+    print(name, got, want, sep="\t", flush=True)
+
+
+real_path = pathlib.Path
+
+
+def mapped(*parts):
+    path = real_path(*parts)
+    for prefix in ("/var/log", "/var/run"):
+        if str(path) == prefix or str(path).startswith(prefix + "/"):
+            return real_path(str(box) + str(path))
+    return path
+
+
+calls, answers, seen = [], {}, []
+
+
+def run(cmd, timeout=180, env=None):
+    calls.append(list(cmd))
+    line = " ".join(cmd)
+    if line == "apt-get -y full-upgrade -o Dpkg::Options::=--force-confold" and maint.JOB_FILE.exists():
+        job = json.loads(maint.JOB_FILE.read_text())
+        seen.append((job["state"], job["current_step"]))
+    for prefix, value in answers.items():
+        if line.startswith(prefix):
+            return value
+    return 0, ""
+
+
+def refuse(*args, **kwargs):
+    raise AssertionError("a real command was about to run: %r" % (args,))
+
+
+maint.run, maint.Path, maint.subprocess.run = run, mapped, refuse
+maint.time = types.SimpleNamespace(time=time.time, sleep=lambda s: None, strftime=time.strftime)
+maint.socket = types.SimpleNamespace(create_connection=lambda *a, **k: contextlib.nullcontext())
+maint.HOME = home = box / "home" / "gate-keeper"
+maint.USER_CACHE = home / ".cache"
+maint.JOB_DIR = box / "var" / "lib" / "gatekeeper-maintenance"
+maint.JOB_FILE = maint.JOB_DIR / "job.json"
+maint.LOG_DIR = box / "var" / "log" / "gatekeeper-maintenance"
+maint.LOCK_FILE = box / "lock"
+maint.APT_DIR = box / "var" / "cache" / "apt"
+maint.TMP_DIRS = (box / "tmp", box / "var" / "tmp")
+
+
+def main(*argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = maint.main(["gatekeeper-maintenance", *argv])
+    return rc, json.loads(out.getvalue())
+
+
+def unknown():
+    calls.clear()
+    tries = [(), ("purge",), ("clean-tmp", "clean-all"), ("clean-../tmp",), ("clean-tmp; reboot",),
+             ("reboot --force",), ("clean",)]
+    return sorted({(main(*a)[0], main(*a)[1].get("error")) for a in tries}), calls
+
+
+attempt("anything but one known action name is refused and runs nothing", unknown,
+        ([(2, "unknown action")], []))
+
+
+def allowlists():
+    helper = sorted(c[0] for c in maint.CATEGORIES) + ["all"]
+    args = [api.helper_arg("clean", c, d) for c in api.CLEAN_CATEGORIES for d in (False, True)]
+    args += [api.helper_arg(a, None, d) for a in api.SIMPLE_ACTIONS for d in (False, True)]
+    return (sorted(helper) == sorted(api.CLEAN_CATEGORIES) == sorted(tab.CATEGORIES),
+            tuple(api.SIMPLE_ACTIONS) == tuple(tab.ACTIONS),
+            [a for a in args + ["inventory"] if a not in maint.ACTIONS])
+
+
+attempt("the tab, the API and the helper allow the same things", allowlists, (True, True, []))
+
+
+def sudoers():
+    lines = [l for l in (root / "gatekeeper" / "gatekeeper-maintenance.sudoers").read_text().splitlines()
+             if l.strip() and not l.startswith("#")]
+    exact = re.compile(r"gate-keeper ALL=\(root\) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet "
+                       r"--unit=gatekeeper-maint-(\S+) %s (\S+)" % re.escape(api.HELPER))
+    found = [exact.fullmatch(l) for l in lines]
+    allowed = sorted(m.group(2) for m in found if m and m.group(1) == m.group(2))
+    args = [api.helper_arg("clean", c, d) for c in api.CLEAN_CATEGORIES for d in (False, True)]
+    args += [api.helper_arg(a, None, d) for a in api.SIMPLE_ACTIONS for d in (False, True)]
+    return (len(lines), sum(1 for m in found if m), [l for l in lines if re.search(r"[*?\[\]]", l)],
+            allowed == sorted(args + ["inventory"]))
+
+
+attempt("the sudoers template allows exactly the API's command lines, one each, with no wildcard", sudoers,
+        (21, 21, [], True))
+
+
+def unit():
+    text = (root / "gatekeeper" / "gatekeeper-api.service").read_text()
+    before = text.split("NoNewPrivileges=false")[0]
+    return (all(line in text.splitlines() for line in ("NoNewPrivileges=false", "ProtectSystem=strict",
+                                                       "ProtectHome=read-only", "PrivateTmp=true")),
+            "sudo" in before and "/etc/sudoers.d/gatekeeper-maintenance" in before)
+
+
+attempt("the API unit keeps its sandbox and says why NoNewPrivileges is off", unit, (True, True))
+
+
+# A made-up appliance: what every cleanup must keep, and what it may remove
+def put(path, text="x", age=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    stamp = time.time() - age
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+KEPT = [home / "unlock" / n for n in ("local_config.json", "cert.pem", "key.pem", "initramfs_known_hosts",
+                                      "unlock_server.py", "backups/local_config.json.bak")]
+KEPT += [home / "gatekeeper-api" / n for n in ("token", "gatekeeper_api.py", "gatekeeper_api.py.bak")]
+KEPT += [home / ".ssh" / n for n in ("id_ed25519_unlock", "authorized_keys")]
+KEPT += [box / "var" / "lib" / "tailscale" / "tailscaled.state", box / "var" / "lib" / "apt" / "lists" /
+         "deb_Packages", box / "var" / "log" / "daemon.log", box / "var" / "log" / "journal" / "x" /
+         "system-1.journal.gz"]
+OLD = 7 * 3600
+
+
+def build():
+    for path in KEPT:
+        put(path, str(path.name), OLD)
+    cache = maint.USER_CACHE
+    put(cache / "shaders" / "a.bin")
+    if not (cache / "link-to-unlock").is_symlink():
+        os.symlink(home / "unlock", cache / "link-to-unlock")
+    tmp = box / "tmp"
+    put(tmp / "old.txt", age=OLD)
+    put(tmp / "olddir" / "f", age=OLD)
+    os.utime(tmp / "olddir", (time.time() - OLD,) * 2)
+    put(tmp / "fresh.txt")
+    for kept in ("ssh-abc/agent", "systemd-private-x/f"):
+        put(tmp / kept, age=OLD)
+        os.utime((tmp / kept).parent, (time.time() - OLD,) * 2)
+    live = tmp / "app-sockets"
+    live.mkdir(parents=True, exist_ok=True)
+    if not (live / "s").exists():
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(live / "s"))
+        sock.close()
+    os.utime(live, (time.time() - OLD,) * 2)
+    if not (tmp / "link").is_symlink():
+        os.symlink(home / "unlock", tmp / "link")
+    os.utime(tmp / "link", (time.time() - OLD,) * 2, follow_symlinks=False)
+    put(box / "var" / "tmp" / "old.log", age=OLD)
+    for name in ("syslog.1", "daemon.log.2.gz", "app.old"):
+        put(box / "var" / "log" / name)
+    put(maint.APT_DIR / "pkgcache.bin")
+
+
+def present(*paths):
+    return [p.name for p in paths if os.path.lexists(p)]
+
+
+def lost():
+    return [str(p.relative_to(box)) for p in KEPT if not p.is_file() or p.read_text() != p.name]
+
+
+TMP_REMOVABLE = (box / "tmp" / "old.txt", box / "tmp" / "olddir", box / "tmp" / "link", box / "var" / "tmp" /
+                 "old.log")
+TMP_KEPT = (box / "tmp" / "fresh.txt", box / "tmp" / "ssh-abc", box / "tmp" / "systemd-private-x",
+            box / "tmp" / "app-sockets")
+LOGS = tuple(box / "var" / "log" / n for n in ("syslog.1", "daemon.log.2.gz", "app.old"))
+AUTOREMOVE = {"apt-get -s autoremove": (0, "Remv libfoo [1.0]\nRemv libbar [2.0]"),
+              "dpkg-query": (0, "100\n200"), "apt-get -y autoremove": (0, "Removing libfoo (1.0) ...")}
+
+
+def listing():
+    return sorted(str(p) for p in box.rglob("*"))
+
+
+def dry_runs():
+    build()
+    answers.clear()
+    answers.update(AUTOREMOVE)
+    calls.clear()
+    before = listing()
+    out = [main("clean-%s-dry" % c)[1] for c in ("all", "apt_cache", "journal", "tmp", "user_cache",
+                                                 "autoremove")]
+    changing = [c for c in calls if c[:2] in (["apt-get", "clean"], ["apt-get", "-y"])
+                or any(a.startswith("--vacuum") for a in c)]
+    return ([o["ok"] for o in out], out[0]["would_free_bytes"] > 0, listing() == before, changing)
+
+
+attempt("dry runs report and change nothing", dry_runs, ([True] * 6, True, True, []))
+
+
+def clean_all():
+    build()
+    answers.clear()
+    answers.update(AUTOREMOVE)
+    calls.clear()
+    rc, out = main("clean-all")
+    ran = [" ".join(c) for c in calls]
+    return (rc, out["ok"], lost(), present(*TMP_REMOVABLE), len(present(*TMP_KEPT)), present(*LOGS),
+            list(maint.USER_CACHE.iterdir()), present(maint.APT_DIR / "pkgcache.bin"),
+            "apt-get clean" in ran, "journalctl --vacuum-size=50M" in ran, "apt-get -y autoremove" in ran,
+            [l for l in ran if "purge" in l or "update" in l or "reboot" in l])
+
+
+attempt("cleaning everything removes only the cleanable and keeps every protected file", clean_all,
+        (0, True, [], [], 4, [], [], [], True, True, True, []))
+
+
+def one_category():
+    build()
+    calls.clear()
+    main("clean-tmp")
+    return lost(), present(*TMP_REMOVABLE), present(maint.USER_CACHE / "shaders" / "a.bin", *LOGS)
+
+
+attempt("one category cleans only itself", one_category,
+        ([], [], ["a.bin", "syslog.1", "daemon.log.2.gz", "app.old"]))
+
+
+def journal_floor():
+    answers.clear()
+    for path in LOGS:
+        path.unlink(missing_ok=True)
+    sizes = []
+    for reported in ("40.0M", "80.0M"):
+        answers["journalctl --disk-usage"] = (0, "Archived and active journals take up %s in the file system."
+                                              % reported)
+        sizes.append(maint.journal_inv()[0])
+    return sizes
+
+
+attempt("the journal keeps 50 MB: only the excess counts as reclaimable", journal_floor, [0, 30_000_000])
+
+
+def scheduled(action):
+    calls.clear()
+    out = main(action)[1]
+    return out["ok"], [re.sub(r"--unit=(\S+)-\d+ ", r"--unit=\1-N ", " ".join(c)) for c in calls]
+
+
+attempt("restarts and reboot are scheduled as transient units, and their dry runs run nothing",
+        lambda: [scheduled(a) for a in ("reboot-dry", "reboot", "restart-api-dry", "restart-api",
+                                        "restart-unlock-dry")],
+        [(True, []),
+         (True, ["systemd-run --collect --on-active=3s --unit=gatekeeper-reboot-N /usr/bin/systemctl reboot"]),
+         (True, []),
+         (True, ["systemd-run --collect --on-active=2s --unit=gatekeeper-api-restart-N "
+                 "/usr/bin/systemctl restart gatekeeper-api.service"]),
+         (True, [])])
+
+
+def restarted_unlock():
+    answers.clear()
+    answers["systemctl is-active gatekeeper-unlock"] = (0, "active")
+    calls.clear()
+    out = main("restart-unlock")[1]
+    return out["ok"], out["listening_8443"], calls[0]
+
+
+attempt("restarting the unlock site checks it is active and listening", restarted_unlock,
+        (True, True, ["systemctl", "restart", "gatekeeper-unlock.service"]))
+
+
+def update_start():
+    answers.clear()
+    answers["systemctl is-active gatekeeper-update.service"] = (0, "active")
+    calls.clear()
+    busy = main("update-everything")[1]
+    started_busy = [c for c in calls if c[0] == "systemd-run"]
+    answers.clear()
+    calls.clear()
+    out = main("update-everything")[1]
+    dry = main("update-everything-dry")[1]
+    return (busy.get("already_running"), started_busy, out["ok"], calls[1], dry["ok"],
+            [c for c in calls[2:] if c[:2] not in (["apt-get", "-s"], ["systemctl", "is-active"])])
+
+
+attempt("Update Everything starts one run, refuses a second, and its dry run only simulates", update_start,
+        (True, [], True, ["systemd-run", "--collect", "--unit=gatekeeper-update", api.HELPER, "update-run"],
+         True, []))
+
+
+def update_run(upgrade_rc=0):
+    answers.clear()
+    answers.update({"apt-get -y full-upgrade": (upgrade_rc, "full-upgrade output"),
+                    "rpi-eeprom-update": (1, "BOOTLOADER: update available"),
+                    "apt list --upgradable": (0, "Listing..."),
+                    "systemctl is-active": (0, "active")})
+    put(box / "var" / "run" / "reboot-required")
+    put(box / "var" / "run" / "reboot-required.pkgs", "linux-image\n")
+    calls.clear()
+    seen.clear()
+    rc, out = main("update-run")
+    job = json.loads(maint.JOB_FILE.read_text())
+    ran = [" ".join(c) for c in calls]
+    return (job == out["job"], job["state"], [(s["name"], s["ok"]) for s in job["steps"]], seen,
+            [c for c in calls if c[0] == "rpi-eeprom-update"],
+            (job["eeprom"] or {}).get("update_available"), job["reboot_required"], job["reboot_pkgs"],
+            job["upgradable_after"], [l for l in ran if "reboot" in l or "shutdown" in l or "poweroff" in l],
+            job["finished_at"] is not None)
+
+
+attempt("an update run records its steps, checks the EEPROM without applying it, and never reboots",
+        update_run,
+        (True, "done", [("apt-get update", True), ("apt-get full-upgrade", True), ("apt-get autoremove", True)],
+         [("running", "apt-get full-upgrade")], [["rpi-eeprom-update"]], True, True, ["linux-image"], 0, [], True))
+attempt("a failed step ends the upgrade, is reported failed and still reboots nothing",
+        lambda: update_run(100),
+        (True, "failed", [("apt-get update", True), ("apt-get full-upgrade", False)],
+         [("running", "apt-get full-upgrade")], [["rpi-eeprom-update"]], True, True, ["linux-image"], 0, [], True))
+
+
+def locked():
+    calls.clear()
+    with open(maint.LOCK_FILE, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = [(main(a)[0], "already running" in main(a)[1].get("error", ""))
+                   for a in ("clean-tmp", "reboot", "restart-api")]
+        busy = list(calls)
+        allowed = [main("clean-tmp-dry")[0], main("inventory")[0]]
+    return refused, busy, allowed
+
+
+attempt("while one action holds the lock, others that change the box are refused", locked,
+        ([(1, True)] * 3, [], [0, 0]))
+print("done", "yes", "yes", sep="\t", flush=True)
+PY
+    t_eq "the helper checks ran to the end" "$?" 0
+    t_has "every helper check reported" "$(<"${T_TMP}/helper")" $'done\tyes\tyes'
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/helper"
+    if command -v visudo >/dev/null 2>&1; then
+        t_ok "visudo accepts the sudoers template" \
+            visudo -cf "${T_ROOT}/gatekeeper/gatekeeper-maintenance.sudoers"
+    else
+        t_skip "visudo on the sudoers template" "visudo is missing"
+    fi
 fi
 
 #===============================================================================
@@ -430,6 +949,87 @@ const tab = async name => {
                     page.updates.includes("No package updates waiting")];
         }, ["UNKNOWN", true, false]);
     await check("nothing waiting reads UP TO DATE", async () => (await tab("good")).count, "UP TO DATE");
+
+    // B-030: the cleanup and command buttons. confirm() and the Bridge are stand-ins
+    const page = fs.readFileSync(root + "/bridge/index.html", "utf8");
+    const line = start => page.split("\n").find(l => l.startsWith(start)) || "";
+    const act = () => load(root + "/bridge/index.html",
+        ["esc", "uptimeStr", "dateStr", "gkKv", "gkBytes", "fmtBytes", "gkLog", "renderGkCleanup",
+         "loadGkCleanup", "runGkCleanup", "gkAction", "renderGkJob", "fetchGatekeeper"],
+        `const make = () => ({textContent: "", innerHTML: "", disabled: false, children: [], lastChild: null,
+                              prepend(n) { this.children.unshift(n); this.lastChild = n;
+                                           this.innerHTML = this.children.map(c => c.innerHTML).join(""); },
+                              removeChild() {}, addEventListener() {}});
+         const els = {}, $ = id => els[id] || (els[id] = make());
+         const document = {querySelectorAll: () => [], createElement: () => ({innerHTML: ""})};
+         const fmt = String, fmt1 = String, pct = () => null, setTimeout = () => 0;
+         let asked = [], answer = true, posts = [], reply = {ok: true}, held = null;
+         const confirm = text => { asked.push(text); return answer; };
+         const fetch = async (url, options) => {
+             if (!options || !options.method) return {json: async () => url.includes("cleanup")
+                 ? {ok: false, error: "no inventory"} : reply};
+             posts.push(JSON.parse(options.body));
+             if (held) await held;
+             return {json: async () => reply};
+         };
+         els.control = {set answer(v) { answer = v; }, set reply(v) { reply = v; }, set held(v) { held = v; },
+                        asked, posts};
+         ${line("let gkCleanupData")}
+         ${line("const GK_REBOOT_CONFIRM")}`);
+    await check("Vitals show the appliance's uptime", async () => {
+        const ui = act();
+        ui.els.control.reply = {ok: true, vitals: {uptime_s: 90000}, software: {}};
+        await ui.fetchGatekeeper();
+        return /<span>Uptime<\/span><b>1d/.test(ui.els["gk-vitals"].innerHTML);
+    }, true);
+    await check("a cancelled confirm sends nothing", async () => {
+        const ui = act();
+        ui.els.control.answer = false;
+        await ui.gkAction("reboot", "Reboot gatekeeper", "Reboot gatekeeper?");
+        return [ui.els.control.asked.length, ui.els.control.posts];
+    }, [1, []]);
+    await check("while an action runs the buttons are off and another click sends nothing", async () => {
+        const ui = act();
+        let release;
+        ui.els.control.held = new Promise(resolve => { release = resolve; });
+        const first = ui.gkAction("restart-api", "Restart gatekeeper API", "?");
+        await ui.gkAction("reboot", "Reboot gatekeeper", "?");
+        const during = ["gk-update-all", "gk-restart-unlock", "gk-restart-api", "gk-reboot"]
+            .map(id => ui.els[id].disabled);
+        release();
+        await first;
+        return [during, ui.els.control.posts, ui.els["gk-reboot"].disabled];
+    }, [[true, true, true, true], [{action: "restart-api"}], false]);
+    await check("clean everything confirms what goes and what stays, then asks for exactly that", async () => {
+        const ui = act();
+        ui.renderGkCleanup({total_bytes: 2048, categories: [{id: "tmp", label: "Temp files", desc: "", bytes: 2048,
+                                                             count: 2}]});
+        await ui.runGkCleanup("all");
+        const prompt = ui.els.control.asked[0];
+        return [prompt.includes("Temp files"), prompt.includes("unlock directory"), ui.els.control.posts];
+    }, [true, true, [{action: "clean", category: "all"}]]);
+    await check("the reboot confirm warns that the unlock page goes down", async () => {
+        const text = line("const GK_REBOOT_CONFIRM");
+        return [text.includes("unlock page"), text.includes("waiting to be unlocked")];
+    }, [true, true]);
+    await check("a running update shows its step and disables Update Everything", async () => {
+        const ui = act();
+        ui.renderGkJob({state: "running", current_step: "apt-get update"}, {});
+        return [ui.els["gk-update-all"].disabled, ui.els["gk-update-all"].textContent,
+                ui.els["gk-update-job"].innerHTML.includes("apt-get update"), ui.els.control.posts];
+    }, [true, "UPDATE RUNNING\u2026", true, []]);
+    await check("a finished update offers a reboot only when required, and never sends one itself", async () => {
+        const done = reboot => ({state: "done", finished_at: 1, steps: [], reboot_required: reboot,
+                                 eeprom: {update_available: true}, upgradable_after: null});
+        const ui = act(), results = [];
+        for (const reboot of [true, false]) {
+            ui.renderGkJob(done(reboot), {});
+            const box = ui.els["gk-update-job"].innerHTML;
+            results.push([box.includes("gk-job-reboot"), box.includes("checked only, not staged"),
+                          /Updates still waiting<\/span><b>unknown/.test(box)]);
+        }
+        return [results, ui.els.control.posts];
+    }, [[[true, true, true], [false, true, true]], []]);
     console.log("done\tyes\tyes");
 })();
 JS
@@ -451,10 +1051,11 @@ else
     export FAKE_STATE
     t_fake_commands sudo apt apt-get docker ufw systemctl crontab
     mkdir -p "${T_TMP}/pi" "${T_TMP}/appliance/etc/systemd/system" "${T_TMP}/unlock-only/etc/systemd/system" \
-        "${T_TMP}/plain" "${T_TMP}/home"
+        "${T_TMP}/helper-only/usr/local/sbin" "${T_TMP}/plain" "${T_TMP}/home"
     cp -r "${T_PI}/lib" "${T_TMP}/pi/"
     : >"${T_TMP}/appliance/etc/systemd/system/gatekeeper-api.service"
     : >"${T_TMP}/unlock-only/etc/systemd/system/gatekeeper-unlock.service"
+    : >"${T_TMP}/helper-only/usr/local/sbin/gatekeeper-maintenance"
     for script in setup update remove; do
         if ! grep -qxF 'ds_refuse_on_gatekeeper' "${T_PI}/${script}.sh"; then
             t_fail "${script}.sh does not refuse to run on the appliance"
@@ -463,7 +1064,7 @@ else
         # Only the lines up to the check run: nothing after it can touch this machine
         sed '/^ds_refuse_on_gatekeeper$/q' "${T_PI}/${script}.sh" >"${T_TMP}/pi/${script}.sh"
         echo 'echo went-on' >>"${T_TMP}/pi/${script}.sh"
-        for appliance in appliance unlock-only; do
+        for appliance in appliance unlock-only helper-only; do
             rc=0
             out=$(HOME="${T_TMP}/home" DS_SYS_ROOT="${T_TMP}/${appliance}" bash "${T_TMP}/pi/${script}.sh" 2>&1) || rc=$?
             t_eq "${script}.sh stops with an error on the ${appliance}" "${rc}" 1

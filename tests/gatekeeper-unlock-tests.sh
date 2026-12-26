@@ -54,6 +54,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import sys
 import threading
 import time
@@ -70,25 +71,33 @@ def attempt(name, fn, want):
         got = fn()
     except Exception as e:
         got = "raised %s" % type(e).__name__
-    print(name, got, want, sep="\t", file=out)
+    print(name, got, want, sep="\t", file=out, flush=True)
 
 
 import unlock_server as u
 
 CANARY = "canary-" + uuid.uuid4().hex
 log = io.StringIO()
+REAL_TCP = u.tcp_open
+u.CONFIRM_POLLS, u.CONFIRM_INTERVAL = 1, 0  # one quick poll after an inconclusive session
 
 # The stand-in for ssh: records its arguments, environment and a hash of what is typed into it, asks for
-# the passphrase as cryptroot-unlock does (on a terminal that echoes) and answers what $FAKE_ANSWER says
+# the passphrase as cryptroot-unlock does (on a terminal that echoes) and answers what $FAKE_ANSWER says;
+# $FAKE_NOPROMPT is printed and ssh exits before asking for anything
 calls = here / "ssh-calls.jsonl"
 fake = here / "bin" / "ssh"
 fake.write_text("""#!%s
 import hashlib, json, os, sys
-print("Please unlock disk cryptroot - enter passphrase:", flush=True)
-typed = sys.stdin.readline().rstrip("\\n")
+early = os.environ.get("FAKE_NOPROMPT")
+if not early:
+    print("Please unlock disk cryptroot - enter passphrase:", flush=True)
+typed = "" if early else sys.stdin.readline().rstrip("\\n")
 with open(%r, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ),
                          "typed": hashlib.sha256(typed.encode()).hexdigest()}) + "\\n")
+if early:
+    print(early, flush=True)
+    sys.exit(255)
 print(os.environ.get("FAKE_ANSWER") or "cryptsetup: cryptroot set up successfully", flush=True)
 """ % (sys.executable, str(calls)))
 fake.chmod(0o755)
@@ -121,7 +130,7 @@ def no_targets():
     return u.ssh_unlock(bytearray(b"x")), ssh_calls()
 
 
-attempt("without targets nothing is run", no_targets, ((False, "initramfs unreachable"), []))
+attempt("without targets nothing is run", no_targets, ((False, "initramfs unreachable", "unreachable"), []))
 
 example = json.loads((here / "local_config.example.json").read_text())
 
@@ -175,9 +184,9 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 bodies = []
 
 
-def request(path, body=None, method="GET"):
+def request(path, body=None, method="GET", ctype="application/json"):
     conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=60)
-    conn.request(method, path, body=body)
+    conn.request(method, path, body=body, headers={"Content-Type": ctype} if body is not None else {})
     response = conn.getresponse()
     data = response.read()
     bodies.append(data)
@@ -193,7 +202,7 @@ def from_device(address, path, method):
     class Probe(u.Handler):
         def __init__(self):
             self.client_address, self.path, self.code = (address, 0), path, None
-            self.headers = {"Content-Length": "20"}
+            self.headers = {"Content-Length": "19", "Content-Type": "application/json"}
             self.rfile = io.BytesIO(b'{"passphrase": "p"}')
 
         def _send(self, code, body, ctype="application/json"):
@@ -266,6 +275,134 @@ attempt("five attempts in ten minutes per device, then refused without running s
         (["passphrase rejected"] * 4, 429, 5, True, 401))
 
 
+# B-027: requests that all pass the early check while waiting on the status probe are still counted one
+# by one, so they cannot collectively pass the limit
+def parallel_attempts():
+    u._attempts.clear()
+    waiting, gate, local, codes = [], threading.Condition(), threading.local(), {}
+
+    def slow_status():
+        if not getattr(local, "passed", False):
+            local.passed = True
+            event = threading.Event()
+            with gate:
+                waiting.append(event)
+                gate.notify_all()
+            event.wait(30)
+        return "waiting"
+    saved, u.status = u.status, slow_status
+    os.environ["FAKE_ANSWER"] = "No key available with this passphrase."
+    before = len(ssh_calls())
+    try:
+        threads = [threading.Thread(target=lambda n=n: codes.update({n: unlock()[0]})) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        with gate:
+            gate.wait_for(lambda: len(waiting) == len(threads), 30)
+        for event in list(waiting):
+            done = len(codes)
+            event.set()
+            deadline = time.time() + 30
+            while len(codes) == done and time.time() < deadline:
+                time.sleep(0.02)
+        for thread in threads:
+            thread.join(30)
+    finally:
+        u.status = saved
+        del os.environ["FAKE_ANSWER"]
+    return len(ssh_calls()) - before, sorted(codes.values())
+
+
+attempt("parallel attempts cannot beat the five-in-ten-minutes limit", parallel_attempts,
+        (5, [401] * 5 + [429] * 3))
+
+
+# B-027: what SSH said is reported as it is; only a passphrase rejection says rejected, and nothing
+# unproven says accepted
+def verdict(answer=None, early=None, hosts=WAITING, initramfs=None, then=None):
+    u._attempts.clear()
+    saved = u.INITRAMFS_TARGETS, u.status
+    if initramfs:
+        u.INITRAMFS_TARGETS = initramfs
+    if then:
+        states = iter(["waiting"])
+        u.status = lambda: next(states, then)
+    for name, value in (("FAKE_ANSWER", answer), ("FAKE_NOPROMPT", early)):
+        if value:
+            os.environ[name] = value
+    try:
+        net(*hosts)
+        code, body = unlock()
+    finally:
+        os.environ.pop("FAKE_ANSWER", None)
+        os.environ.pop("FAKE_NOPROMPT", None)
+        u.INITRAMFS_TARGETS, u.status = saved
+    message = body.get("message", "")
+    said = [word for word, found in (
+        ("rejected", message == "passphrase rejected"),
+        ("accepted", "accepted" in message and "neither accepted" not in message),
+        ("host-key", "host key verification failed" in message),
+        ("unknown", "unknown" in message),
+        ("unreachable", "unreachable" in message)) if found]
+    return code, body["ok"], said
+
+
+HOST_KEY = "Host key verification failed."
+attempt("a failed host key check is neither accepted nor rejected", lambda: verdict(early=HOST_KEY),
+        (502, False, ["host-key"]))
+attempt("a bare SSH failure is not a rejected passphrase",
+        lambda: verdict("sign_and_send_pubkey: signing failed"), (502, False, ["unknown"]))
+attempt("a session that drops and leaves the core down is unknown, never accepted",
+        lambda: verdict("Connection to host closed.", then="down"), (502, False, ["unknown"]))
+attempt("ssh ending before the passphrase was sent is unknown",
+        lambda: verdict(early="ssh: connect to host: Connection reset by peer"), (502, False, ["unknown"]))
+two = ["initramfs-node", "core-lan"]
+attempt("a later unreachable route does not hide a host-key or unknown result",
+        lambda: [verdict(early=HOST_KEY, hosts=("initramfs-node",), initramfs=two)[2],
+                 verdict("something odd", hosts=("initramfs-node",), initramfs=two)[2]],
+        [["host-key"], ["unknown"]])
+attempt("a passphrase echoed by the terminal cannot decide the verdict",
+        lambda: (u._attempts.clear(), net(*WAITING), unlock("bad password " + CANARY))[2][0], 200)
+
+
+def text_plain():
+    u._attempts.clear()
+    net(*WAITING)
+    before = len(ssh_calls())
+    code = request("/api/unlock", json.dumps({"passphrase": CANARY}), "POST", "text/plain")[0]
+    return code, len(ssh_calls()) - before
+
+
+attempt("only a JSON post is taken, so another site's form post runs nothing", text_plain, (415, 0))
+
+
+def buffers_zeroed():
+    u._attempts.clear()
+    net(*WAITING)
+    made = []
+
+    class Tracked(bytearray):
+        def __init__(self, *args):
+            super().__init__(*args)
+            made.append(self)
+    seen, real_status = [], u.status
+
+    def status():
+        seen.append(any(b'"passphrase"' in bytes(buf) for buf in made))
+        return real_status()
+    u.bytearray, u.status = Tracked, status
+    try:
+        unlock()
+    finally:
+        del u.bytearray
+        u.status = real_status
+    return (bool(made), seen[:1], any(CANARY.encode() in bytes(buf) for buf in made))
+
+
+attempt("the request body is zeroed before any probe, and no buffer keeps the passphrase", buffers_zeroed,
+        (True, [False], False))
+
+
 def headers_sent():
     _, headers, _ = request("/")
     return (headers.get("Cache-Control", "").startswith("no-store"), headers.get("X-Frame-Options"),
@@ -329,13 +466,168 @@ def logged():
 
 
 attempt("requests are not logged: only refused devices and attempts, by address", logged,
-        ["denied device IP", "unlock attempt from IP: ok", "unlock attempt from IP: rejected"])
-print("done", "yes", "yes", sep="\t", file=out)
+        ["denied device IP", "unlock attempt from IP: host-key", "unlock attempt from IP: rejected",
+         "unlock attempt from IP: unknown", "unlock attempt from IP: unlocked"])
+
+
+# B-027: the shared LAN address answers both in the initramfs (dropbear) and on the booted core, so its
+# SSH banner says which; the tailnet nodes are authoritative. The LAN side is a real localhost socket
+def banner_server(banner):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    if banner is None:  # a port nothing listens on
+        return listener
+    listener.listen(16)
+    held = []
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            held.append(conn)
+            if banner:
+                conn.sendall(banner)
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+u.tcp_open = lambda host, port, timeout=2.0: (REAL_TCP(host, port, timeout) if host == "127.0.0.1"
+                                              else (host, port) in NET)
+
+
+def lan_status(banner, *tailnet):
+    listener = banner_server(banner)
+    saved = u.INITRAMFS_TARGETS, u.CORE_TARGETS
+    u.INITRAMFS_TARGETS = ["tail-init", "127.0.0.1"]
+    u.CORE_TARGETS = [("tail-core", 22), ("127.0.0.1", listener.getsockname()[1])]
+    if banner is None:
+        listener.close()
+    net(*tailnet)
+    try:
+        return u.status()
+    finally:
+        u.INITRAMFS_TARGETS, u.CORE_TARGETS = saved
+        listener.close()
+
+
+DROPBEAR, OPENSSH = b"SSH-2.0-dropbear_2025.88\r\n", b"SSH-2.0-OpenSSH_10.0p2 Debian-7\r\n"
+attempt("on the LAN alone, dropbear is waiting, OpenSSH is up and anything else is waiting",
+        lambda: [lan_status(b) for b in (DROPBEAR, OPENSSH, b"SSH-2.0-mystery\r\n", b"", None)],
+        ["waiting", "up", "waiting", "waiting", "down"])
+attempt("a tailnet node that answers decides, whatever the LAN says",
+        lambda: [lan_status(DROPBEAR, "tail-core"), lan_status(OPENSSH, "tail-init")], ["up", "waiting"])
+print("done", "yes", "yes", sep="\t", file=out, flush=True)
 PY
     t_eq "the Python checks ran to the end" "$?" 0
+    t_has "every Python check reported" "$(<"${T_TMP}/results")" $'done\tyes\tyes'
     while IFS=$'\t' read -r name got want; do
         t_eq "${name}" "${got}" "${want}"
     done <"${T_TMP}/results"
+fi
+
+#===============================================================================
+t_section "the unlock page's HTTPS server, started as main() starts it"
+#===============================================================================
+if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+    t_skip "stalled TLS clients and the connection cap" "python3 or openssl is missing"
+elif [[ -f "${UNLOCK}/unlock_server.py" ]]; then
+    mkdir -p "${T_TMP}/tls-unlock"
+    cp "${UNLOCK}/unlock_server.py" "${UNLOCK}/index.html" "${T_TMP}/tls-unlock/"
+    HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 - "${T_TMP}/tls-unlock" >"${T_TMP}/tls" <<'PY'
+import http.client
+import pathlib
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+here = pathlib.Path(sys.argv[1]).resolve()
+subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                "-keyout", str(here / "key.pem"), "-out", str(here / "cert.pem")], check=True, capture_output=True)
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+source = (here / "unlock_server.py").read_text()
+for old, new in (("\nPORT = 8443\n", "\nPORT = %d\n" % port), ('("0.0.0.0", PORT)', '("127.0.0.1", PORT)')):
+    assert old in source, old
+    source = source.replace(old, new)
+(here / "unlock_tls_test.py").write_text(source)
+server = subprocess.Popen([sys.executable, str(here / "unlock_tls_test.py")],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def connect():
+    return socket.create_connection(("127.0.0.1", port), timeout=2)
+
+
+def page():
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        conn = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=5)
+        conn.request("GET", "/favicon.svg")
+        return conn.getresponse().status
+    except OSError as e:
+        return type(e).__name__
+
+
+def closed(sock):
+    sock.settimeout(0.2)
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except OSError:
+        return False
+
+
+try:
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            connect().close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    time.sleep(0.5)
+    silent = []
+    for _ in range(40):
+        try:
+            silent.append(connect())
+        except OSError:
+            break
+    time.sleep(2)
+    print("connections over the cap are closed at once, the others wait for their handshake",
+          (len(silent), sum(closed(s) for s in silent)), (40, 8), sep="\t")
+    for sock in silent:
+        sock.close()
+    time.sleep(1)
+    opened = time.time()
+    stalled = connect()
+    time.sleep(0.5)
+    print("the page answers while a client stalls in the TLS handshake", page(), 200, sep="\t")
+    stalled.settimeout(25)
+    try:
+        data = stalled.recv(1)
+    except ConnectionResetError:
+        data = b""
+    except socket.timeout:
+        data = "still open"
+    print("and the stalled client is dropped after the handshake timeout",
+          (data, 5 <= time.time() - opened <= 20), (b"", True), sep="\t")
+finally:
+    server.kill()
+    server.wait()
+print("done", "yes", "yes", sep="\t")
+PY
+    t_eq "the HTTPS checks ran to the end" "$?" 0
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/tls"
 fi
 
 #===============================================================================
@@ -356,25 +648,37 @@ const script = page.split("<script>\n")[1].split("/* ---- Three.js blue hologram
 const BRIDGE = "https://bridge.empire:8443/";
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function open() {
+async function open(options = {}) {
     const w = {clock: 1000, core: "down", reply: null, sent: [], redirects: [], timers: [], listeners: {}};
     const classes = new Set();
     const on = target => (type, fn) => { w.listeners[target + " " + type] = fn; };
     const els = {pass: {value: "left over"}, btn: {disabled: false}, msg: {textContent: ""}, dot: {},
                  stateText: {textContent: ""}, form: {addEventListener: on("form")}};
     const document = {getElementById: id => els[id], addEventListener: on("document"), hidden: false,
-                      body: {classList: {add: c => classes.add(c), remove: c => classes.delete(c)}}};
-    const fetch = async (url, options) => {
-        if (url === "/api/status") return {json: async () => ({ok: true, state: w.core})};
-        w.sent.push({url, body: options.body, field: els.pass.value, warping: classes.has("warping")});
-        if (!w.reply) throw new Error("offline");
-        return {json: async () => w.reply};
+                      body: {classList: {add: (...c) => c.forEach(x => classes.add(x)),
+                                         remove: (...c) => c.forEach(x => classes.delete(x))}}};
+    const json = value => ({ok: true, json: async () => value});
+    const fetch = async (url, request) => {
+        if (url === "/api/status") {
+            if (w.core === "offline") throw new Error("offline");
+            return json({ok: true, state: w.core});
+        }
+        w.sent.push({url, body: request.body, field: els.pass.value, warping: classes.has("warping")});
+        const reply = await w.reply;
+        if (!reply) throw new Error("offline");
+        return json(reply);
     };
-    let interval;
-    new Function("window", "document", "location", "performance", "setTimeout", "setInterval", "fetch", script)(
+    let interval, timerId = 0;
+    const setTimer = (fn, ms) => {
+        w.timers.push({id: ++timerId, at: w.clock + (ms || 0), fn});
+        return timerId;
+    };
+    // options.queued: a callback already queued when it is cancelled still runs
+    const clearTimer = id => { if (!options.queued) w.timers = w.timers.filter(t => t.id !== id); };
+    new Function("window", "document", "location", "performance", "setTimeout", "clearTimeout", "setInterval",
+                 "fetch", script)(
         {addEventListener: on("window")}, document, {replace: url => w.redirects.push(url)},
-        {now: () => w.clock}, (fn, ms) => w.timers.push({at: w.clock + (ms || 0), fn}),
-        fn => { interval = fn; }, fetch);
+        {now: () => w.clock}, setTimer, clearTimer, fn => { interval = fn; }, fetch);
     Object.assign(w, {els, document, warping: () => classes.has("warping")});
     w.poll = async core => { if (core) w.core = core; await interval(); };
     // Time passes: the timers due by then run in order
@@ -456,6 +760,61 @@ async function open() {
         await w.submit("");
         return [w.sent.length, w.warping()];
     }, [0, false]);
+
+    // B-027: the Bridge only on a core that is still verified up when the redirect fires
+    const exiting = async options => {
+        const w = await open(options);
+        await w.poll("up");
+        w.clock += 2500;
+        await w.poll();
+        return w;
+    };
+    await check("auto-warp: losing the core before the redirect cancels it, even once queued", async () => {
+        const results = [];
+        for (const options of [{}, {queued: true}]) {
+            for (const lost of ["down", "offline"]) {
+                const w = await exiting(options);
+                await w.poll(lost);
+                await w.pass(10000);
+                results.push([w.redirects.length, w.warping()]);
+            }
+        }
+        return results;
+    }, [[0, false], [0, false], [0, false], [0, false]]);
+    await check("auto-warp: losing the core during the exit fade cancels the redirect", async () => {
+        const w = await exiting();
+        await w.pass(3300);
+        await w.poll("down");
+        await w.pass(10000);
+        return [w.redirects.length, w.warping()];
+    }, [0, false]);
+    await check("an accepted unlock keeps warping when up is lost, and goes on once up again", async () => {
+        const w = await open();
+        await w.poll("waiting");
+        w.reply = {ok: true, state: "waiting", message: "unlocked"};
+        await w.submit("secret");
+        await w.poll("up");
+        await w.poll("down");
+        await w.pass(10000);
+        const held = [w.redirects.length, w.warping()];
+        await w.poll("up");
+        await w.pass(10000);
+        return [held, w.redirects];
+    }, [[0, true], [BRIDGE]]);
+    await check("a passkey refused after a poll saw up stops the warp, and nothing redirects", async () => {
+        const w = await open();
+        await w.poll("waiting");
+        let answer;
+        w.reply = new Promise(resolve => { answer = resolve; });
+        const submitted = w.submit("secret");
+        await settle();
+        await w.poll("up");
+        w.core = "waiting";
+        answer({ok: false, message: "passphrase rejected"});
+        await submitted;
+        await w.pass(10000);
+        return [w.redirects.length, w.warping(), w.els.msg.textContent];
+    }, [0, false, "passphrase rejected"]);
     console.log("done\tyes\tyes");
 })();
 JS

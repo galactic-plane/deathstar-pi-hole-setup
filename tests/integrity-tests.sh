@@ -416,7 +416,9 @@ listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | g
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^bridge/' | LC_ALL=C sort)
 t_eq "config.json lists every Bridge script" "${listed}" "${bridge_files}"
 t_eq "the fallback without jq lists the same" "${fallback}" "${listed}"
-gatekeeper_files=$(cd "${T_ROOT}" && find gatekeeper -maxdepth 2 -name '*.py' | LC_ALL=C sort)
+gatekeeper_files=$(cd "${T_ROOT}" && for f in gatekeeper/* gatekeeper/unlock/*; do
+    if [[ -f "${f}" && ("${f}" == *.py || "$(head -n 1 -- "${f}")" == '#!'*python3) ]]; then echo "${f}"; fi
+done | LC_ALL=C sort)
 listed=$(jq -r '.deployment.validation.pi_scripts[]' "${T_ROOT}/config.json" | grep '^gatekeeper/' | LC_ALL=C sort)
 fallback=$(bash -c 'source "$1/config_loader.sh"; check_jq_available() { return 1; }; get_validation_files pi_scripts' _ "${T_ROOT}" 2>/dev/null | grep '^gatekeeper/' | LC_ALL=C sort)
 t_eq "config.json lists every gatekeeper script" "${listed}" "${gatekeeper_files}"
@@ -449,6 +451,16 @@ printf 'x\n' >"${IN_DIR}/gatekeeper/unlock/initramfs_known_hosts"
 in_script 'check_no_secret_files; echo "FAILS=${FAILED_CHECKS}"'
 t_has "so does the unlock page's pinned initramfs host key" "${IN_OUT}" "gatekeeper/unlock/initramfs_known_hosts"
 IN_DIR="${T_TMP}"
+mkdir -p "${T_TMP}/helper-syntax"
+printf '#!/usr/bin/env python3\nif True\n' >"${T_TMP}/helper-syntax/maintenance"
+if python3 -c '' >/dev/null 2>&1; then
+    IN_DIR="${T_TMP}/helper-syntax"
+    in_script 'SCRIPTS=(maintenance); check_syntax >/dev/null; echo "FAILS=${FAILED_CHECKS}"'
+    t_has "a Python script without .py is compiled by its shebang" "${IN_OUT}" "FAILS=1"
+    IN_DIR="${T_TMP}"
+else
+    t_skip "compiling a Python script without .py" "python3 does not run here"
+fi
 if git -C "${T_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     t_ok "gatekeeper/token is ignored" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/token
     t_not "the API itself is tracked" git -C "${T_ROOT}" check-ignore -q --no-index gatekeeper/gatekeeper_api.py
