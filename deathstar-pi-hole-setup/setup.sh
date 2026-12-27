@@ -96,6 +96,8 @@ if [[ -f "${SCRIPT_DIR}/lib/config_loader.sh" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/lib/config_loader.sh"
 fi
+# Before anything is changed (--reset included); without config_loader.sh this fails and setup stops
+ds_refuse_on_gatekeeper
 
 # Load stack hardening helpers (passwords in .env files, Pi-hole settings,
 # playbook lock). Required: setup cannot store passwords safely without it.
@@ -2158,11 +2160,14 @@ install_security_stack() {
         print_status "Setup carries on. Fix the cause shown above, then re-run ./setup.sh (or ./update.sh) to finish them"
     fi
 
-    # Suricata's upkeep: rule updates (04:00) and log rotation (04:30) as cron
+    # Suricata's upkeep: rule updates (04:00) and log rotation (every 6 hours) as cron
     # jobs, only when missing. A job the user already has wins and nothing is
     # duplicated (lib/system_hardening.sh).
     # shellcheck disable=SC2310  # a failure is reported, not fatal
     ds_sys_suricata_upkeep || print_warning "Suricata's rule updates or log rotation need attention - see above"
+    # The image CVE scan's jobs, only where it was deployed by hand
+    # shellcheck disable=SC2310  # a failure is reported, not fatal
+    ds_sys_image_monitor_upkeep || print_warning "The image CVE scan could not be scheduled - see above"
 }
 
 #===============================================================================

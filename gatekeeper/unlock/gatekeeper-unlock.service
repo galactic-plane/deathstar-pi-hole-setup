@@ -1,0 +1,25 @@
+[Unit]
+Description=Gatekeeper Death Star unlock page
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gate-keeper
+WorkingDirectory=/home/gate-keeper/unlock
+ExecStart=/usr/bin/python3 /home/gate-keeper/unlock/unlock_server.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/gate-keeper/unlock
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

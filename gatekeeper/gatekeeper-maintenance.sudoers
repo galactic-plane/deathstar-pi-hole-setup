@@ -1,0 +1,26 @@
+# Gatekeeper maintenance: the Bridge-facing API (user gate-keeper)
+# may run ONLY these exact allowlisted helper actions, via a
+# transient systemd unit so the helper runs outside the API's
+# mount sandbox. Helper is root-owned and validates again.
+# Installed 2026-12-25 with the Gatekeeper cleanup/command cards.
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-inventory /usr/local/sbin/gatekeeper-maintenance inventory
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-all /usr/local/sbin/gatekeeper-maintenance clean-all
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-all-dry /usr/local/sbin/gatekeeper-maintenance clean-all-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-apt_cache /usr/local/sbin/gatekeeper-maintenance clean-apt_cache
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-apt_cache-dry /usr/local/sbin/gatekeeper-maintenance clean-apt_cache-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-journal /usr/local/sbin/gatekeeper-maintenance clean-journal
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-journal-dry /usr/local/sbin/gatekeeper-maintenance clean-journal-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-tmp /usr/local/sbin/gatekeeper-maintenance clean-tmp
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-tmp-dry /usr/local/sbin/gatekeeper-maintenance clean-tmp-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-user_cache /usr/local/sbin/gatekeeper-maintenance clean-user_cache
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-user_cache-dry /usr/local/sbin/gatekeeper-maintenance clean-user_cache-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-autoremove /usr/local/sbin/gatekeeper-maintenance clean-autoremove
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-clean-autoremove-dry /usr/local/sbin/gatekeeper-maintenance clean-autoremove-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-restart-unlock /usr/local/sbin/gatekeeper-maintenance restart-unlock
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-restart-unlock-dry /usr/local/sbin/gatekeeper-maintenance restart-unlock-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-restart-api /usr/local/sbin/gatekeeper-maintenance restart-api
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-restart-api-dry /usr/local/sbin/gatekeeper-maintenance restart-api-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-reboot /usr/local/sbin/gatekeeper-maintenance reboot
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-reboot-dry /usr/local/sbin/gatekeeper-maintenance reboot-dry
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-update-everything /usr/local/sbin/gatekeeper-maintenance update-everything
+gate-keeper ALL=(root) NOPASSWD: /usr/bin/systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-update-everything-dry /usr/local/sbin/gatekeeper-maintenance update-everything-dry

@@ -1465,7 +1465,7 @@ ds_prune_unused_images >"${WORK}/s14c.prune" 2>&1
 t_not "the replaced image is not removed" logged '^docker rmi (klutchell/unbound:latest|sha-old)'
 t_ok "an unused image that is nothing to do with Unbound is" logged '^docker rmi pihole/pihole:2024.01.0'
 t_not "there is no blanket prune" logged 'image prune'
-t_ok "and the owner is told which image is kept" grep -q 'Keeping the rollback image(s) of the old Unbound: klutchell/unbound:latest' "${WORK}/s14c.prune"
+t_ok "and the owner is told which image is kept" grep -q 'Keeping the rollback image(s): klutchell/unbound:latest' "${WORK}/s14c.prune"
 DS_UNBOUND_REPLACED_IMAGE=""
 : >"${LOG}"
 ds_prune_unused_images >"${WORK}/s14c.prune2" 2>&1
@@ -1496,6 +1496,17 @@ printf '%s\n' "c1 sha-b" >"${ST}/cimg"
 t_eq "the retired mvance image is listed without any record" "$(ds_rollback_images)" "${OLD_IMG}"
 printf '%s\n' "${OLD_IMG}" >"${DIR}/unbound/replaced-image"
 t_eq "and listed once when the record names it too" "$(ds_rollback_images)" "${OLD_IMG}"
+rm -f "${DIR}/unbound/replaced-image"
+
+# A rollback tag of another service (the image monitor's "rollback" images: Suricata's before a repush, ntopng's
+# before a rebuild) is what that service would roll back to: kept as well, and never pulled again
+printf '%s\n' "sha-r jasonish/suricata:8.0.9-rollback" "sha-n ntopng-arm64:rollback-20261224" "sha-c pihole/pihole:2024.01.0" >"${ST}/images"
+: >"${ST}/cimg"
+: >"${LOG}"
+ds_prune_unused_images >"${WORK}/s14f.prune" 2>&1
+t_not "rollback tags are not removed" logged '^docker rmi (jasonish|ntopng-arm64|sha-r|sha-n)'
+t_ok "an unused image without one still is" logged '^docker rmi pihole/pihole:2024.01.0'
+t_not "and there is no blanket prune, which would remove them" logged 'image prune'
 
 #===============================================================================
 t_section "a rollback that failed leaves Unbound out of the rest of the run"

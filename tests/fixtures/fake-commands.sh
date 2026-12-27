@@ -196,6 +196,9 @@ fake_systemctl() {
                 mkdir -p "${DS_SYS_ROOT}/var/log/journal/${v}"
             fi
             ;;
+        cat)
+            [[ -f "${S}/unit.${1:-}" ]] || exit 1
+            ;;
         daemon-reload)
             echo "daemon-reload" >>"${S}/autologin.order"
             ;;

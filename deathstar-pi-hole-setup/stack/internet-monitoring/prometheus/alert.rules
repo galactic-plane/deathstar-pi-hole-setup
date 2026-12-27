@@ -1,0 +1,110 @@
+groups:
+- name: pihole
+  rules:
+  - alert: PiHoleDown
+    expr: up{job="pihole"} == 0
+    for: 2m
+    labels:
+      severity: page
+    annotations:
+      summary: "Pi-hole exporter down"
+      description: "The Pi-hole exporter has been unreachable for more than 2 minutes, so Pi-hole metrics have stopped."
+
+  - alert: PiHoleDisabled
+    expr: pihole_status == 0
+    for: 5m
+    labels:
+      severity: page
+    annotations:
+      summary: "Pi-hole blocking is disabled"
+      description: "Pi-hole reports blocking disabled for more than 5 minutes."
+
+  - alert: AnyServiceDown
+    expr: up == 0
+    for: 2m
+    labels:
+      severity: page
+    annotations:
+      summary: "Instance {{ $labels.instance }} down"
+      description: "{{ $labels.instance }} of job {{ $labels.job }} has been down for more than 2 minutes."
+
+- name: system
+  rules:
+  - alert: PiTempHigh
+    expr: max(node_hwmon_temp_celsius) > 70
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi CPU temperature above 70C"
+      description: "The Pi CPU temperature has been above 70C for more than 5 minutes."
+
+  - alert: PiDiskFilling
+    expr: (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) < 0.15
+    for: 10m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi disk less than 15% free"
+      description: "The Pi root filesystem has less than 15% free space."
+
+  - alert: PiMemoryLow
+    expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.1
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi memory below 10% available"
+      description: "The Pi has less than 10% memory available for more than 5 minutes."
+
+  - alert: PiHighLoad
+    expr: node_load1 > 3
+    for: 10m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi load above 3"
+      description: "The Pi 1-minute load average has been above 3 for more than 10 minutes."
+
+  # B-042: Dec 25-26 orphan busy loops pinned whole cores for ~28h
+  # (CPU 28%->54%->77%, temp to 76.5C) with no alert. One pinned
+  # core is 25% of this 4-core Pi; sustained means capture first
+  # (orphan watchdog state/captures), reboot last -- reboot destroys
+  # the evidence.
+  - alert: PiCpuSustainedHigh
+    expr: (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 0.22
+    for: 30m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi CPU sustained above 22% (possible orphan busy loop)"
+      description: "Total CPU has stayed above 22% for 30 minutes, roughly one pinned core on this 4-core Pi. Check the Bridge Power card watchdog state and orphan-captures before rebooting; capture ps/docker stats first."
+
+  - alert: PiTempWarmSustained
+    expr: max(node_hwmon_temp_celsius) > 65
+    for: 30m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Pi CPU temperature above 65C for 30 minutes"
+      description: "Sustained warmth usually means sustained load. Check top processes and the orphan watchdog capture before rebooting."
+
+- name: internet
+  rules:
+  - alert: InternetProbeFailing
+    expr: probe_success == 0
+    for: 2m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Internet probe failing for {{ $labels.instance }}"
+      description: "The blackbox probe for {{ $labels.instance }} has been failing for more than 2 minutes."
+
+  - alert: SlowInternet
+    expr: speedtest_download_bits_per_second < 5e8
+    for: 0m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Download speed below 500 Mbps"
+      description: "The last speed test showed download below 500 Mbps on a 2 Gbps line."

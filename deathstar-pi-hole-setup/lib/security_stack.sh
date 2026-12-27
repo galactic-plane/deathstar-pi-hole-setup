@@ -165,6 +165,10 @@ DS_OVERRIDE_LAST_BACKUP=""
 # one the (manually started) Fing container runs. Read by update.sh.
 DS_FING_STALE=false
 
+# Set by ds_update_fing_agent: true when the container runs the local patched
+# derivative and fing/fing-agent has moved past the derivative's pinned base
+DS_FING_REBUILD=false
+
 #-------------------------------------------------------------------------------
 # Paths
 #-------------------------------------------------------------------------------
@@ -1817,11 +1821,12 @@ _dss_unbound_swap_handled() {
 
 #-------------------------------------------------------------------------------
 # Function: ds_rollback_images
-# Prints the local images a rollback of Unbound needs, each once: the image the
-# last checked move replaced (this run's, or the one an earlier run recorded in
-# unbound/replaced-image - the mvance image, or a floating tag of the new one)
-# and any image in DS_RETIRED_IMAGES for Unbound. With DNS down they cannot be
-# pulled again.
+# Prints the local images a rollback needs, each once: the image the last
+# checked Unbound move replaced (this run's, or the one an earlier run recorded
+# in unbound/replaced-image - the mvance image, or a floating tag of the new
+# one), any image in DS_RETIRED_IMAGES for Unbound, and any image whose tag
+# says rollback (Suricata's or ntopng's copy from before an update). Some of
+# them cannot be pulled again.
 #-------------------------------------------------------------------------------
 ds_rollback_images() {
     local entry glob ref want recorded file
@@ -1841,6 +1846,11 @@ ds_rollback_images() {
         [[ "${entry%%=*}" == "unbound" ]] && globs+=("${entry#*=}")
     done
     while IFS= read -r ref; do
+        # Any image tagged as a rollback copy (the image monitor's "rollback" images) is kept too
+        if [[ "${ref}" == *rollback* ]]; then
+            printf '%s\n' "${ref}"
+            continue
+        fi
         for want in "${wanted[@]}"; do
             if [[ "${ref}" == "${want}" ]]; then
                 printf '%s\n' "${ref}"
@@ -1866,14 +1876,14 @@ ds_rollback_images() {
 # Without such an image it is that command.
 #-------------------------------------------------------------------------------
 ds_prune_unused_images() {
-    local id ref
-    local -a keep=() containers=() protected=()
+    local id ref status=0
+    local -a keep=() containers=() protected=() failed=()
     mapfile -t keep < <(ds_rollback_images)
     if [[ ${#keep[@]} -eq 0 ]]; then
         _dsh_docker image prune --all -f
         return
     fi
-    _dsh_info "Keeping the rollback image(s) of the old Unbound: ${keep[*]}"
+    _dsh_info "Keeping the rollback image(s): ${keep[*]}"
     # Image ids a container uses, and the ids of the rollback images
     mapfile -t containers < <(_dsh_docker ps -aq 2>/dev/null)
     if [[ ${#containers[@]} -gt 0 ]]; then
@@ -1887,9 +1897,14 @@ ds_prune_unused_images() {
         fi
         # An untagged image can only be named by its id
         [[ "${ref}" == *"<none>"* ]] && ref="${id}"
-        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || true
+        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || failed+=("${ref}")
     done < <(_dsh_docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' 2>/dev/null)
-    return 0
+    # Once more: an image others are built on goes only after them. One still there is a failure
+    for ref in "${failed[@]}"; do
+        _dsh_docker image inspect "${ref}" >/dev/null 2>&1 || continue
+        _dsh_docker rmi "${ref}" >/dev/null 2>&1 || status=1
+    done
+    return "${status}"
 }
 
 #===============================================================================
@@ -2246,11 +2261,14 @@ ds_update_pihole_gravity() {
 # Pulls the Fing agent image. The agent was started with docker run, outside
 # any compose project, so it is not recreated for you: this reports when the
 # container runs an older image than the one just pulled. Never prints the
-# container's settings (they include the API key).
+# container's settings (they include the API key). The local patched derivative
+# (stack/internet-monitoring/fing/, told apart by its local.* labels) is never
+# to be recreated from latest: only a moved base asks for a rebuild.
 #-------------------------------------------------------------------------------
 ds_update_fing_agent() {
-    local running latest
+    local running latest labels dockerfile
     DS_FING_STALE=false
+    DS_FING_REBUILD=false
     if ! _dsh_docker inspect --format '{{.Name}}' "${DS_FING_CONTAINER}" >/dev/null 2>&1; then
         _dsh_info "No ${DS_FING_CONTAINER} container found - skipping the Fing agent"
         return 0
@@ -2259,6 +2277,23 @@ ds_update_fing_agent() {
     if ! _dsh_docker pull --quiet "${DS_FING_IMAGE}" >/dev/null 2>&1; then
         _dsh_warn "Could not pull ${DS_FING_IMAGE} - keeping the image it has"
         return 1
+    fi
+    labels=$(_dsh_docker inspect --format '{{index .Config.Labels "local.candidate"}}|{{index .Config.Labels "local.base"}}' "${DS_FING_CONTAINER}" 2>/dev/null)
+    if [[ "${labels}" == fing-apt-patched*'|'?* ]]; then
+        dockerfile="$(ds_security_assets_dir)/fing/Dockerfile.fing-agent-patched"
+        # Judged by the running image's own layers: the Dockerfile says what a next build would use
+        running=$(_dsh_docker inspect --format '{{.Image}}' "${DS_FING_CONTAINER}" 2>/dev/null)
+        running=$(_dsh_docker image inspect --format '{{join .RootFS.Layers " "}}' "${running}" 2>/dev/null)
+        latest=$(_dsh_docker image inspect --format '{{join .RootFS.Layers " "}}' "${DS_FING_IMAGE}" 2>/dev/null)
+        if [[ -n "${latest}" && "${running}" == "${latest} "* ]]; then
+            _dsh_ok "Fing agent runs the local patched derivative of the current ${DS_FING_IMAGE} (bundled OpenSSL 1.0.2l stays unpatched)"
+            return 0
+        fi
+        # shellcheck disable=SC2034  # read by update.sh
+        DS_FING_REBUILD=true
+        _dsh_warn "${DS_FING_IMAGE} is not the base of the local patched derivative ${DS_FING_CONTAINER} runs"
+        _dsh_fix "Do not recreate it from ${DS_FING_IMAGE}: that drops the patches. Update the FROM digest in ${dockerfile}, rebuild the derivative and recreate from that"
+        return 0
     fi
     running=$(_dsh_docker inspect --format '{{.Image}}' "${DS_FING_CONTAINER}" 2>/dev/null)
     latest=$(_dsh_docker image inspect --format '{{.Id}}' "${DS_FING_IMAGE}" 2>/dev/null)
