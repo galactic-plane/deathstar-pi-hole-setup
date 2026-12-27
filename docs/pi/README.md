@@ -736,6 +736,10 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - Power: an unreadable CPU temperature with a working throttle check reads thermal green.
 - Updates: an unreadable Pi EEPROM check does not stop green; after a failed Versions refresh the old cache is used until it is 48 h old.
 - A cleanup size read that times out logs FAILED, and a partly unknown cleanup total is not marked.
+- Cleanup can report success when a deletion step fails (journal, APT, caches), and the Docker size may leave out build cache. If Docker inspect fails, the Suricata logs are rotated as if it were stopped. An old `/tmp` folder of another user is deleted even if it holds a socket the Bridge cannot see.
+- The Security tab's CVE cards refresh when the Versions data is loaded, not on the tab's own 5 s poll.
+- A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
+- A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 
 ---
 
