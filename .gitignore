@@ -101,6 +101,7 @@ bridge/*
 !bridge/app.py
 !bridge/cast-volume.sh
 !bridge/cleanup.py
+!bridge/command_tab.py
 !bridge/eye.py
 !bridge/eye_cleanup.py
 !bridge/gatekeeper_tab.py
@@ -108,6 +109,7 @@ bridge/*
 !bridge/index.html
 !bridge/local_config.example.json
 !bridge/model_idle.py
+!bridge/orphan_watchdog.py
 !bridge/reactor.py
 !bridge/restart.sh
 !bridge/versions_tab.py
@@ -129,6 +131,7 @@ gatekeeper/*
 # addresses) stay on the appliance
 !gatekeeper/unlock/
 gatekeeper/unlock/*
+!gatekeeper/unlock/enroll.py
 !gatekeeper/unlock/gatekeeper-unlock.service
 !gatekeeper/unlock/index.html
 !gatekeeper/unlock/local_config.example.json
@@ -139,6 +142,15 @@ gatekeeper/unlock/*.key
 gatekeeper/unlock/id_ed25519*
 gatekeeper/unlock/*known_hosts*
 gatekeeper/unlock/local_config.json
+
+# Machine state: the enrolled-devices database holds device addresses (and its backups); the backup record
+# and the watchdog's state and captures belong to the machine they were made on
+*.db
+enrolled.db
+enrolled.db.bak-*
+backup_record.json
+orphan_watchdog_state.json
+orphan-captures/
 
 # Image monitoring state (bridge/image_monitor.py): generated on the Pi, never committed
 local_images_manifest.json

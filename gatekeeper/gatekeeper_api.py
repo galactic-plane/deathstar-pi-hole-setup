@@ -5,7 +5,8 @@ Everything). Bearer-token auth, LAN/tailnet source check, stdlib
 only. Actions run the root-owned /usr/local/sbin/gatekeeper-maintenance
 helper through scoped sudo + systemd-run; request text never reaches
 a shell and only the fixed action names below exist."""
-import hmac, ipaddress, json, os, shutil, socket, subprocess, threading, time
+import hmac, ipaddress, json, os, shutil, socket, sqlite3, subprocess, threading, time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,6 +18,40 @@ ALLOWED = [ipaddress.ip_network(n) for n in
             "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 _cache = {"software": None, "software_at": 0, "tailscale": None, "tailscale_at": 0}
 _lock = threading.Lock()
+# Per-source auth failure throttling: AUTH_MAX_FAILURES bad tokens
+# inside AUTH_WINDOW_S earns 429s until the window slides past.
+_auth_failures = {}
+_auth_lock = threading.Lock()
+AUTH_MAX_FAILURES = 10
+AUTH_WINDOW_S = 60
+
+def _auth_throttled(src):
+    now = time.time()
+    with _auth_lock:
+        fails = [t for t in _auth_failures.get(src, [])
+                 if now - t < AUTH_WINDOW_S]
+        if fails:
+            _auth_failures[src] = fails
+        else:
+            _auth_failures.pop(src, None)
+        return len(fails) >= AUTH_MAX_FAILURES
+
+def _record_auth_failure(src):
+    now = time.time()
+    with _auth_lock:
+        fails = [t for t in _auth_failures.get(src, [])
+                 if now - t < AUTH_WINDOW_S]
+        fails.append(now)
+        _auth_failures[src] = fails
+        # Bound memory under a spray of source addresses.
+        if len(_auth_failures) > 1024:
+            for k in [k for k, v in _auth_failures.items()
+                      if not v or now - v[-1] >= AUTH_WINDOW_S]:
+                _auth_failures.pop(k, None)
+
+def _clear_auth_failures(src):
+    with _auth_lock:
+        _auth_failures.pop(src, None)
 
 def run(cmd, timeout=8):
     try:
@@ -247,15 +282,38 @@ def helper_arg(action, category, dry_run):
         return None
     return arg + "-dry" if dry_run else arg
 
+def _unit_state(unit):
+    return run(["systemctl", "is-active", unit]) or "unknown"
+
 def run_helper(arg, timeout=300):
+    unit = "gatekeeper-maint-" + arg
     cmd = ["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--collect",
-           "--pipe", "--quiet", "--unit=gatekeeper-maint-" + arg,
+           "--pipe", "--quiet", "--unit=" + unit,
            HELPER, arg]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Killing the --wait client does NOT stop the transient
+        # unit: the action may still be running. Report running/
+        # unknown with the unit (and job, for updates), never a
+        # plain failure the UI would show while work continues.
+        state = _unit_state(unit)
+        still = state in ("active", "activating")
+        result = {"ok": False, "timed_out": True,
+                  "state": "running" if still else "unknown",
+                  "still_running": still, "unit": unit,
+                  "unit_state": state,
+                  "error": "timed out after %ds waiting for %s; the "
+                           "action %s — check status before retrying"
+                           % (timeout, arg,
+                              "is still running" if still
+                              else "may still be running")}
+        if arg == "update-everything":
+            result["job"] = maintenance_job()
+        return result
     except Exception as e:
-        return {"ok": False,
+        return {"ok": False, "state": "unknown", "unit": unit,
                 "error": "maintenance helper failed: %s: %s"
                          % (type(e).__name__, e)}
     for line in reversed(r.stdout.strip().splitlines()):
@@ -263,15 +321,215 @@ def run_helper(arg, timeout=300):
             return json.loads(line)
         except Exception:
             continue
-    return {"ok": False,
+    state = _unit_state(unit)
+    still = state in ("active", "activating")
+    return {"ok": False, "state": "running" if still else "unknown",
+            "still_running": still, "unit": unit, "unit_state": state,
             "error": "maintenance helper gave no result (exit %d): %s"
                      % (r.returncode, (r.stderr or r.stdout)[-300:])}
 
+def result_status(result):
+    """HTTP status for a helper result: 202 while an action is
+    still running after a timeout, 409 for lock/already-running
+    refusals, 502 for real failures."""
+    if result.get("ok"):
+        return 200
+    if result.get("timed_out") or result.get("still_running"):
+        return 202
+    if result.get("already_running"):
+        return 409
+    return 502
+
+JOB_STALE_AFTER_S = 120
+
 def maintenance_job():
+    """Missing file = no job (None). Corrupt/unreadable = unknown,
+    never 'no job'. A starting/running job whose unit is dead and
+    which is past the start grace is unknown (stale), not running
+    forever."""
     try:
-        return json.loads(JOB_FILE.read_text())
-    except Exception:
+        raw = JOB_FILE.read_text()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        return {"state": "unknown", "stale": True,
+                "error": "job file unreadable: %s" % e}
+    try:
+        job = json.loads(raw)
+    except Exception as e:
+        return {"state": "unknown", "stale": True,
+                "error": "job file corrupt: %s" % e}
+    if not isinstance(job, dict):
+        return {"state": "unknown", "stale": True,
+                "error": "job file corrupt: not a JSON object"}
+    if job.get("state") in ("starting", "running"):
+        try:
+            age = time.time() - float(job.get("started_at"))
+        except (TypeError, ValueError):
+            age = None
+        if age is not None and age < -300:
+            job = dict(job, previous_state=job["state"],
+                       state="unknown", stale=True,
+                       error="job started_at is in the future; "
+                             "state unknown")
+        elif _unit_state("gatekeeper-update") not in ("active",
+                                                      "activating") \
+                and (age is None or age > JOB_STALE_AFTER_S):
+            job = dict(job, previous_state=job["state"],
+                       state="unknown", stale=True,
+                       error="update unit is not active and the job "
+                             "has not finished; outcome unknown")
+    return job
+
+
+# --- Enrolled devices (unlock page) --------------------------------------
+# enrolled.db in ~/unlock is the sole source of truth for which
+# devices may load the unlock page. This API lists/mutates it under
+# the same bearer-token + source-network auth as every other route.
+# It never creates the database: missing/corrupt/wrong-schema is a
+# 500, and the unlock server independently fails closed on it.
+# Every mutation first takes a SQLite backup-API copy (mode 600)
+# beside the database; the unit's ReadWritePaths covers ~/unlock.
+ENROLLED_DB = Path.home() / "unlock" / "enrolled.db"
+_ENROLLED_COLUMNS = ["id", "ip", "label", "enabled", "source",
+                     "created_at", "updated_at"]
+
+def _canonical_enroll_ip(value):
+    addr = ipaddress.ip_address(str(value).strip())
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        raise ValueError("loopback/unspecified/multicast cannot enroll")
+    return str(addr)
+
+def _valid_enroll_label(value):
+    label = str(value).strip()
+    if not 1 <= len(label) <= 64:
+        raise ValueError("label must be 1-64 characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in label):
+        raise ValueError("label contains control characters")
+    return label
+
+def _enrolled_connect(readonly=False):
+    if readonly:
+        conn = sqlite3.connect("file:%s?mode=ro" % ENROLLED_DB,
+                               uri=True, timeout=5)
+    else:
+        if not ENROLLED_DB.exists():
+            raise FileNotFoundError("enrolled database missing")
+        conn = sqlite3.connect(str(ENROLLED_DB), timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError("enrolled schema version mismatch")
+        columns = [row[1] for row in
+                   conn.execute("PRAGMA table_info(enrolled_devices)")]
+        if columns != _ENROLLED_COLUMNS:
+            raise ValueError("enrolled schema columns mismatch")
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("enrolled database integrity check failed")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+def _enrolled_backup(action):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = ENROLLED_DB.with_name(
+        "%s.bak-%s-%s" % (ENROLLED_DB.name, stamp, action))
+    counter = 1
+    while dest.exists():
+        dest = ENROLLED_DB.with_name(
+            "%s.bak-%s-%s-%d" % (ENROLLED_DB.name, stamp, action, counter))
+        counter += 1
+    fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    try:
+        with _enrolled_connect(readonly=True) as src, \
+                sqlite3.connect(str(dest)) as dst:
+            src.backup(dst)
+        os.chmod(str(dest), 0o600)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return dest
+
+def enrolled_list():
+    with _enrolled_connect(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT label, ip, enabled, source, created_at"
+            " FROM enrolled_devices ORDER BY label, ip").fetchall()
+    devices = [{"label": r["label"], "ip": r["ip"],
+                "enabled": bool(r["enabled"]), "source": r["source"],
+                "created_at": r["created_at"]} for r in rows]
+    return {"ok": True, "count": len(devices), "devices": devices}
+
+def enrolled_mutate(action, ip, label):
+    """Returns (status, payload). Validation errors are 400, an
+    absent device 404, database trouble a generic 500 (error class
+    logged only)."""
+    if action not in ("enroll", "revoke", "disable", "enable"):
+        return 400, {"ok": False, "error": "unknown action"}
+    try:
+        canonical = _canonical_enroll_ip(ip)
+        if action == "enroll":
+            label = _valid_enroll_label(label)
+    except Exception:
+        return 400, {"ok": False, "error": "invalid ip or label"}
+    try:
+        with _enrolled_connect(readonly=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM enrolled_devices WHERE ip = ?",
+                (canonical,)).fetchone()
+        if action != "enroll" and existing is None:
+            return 404, {"ok": False, "error": "device not enrolled"}
+        _enrolled_backup(action)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with _enrolled_connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if action == "enroll":
+                conn.execute(
+                    "INSERT INTO enrolled_devices"
+                    " (ip, label, enabled, source, created_at, updated_at)"
+                    " VALUES (?, ?, 1, 'api', ?, ?)"
+                    " ON CONFLICT(ip) DO UPDATE SET label = excluded.label,"
+                    " enabled = 1, source = excluded.source,"
+                    " updated_at = excluded.updated_at",
+                    (canonical, label, stamp, stamp))
+            elif action == "revoke":
+                cur = conn.execute(
+                    "DELETE FROM enrolled_devices WHERE ip = ?",
+                    (canonical,))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return 404, {"ok": False, "error": "device not enrolled"}
+            else:
+                cur = conn.execute(
+                    "UPDATE enrolled_devices SET enabled = ?,"
+                    " updated_at = ? WHERE ip = ?",
+                    (1 if action == "enable" else 0, stamp, canonical))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return 404, {"ok": False, "error": "device not enrolled"}
+            row = conn.execute(
+                "SELECT label, ip, enabled, source, created_at"
+                " FROM enrolled_devices WHERE ip = ?",
+                (canonical,)).fetchone()
+            conn.commit()
+        os.chmod(str(ENROLLED_DB), 0o600)
+    except Exception as exc:
+        print("enrolled db error: %s" % type(exc).__name__, flush=True)
+        return 500, {"ok": False, "error": "enrolled database unavailable"}
+    device = ({"label": row["label"], "ip": row["ip"],
+               "enabled": bool(row["enabled"]), "source": row["source"],
+               "created_at": row["created_at"]}
+              if row is not None else
+              {"label": existing["label"], "ip": existing["ip"],
+               "enabled": bool(existing["enabled"]),
+               "source": existing["source"],
+               "created_at": existing["created_at"]})
+    return 200, {"ok": True, "action": action, "device": device}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -288,11 +546,21 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: src = None
         if src is None or not any(src in n for n in ALLOWED):
             return 403, {"ok": False, "error": "source not allowed"}
+        if _auth_throttled(str(src)):
+            return 429, {"ok": False,
+                         "error": "too many failed auth attempts; "
+                                  "retry later"}
         try: token = TOKEN_FILE.read_text().strip()
         except Exception: token = ""
         given = self.headers.get("Authorization", "")
-        if not token or not hmac.compare_digest(given, "Bearer " + token):
+        # Bytes compare: compare_digest(str, str) raises TypeError on
+        # a non-ASCII header, which used to crash the handler.
+        if not token or not hmac.compare_digest(
+                given.encode("utf-8", "surrogatepass"),
+                ("Bearer " + token).encode("utf-8", "surrogatepass")):
+            _record_auth_failure(str(src))
             return 401, {"ok": False, "error": "unauthorized"}
+        _clear_auth_failures(str(src))
         return None
     def do_GET(self):
         denied = self._authorized()
@@ -313,13 +581,27 @@ class Handler(BaseHTTPRequestHandler):
                                     "software": software(),
                                     "maintenance": {"job": job}})
         if self.path == "/api/v1/cleanup":
-            return self._send(200, run_helper("inventory", timeout=120))
+            result = run_helper("inventory", timeout=120)
+            # Inventory with an unknown category is still data
+            # (ok:false + per-category error), not a gateway error;
+            # only a timeout/still-running maps to 202.
+            code = 202 if result.get("timed_out") or \
+                result.get("still_running") else 200
+            return self._send(code, result)
+        if self.path == "/api/v1/enrolled":
+            try:
+                return self._send(200, enrolled_list())
+            except Exception as exc:
+                print("enrolled db error: %s" % type(exc).__name__,
+                      flush=True)
+                return self._send(500, {"ok": False,
+                                        "error": "enrolled database unavailable"})
         return self._send(404, {"ok": False, "error": "not found"})
     def do_POST(self):
         denied = self._authorized()
         if denied:
             return self._send(*denied)
-        if self.path != "/api/v1/actions":
+        if self.path not in ("/api/v1/actions", "/api/v1/enrolled"):
             return self._send(404, {"ok": False, "error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -333,6 +615,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "error": "bad request"})
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "bad request"})
+        if self.path == "/api/v1/enrolled":
+            code, payload = enrolled_mutate(body.get("action"),
+                                            body.get("ip"),
+                                            body.get("label"))
+            return self._send(code, payload)
         arg = helper_arg(body.get("action"), body.get("category"),
                          body.get("dry_run") is True)
         if arg is None:
@@ -342,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
         if not arg.endswith("-dry"):
             with _lock:
                 _cache["software"] = None
-        return self._send(200 if result.get("ok") else 502, result)
+        return self._send(result_status(result), result)
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

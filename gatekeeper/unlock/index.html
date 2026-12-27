@@ -66,24 +66,47 @@ window.addEventListener('pagehide',clearPass);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPass();});
 clearPass();
 
-let coreState='down',warpMode='idle',warpStartedAt=0,exitTimer=0,redirectTimer=0,
-    warpGen=0,upSeenAt=null,submitWarp=false;
+let coreState='unknown',warpMode='idle',warpStartedAt=0,exitTimer=0,redirectTimer=0,
+    warpTimer=0,warpGen=0,warpSeq=0,upSeenAt=null,submitWarp=false,
+    lastStatusAt=null,pollInFlight=false,pageStartedAt=performance.now();
 const BRIDGE_URL='https://bridge.empire:8443/';
-/* Both Bridge timers are stored so any stop/rejection/failure can cancel
+const POLL_INTERVAL_MS=2000, POLL_TIMEOUT_MS=4000,
+      STATUS_STALE_MS=7000,   /* no verified status for this long = stale/unknown */
+      WARP_TIMEOUT_MS=180000; /* warp never runs forever: cancel to honest state */
+/* A status is only trusted while fresh: the redirect timers re-check
+   this, so a wedged gatekeeper or a backgrounded tab can never send
+   the browser to the Bridge on a stale "up". */
+function statusFresh(){
+  return lastStatusAt!==null&&(performance.now()-lastStatusAt)<=STATUS_STALE_MS;
+}
+function verifiedUp(){return coreState==='up'&&statusFresh();}
+/* All warp timers are stored so any stop/rejection/failure can cancel
    them; warpGen additionally invalidates a callback already queued. */
 function cancelBridgeTimers(){
   if(exitTimer){clearTimeout(exitTimer);exitTimer=0;}
   if(redirectTimer){clearTimeout(redirectTimer);redirectTimer=0;}
 }
+function cancelWarpTimer(){
+  if(warpTimer){clearTimeout(warpTimer);warpTimer=0;}
+}
 function startWarp(reason){
   if(warpMode!=='idle')return;
-  warpGen++;cancelBridgeTimers();
+  warpGen++;cancelBridgeTimers();cancelWarpTimer();
   warpMode='warping';warpStartedAt=performance.now();
   document.body.classList.add('warping');
   msg.textContent=reason||'Entering warp…';
+  /* warpSeq, not warpGen: warpToBridge/abortExit bump warpGen within
+     the same warp session and must not disarm the overall timeout. */
+  const seq=++warpSeq;
+  warpTimer=setTimeout(()=>{
+    warpTimer=0;
+    if(seq!==warpSeq||warpMode==='idle')return;
+    stopWarp('Warp timed out — deathstar.core was not verified up. '+
+             'Check the status above before retrying.');
+  },WARP_TIMEOUT_MS);
 }
 function stopWarp(message){
-  warpGen++;cancelBridgeTimers();
+  warpGen++;warpSeq++;cancelBridgeTimers();cancelWarpTimer();
   warpMode='idle';submitWarp=false;upSeenAt=null;
   document.body.classList.remove('warping','warp-exit');
   btn.disabled=coreState!=='waiting';
@@ -102,8 +125,8 @@ function abortExit(message){
   }else stopWarp(message);
 }
 function warpToBridge(){
-  if(warpMode==='exit'||warpMode==='exit-pending')return;
-  if(coreState!=='up')return; /* Bridge only on a verified-up core */
+  if(warpMode!=='warping')return; /* only from an active warp */
+  if(!verifiedUp())return; /* Bridge only on a fresh verified-up core */
   const gen=++warpGen;
   const elapsed=performance.now()-warpStartedAt;
   const wait=Math.max(0,3200-elapsed);
@@ -111,23 +134,44 @@ function warpToBridge(){
   exitTimer=setTimeout(()=>{
     exitTimer=0;
     if(gen!==warpGen||warpMode!=='exit-pending')return;
-    if(coreState!=='up'){abortExit('Core no longer verified up — holding in warp…');return;}
+    if(!verifiedUp()){abortExit('Core no longer verified up — holding in warp…');return;}
     warpMode='exit';document.body.classList.add('warp-exit');
     msg.textContent='Core verified — arriving at the Bridge…';
     redirectTimer=setTimeout(()=>{
       redirectTimer=0;
       if(gen!==warpGen||warpMode!=='exit')return;
-      if(coreState!=='up'){abortExit('Core no longer verified up — holding in warp…');return;}
+      if(!verifiedUp()){abortExit('Core no longer verified up — holding in warp…');return;}
       location.replace(BRIDGE_URL);
     },650);
   },wait);
 }
+function markStatusUnknown(text){
+  /* Failed or stale poll: the core state is unknown, never the last
+     known value. Any pending Bridge exit is cancelled; a submitted
+     warp holds (bounded by the warp timeout) until status verifies. */
+  coreState='unknown';upSeenAt=null;
+  dot.className='dot down';stateText.textContent=text;
+  btn.disabled=true;
+  abortExit(submitWarp?'Core status unknown — holding in warp…'
+                      :'Core status unknown — warp cancelled.');
+  if(warpMode==='warping'&&submitWarp)
+    msg.textContent='Core status unknown — holding in warp until verified…';
+}
 async function poll(){
+  if(pollInFlight)return; /* a hung poll must not pile up behind itself */
+  pollInFlight=true;
   try{
-    const r=await fetch('/api/status',{cache:'no-store'});
-    const d=await r.json();
-    if(!r.ok||!d.state)throw new Error(d.error||'status');
-    coreState=d.state;
+    const ctl=new AbortController();
+    const abortTimer=setTimeout(()=>ctl.abort(),POLL_TIMEOUT_MS);
+    let d;
+    try{
+      const r=await fetch('/api/status',{cache:'no-store',signal:ctl.signal});
+      d=await r.json();
+      if(!r.ok)throw new Error(d.error||'status');
+    }finally{clearTimeout(abortTimer);}
+    if(d.state!=='up'&&d.state!=='waiting'&&d.state!=='down')
+      throw new Error('status');
+    coreState=d.state;lastStatusAt=performance.now();
     dot.className='dot '+coreState;
     stateText.textContent = coreState==='up' ? 'deathstar.core is UP — no unlock needed'
       : coreState==='waiting' ? 'deathstar.core is WAITING for its passkey'
@@ -146,14 +190,22 @@ async function poll(){
                           :'Core no longer verified up — warp cancelled.');
     }
   }catch(e){
-    coreState='down';upSeenAt=null;
-    dot.className='dot down';stateText.textContent='Gatekeeper status unreachable';
-    abortExit(submitWarp?'Core not verified up yet — holding in warp…'
-                        :'Core no longer verified up — warp cancelled.');
-    if(warpMode==='idle')btn.disabled=true;
+    markStatusUnknown('Gatekeeper status unreachable — core state unknown');
+  }finally{
+    pollInFlight=false;
   }
 }
-poll(); setInterval(poll,2000);
+function checkStatusStale(){
+  /* Runs even if a poll hangs or timers were throttled in a
+     background tab: once the last verified status ages out, the UI
+     says unknown/stale and no redirect can fire on it. */
+  const reference=lastStatusAt===null?pageStartedAt:lastStatusAt;
+  if(coreState!=='unknown'&&performance.now()-reference>STATUS_STALE_MS)
+    markStatusUnknown('Gatekeeper status stale — core state unknown');
+  else if(lastStatusAt===null&&performance.now()-reference>STATUS_STALE_MS)
+    markStatusUnknown('Gatekeeper status unreachable — core state unknown');
+}
+poll(); setInterval(poll,POLL_INTERVAL_MS); setInterval(checkStatusStale,1000);
 
 let firing=0,firingTimer=0;
 document.getElementById('form').addEventListener('submit',async(ev)=>{
@@ -162,18 +214,31 @@ document.getElementById('form').addEventListener('submit',async(ev)=>{
   if(!value||warpMode!=='idle')return;
   btn.disabled=true; submitWarp=true; startWarp('Passkey transmitted — entering warp while the core wakes…'); firing=1;
   try{
-    const r=await fetch('/api/unlock',{method:'POST',cache:'no-store',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({passphrase:value})});
-    const d=await r.json();
+    /* Generous abort bound: the server may spend minutes in SSH +
+       confirmation polls, but the passkey string must not sit in
+       this closure forever on a hung connection. Aborting locally
+       does not cancel a server-side attempt, hence "unknown". */
+    const ctl=new AbortController();
+    const abortTimer=setTimeout(()=>ctl.abort(),300000);
+    let d;
+    try{
+      const r=await fetch('/api/unlock',{method:'POST',cache:'no-store',
+        headers:{'Content-Type':'application/json'},signal:ctl.signal,
+        body:JSON.stringify({passphrase:value})});
+      value='';
+      d=await r.json();
+    }finally{clearTimeout(abortTimer);}
+    if(d.state==='up'||d.state==='waiting'||d.state==='down'){
+      coreState=d.state;lastStatusAt=performance.now();
+    }
     if(d.ok){
       firing=2;
       msg.textContent='Unlock accepted — warping until deathstar.core is verified up…';
-      if(d.state==='up'){coreState='up';warpToBridge();}
+      if(d.state==='up'){warpToBridge();}
     }else{
       firing=0;stopWarp(d.message||d.error||'Unlock failed');
     }
-  }catch(e){ firing=0;stopWarp('Transmission failed'); }
+  }catch(e){ firing=0;stopWarp('Transmission failed or timed out — result unknown, check status before retrying'); }
   value='';clearPass();
   poll();
 });

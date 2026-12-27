@@ -15,5 +15,6 @@ NoNewPrivileges=false
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths=/home/gate-keeper/unlock
 [Install]
 WantedBy=multi-user.target

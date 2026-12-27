@@ -23,6 +23,7 @@ Nothing here changes the system: no apt update, no pulls, no restarts.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -89,6 +90,23 @@ def _mtime(path):
         return None
 
 
+# Small clock-skew allowance; anything beyond it is not "fresher",
+# it is untrusted. Corrupt (string/bool/NaN/inf/<=0) is untrusted too.
+_TIMESTAMP_SKEW_SECONDS = 300
+
+
+def _trusted_timestamp(value, now=None):
+    """Epoch float if value is a plausible past timestamp, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if value > (time.time() if now is None else now) + _TIMESTAMP_SKEW_SECONDS:
+        return None
+    return value
+
+
 # ---------------- host / apt ----------------
 
 def _dpkg_packages():
@@ -130,6 +148,30 @@ def _apt_pending():
                                           "named *-security; check Mozilla/"
                                           "Chromium advisories" if browser
                                           else None)})
+    if rc == 0 and not apt_error:
+        # rc 0 with empty/garbage output is not an explicit zero.
+        # Real `apt list --upgradable` always prints a "Listing..."
+        # header, even with nothing pending; only that (plus any
+        # parseable pending lines) proves CURRENT. An unparseable
+        # "[upgradable from: ...]" line likewise makes the count
+        # unproven, never a smaller/zero count.
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        unparsed = [ln for ln in lines if "[upgradable from:" in ln
+                    and not re.match(
+                        r"^([^/\s]+)/(\S+)\s+(\S+)\s+(\S+)\s+"
+                        r"\[upgradable from: ([^\]]+)\]", ln)]
+        if not lines:
+            apt_error = ("apt list --upgradable returned no output; "
+                         "pending updates unknown, not current")
+        elif unparsed:
+            apt_error = ("apt list --upgradable returned %d "
+                         "unparseable upgradable line(s); pending "
+                         "updates unknown, not current" % len(unparsed))
+        elif not pending and not any(
+                ln.startswith("Listing") for ln in lines):
+            apt_error = ("apt list --upgradable returned unrecognised "
+                         "output with no Listing header; pending "
+                         "updates unknown, not current")
     lists = [p for p in Path("/var/lib/apt/lists").glob("*_InRelease")]
     newest = max((_mtime(str(p)) or 0) for p in lists) if lists else None
     stamp = _mtime("/var/lib/apt/periodic/update-stamp")
@@ -310,8 +352,38 @@ def _norm_repo(repo):
     return repo
 
 
+def _select_repo_digest(digests, ref):
+    """(digest, digest_repo, has_digest, malformed_only) for a ref.
+
+    Checks EVERY RepoDigest: an image pulled under several names
+    may carry the matching repo only in a later entry, and judging
+    by digests[0] alone would misread it as a local retag (or
+    compare against the wrong registry repo). A digest whose repo
+    matches the ref (normalised) wins; otherwise the first valid
+    digest stands as proof it was pulled under another name.
+    Entries without "@" are malformed and prove nothing.
+    """
+    valid = []
+    for entry in digests or []:
+        if isinstance(entry, str) and "@" in entry:
+            repo, _, digest = entry.partition("@")
+            if repo.strip() and digest.strip():
+                valid.append((digest.strip(), repo.strip()))
+    if not valid:
+        return None, None, False, bool(digests)
+    want = (ref or "").split("@", 1)[0]
+    last = want.rsplit("/", 1)[-1]
+    if ":" in last:
+        want = want.rsplit(":", 1)[0]
+    for digest, repo in valid:
+        if _norm_repo(repo) == _norm_repo(want):
+            return digest, repo, True, False
+    digest, repo = valid[0]
+    return digest, repo, True, False
+
+
 def _check_image(ref, local_digest, has_registry_digest, created=None,
-                 digest_repo=None):
+                 digest_repo=None, image_id=None):
     """Return an honest update verdict for one image reference."""
     pinned_digest = None
     if "@" in ref:
@@ -321,6 +393,20 @@ def _check_image(ref, local_digest, has_registry_digest, created=None,
         repo, tag = ref.rsplit(":", 1)
     else:
         repo, tag = ref, "latest"
+    if repo in ("deathstar/speedtest-exporter", "deathstar/nmap",
+                "fing-agent-patched") \
+            and image_id and local_digest == image_id:
+        # Known local builds only (same KNOWN set as image_monitor).
+        # Containerd store synthesizes their RepoDigest from the
+        # image ID, and Docker Hub has no such repository, so the
+        # registry check below would read a false unknown. Equality
+        # alone proves nothing -- pulled images match too in this
+        # store -- so this is scoped to the known local repos; a
+        # deleted/private upstream repo still reads unknown below.
+        return {"state": "local", "repo": repo, "tag": tag,
+                "detail": "known local build (synthesized RepoDigest "
+                          "equals image ID); no registry upstream to "
+                          "pull -- rebuild from pinned source"}
     if not has_registry_digest:
         # No RepoDigest: never pulled from (or pushed to) a
         # registry under any name. That, and only that, proves a
@@ -877,23 +963,47 @@ def _containers():
         raise RuntimeError("docker inspect returned no containers")
     image_ids = sorted({c["Image"] for c in cs})
     images = {}
-    try:
-        for im in json.loads(_run(["docker", "image", "inspect"] + image_ids,
-                                  timeout=30) or "[]"):
-            images[im["Id"]] = im
-    except ValueError:
-        pass
+    # B-033 HIGH: image-inspect failure used to leave images={} and
+    # every row then had no RepoDigest, which _check_image reads as
+    # a proven LOCAL BUILD -- a false all-clear. Failure (nonzero
+    # exit, timeout, invalid JSON, missing image) must read
+    # unknown per row, never local/current.
+    image_inspect_error = None
+    rc, out, _err = _run_rc(["docker", "image", "inspect"] + image_ids,
+                            timeout=30)
+    if rc != 0:
+        image_inspect_error = ("docker image inspect failed (%s); "
+                               "image identity unknown, not a proven "
+                               "local build"
+                               % ("exit %s" % rc if rc is not None
+                                  else "could not run"))
+    else:
+        try:
+            parsed = json.loads(out or "[]")
+            if not isinstance(parsed, list):
+                raise ValueError("not a list")
+            for im in parsed:
+                if isinstance(im, dict) and im.get("Id"):
+                    images[im["Id"]] = im
+        except ValueError:
+            images = {}
+            image_inspect_error = ("docker image inspect returned "
+                                   "invalid JSON; image identity "
+                                   "unknown, not a proven local build")
     apps = _app_versions()
     # Fing: the running image has no RepoTags/RepoDigests (it reads as
     # "local"), but its layers exactly match fing/fing-agent:latest on
     # disk. Identity by layer/digest match, never assumed local.
     fing_tagged = None
-    try:
-        got = json.loads(_run(["docker", "image", "inspect",
-                               "fing/fing-agent:latest"], timeout=30) or "[]")
-        fing_tagged = got[0] if got else None
-    except ValueError:
-        pass
+    _frc, _fout, _ferr = _run_rc(
+        ["docker", "image", "inspect", "fing/fing-agent:latest"],
+        timeout=30)
+    if _frc == 0:
+        try:
+            got = json.loads(_fout or "[]")
+            fing_tagged = got[0] if isinstance(got, list) and got else None
+        except ValueError:
+            fing_tagged = None
     rows = []
     for c in cs:
         name = c["Name"].lstrip("/")
@@ -902,6 +1012,7 @@ def _containers():
         labels = (im.get("Config") or {}).get("Labels") or {}
         ref = c["Config"]["Image"]
         short = _friendly(name).lower().split()[0]
+        _sel = _select_repo_digest(digests, ref)
         rows.append({
             "name": _friendly(name), "container": name, "image": ref,
             "image_id": c["Image"],
@@ -913,14 +1024,48 @@ def _containers():
             "label_version": (None if name == "FingAgent" else
                               labels.get("org.opencontainers.image.version") or None),
             "app_version": apps.get(short) or apps.get(name),
-            "_digest": digests[0].split("@", 1)[1] if digests and "@" in digests[0] else None,
-            "_digest_repo": digests[0].split("@", 1)[0] if digests and "@" in digests[0] else None,
-            "_has_digest": bool(digests),
+            "_digest": _sel[0],
+            "_digest_repo": _sel[1],
+            "_has_digest": _sel[2],
             "_created": im.get("Created"),
             "identity": None,
-            "_identity_unknown": None,
+            "_identity_unknown": (
+                image_inspect_error if image_inspect_error else
+                "docker image inspect returned no entry for this "
+                "image; identity unknown, not a proven local build"
+                if c["Image"] not in images else
+                "image RepoDigests are malformed; identity unknown, "
+                "not a proven local build" if _sel[3] else None),
         })
-        if name == "FingAgent":
+        if name == "FingAgent" and ref.startswith("fing-agent-patched"):
+            # Local derivative (2026-12-26): fing/fing-agent v1.2.0
+            # base + apt-get upgrade, ndt7-client removed. Identity
+            # is the derivative repo name plus its local.* build
+            # labels; without those labels it is unknown, never
+            # assumed local. Its synthesized RepoDigest equals the
+            # image ID, so _check_image reads it as a known local
+            # build (same rule as speedtest/nmap). Rollback image:
+            # fing-agent-rollback:20261226-prepatch. Residual risk
+            # the scan cannot see: bundled OpenSSL 1.0.2l in
+            # FingAgent/lib, loaded via LD_LIBRARY_PATH.
+            if str(labels.get("local.candidate") or "").startswith(
+                    "fing-apt-patched") and labels.get("local.base"):
+                rows[-1]["identity"] = (
+                    "local derivative of %s (apt-patched, "
+                    "ndt7-client removed, so the built-in M-Lab "
+                    "speed test is lost; rollback "
+                    "fing-agent-rollback:20261226-prepatch). "
+                    "Residual: bundled OpenSSL 1.0.2l in "
+                    "FingAgent/lib is EOL and outside the SBOM "
+                    "scan -- 0 fixable is not \"fixed\""
+                    % labels["local.base"])
+                rows[-1]["_identity_unknown"] = None
+            else:
+                rows[-1]["_identity_unknown"] = (
+                    "FingAgent runs a fing-agent-patched ref without "
+                    "the local.candidate/local.base build labels; "
+                    "derivative identity unknown")
+        elif name == "FingAgent":
             # Classic image store: running Id is the config digest and
             # it has no RepoTags/RepoDigests, so identity is proven
             # only by exact layer match with the tagged image, whose
@@ -932,9 +1077,10 @@ def _containers():
                 td = fing_tagged.get("RepoDigests") or []
                 rows[-1]["identity"] = ("layers exactly match "
                                         "fing/fing-agent:latest on disk")
-                if td and "@" in td[0]:
-                    rows[-1]["_digest"] = td[0].split("@", 1)[1]
-                    rows[-1]["_digest_repo"] = td[0].split("@", 1)[0]
+                _fsel = _select_repo_digest(td, "fing/fing-agent:latest")
+                if _fsel[2]:
+                    rows[-1]["_digest"] = _fsel[0]
+                    rows[-1]["_digest_repo"] = _fsel[1]
                     rows[-1]["_has_digest"] = True
                 else:
                     rows[-1]["_identity_unknown"] = (
@@ -948,13 +1094,16 @@ def _containers():
     # Registry checks in parallel; each is independent and may fail alone.
     def verdict(row):
         if row.get("_identity_unknown"):
-            return {"state": "unknown", "repo": "fing/fing-agent",
+            return {"state": "unknown",
+                    "repo": (row.get("_digest_repo")
+                             or row.get("image") or "unknown"),
                     "tag": "latest", "priority": "unknown",
                     "priority_detail": row["_identity_unknown"],
                     "detail": row["_identity_unknown"]}
         v = _check_image(row["image"], row["_digest"], row["_has_digest"],
                          created=row.get("_created"),
-                         digest_repo=row.get("_digest_repo"))
+                         digest_repo=row.get("_digest_repo"),
+                         image_id=row.get("image_id"))
         if row.get("identity"):
             v["detail"] = (row["identity"] + "; " + (v.get("detail") or ""))
         if v.get("state") in ("error", "unknown") and not v.get("priority"):
@@ -1017,19 +1166,65 @@ def _monitoring():
     manifest = _load_json_file(MANIFEST_FILE)
     scan = _load_json_file(SCAN_FILE)
     now = time.time()
-    scan_age = (now - scan["generated_at"]) if scan and scan.get("generated_at") else None
+    # B-033: future-dated or corrupt timestamps were trusted --
+    # a future generated_at made age negative, read as freshest,
+    # and won every "fresher authority" comparison; a string
+    # crashed the subtraction. Untrusted timestamps are nulled in
+    # the copies handed downstream (so isinstance freshness checks
+    # fail closed) and flagged; the files on disk are untouched.
+    def _sanitize(doc, nested_key, nested_ts):
+        if not isinstance(doc, dict):
+            return doc, False
+        doc = dict(doc)
+        raw = doc.get("generated_at")
+        trusted = _trusted_timestamp(raw, now)
+        untrusted = raw is not None and trusted is None
+        doc["generated_at"] = trusted
+        items = doc.get(nested_key)
+        if isinstance(items, list):
+            cleaned = []
+            for item in items:
+                if isinstance(item, dict):
+                    item = dict(item)
+                    if nested_key == "entries" and isinstance(
+                            item.get("upstream"), dict):
+                        up = dict(item["upstream"])
+                        if _trusted_timestamp(
+                                up.get("checked_at"), now) is None:
+                            if up.get("checked_at") is not None:
+                                untrusted = True
+                            up["checked_at"] = None
+                        item["upstream"] = up
+                    if nested_ts in item and _trusted_timestamp(
+                            item.get(nested_ts), now) is None:
+                        if item.get(nested_ts) is not None:
+                            untrusted = True
+                        item[nested_ts] = None
+                cleaned.append(item)
+            doc[nested_key] = cleaned
+        return doc, untrusted
+
+    manifest, manifest_ts_untrusted = _sanitize(
+        manifest, "entries", "checked_at")
+    scan, scan_ts_untrusted = _sanitize(scan, "images", "scanned_at")
+    scan_age = ((now - scan["generated_at"])
+                if scan and scan.get("generated_at") else None)
     manifest_age = ((now - manifest["generated_at"])
                     if manifest and manifest.get("generated_at") else None)
     return {"manifest": manifest, "scan": scan, "scan_age_seconds": scan_age,
             "scan_stale": scan_age is None or scan_age > SCAN_STALE_SECONDS,
+            "scan_timestamp_untrusted": scan_ts_untrusted,
             "manifest_age_seconds": manifest_age,
+            "manifest_timestamp_untrusted": manifest_ts_untrusted,
             "manifest_stale": (manifest_age is None
                                or manifest_age > SCAN_STALE_SECONDS)}
 
 
 def _manifest_age_text(mon):
+    if mon.get("manifest_timestamp_untrusted"):
+        return "carrying an untrusted (future/corrupt) timestamp"
     age = mon.get("manifest_age_seconds")
-    if not isinstance(age, (int, float)):
+    if not isinstance(age, (int, float)) or isinstance(age, bool):
         return "missing its timestamp"
     return "%.1f days old" % (age / 86400)
 
@@ -1267,17 +1462,27 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
                       "priority": "unknown",
                       "detail": ("no local-image manifest on record; upstream "
                                  "drift state is unknown" if not manifest else
+                                 "local-image manifest timestamp is "
+                                 "untrusted (future/corrupt); upstream "
+                                 "drift state is unknown, not all-clear"
+                                 if mon.get("manifest_timestamp_untrusted")
+                                 or mon.get("manifest_age_seconds") is None else
                                  "local-image manifest is %.1f days old; "
                                  "upstream drift state is unknown, not "
                                  "all-clear"
-                                 % ((mon.get("manifest_age_seconds") or 0) / 86400))})
+                                 % (mon["manifest_age_seconds"] / 86400))})
     if mon["scan_stale"]:
         items.append({"kind": "scan-stale", "name": "Image CVE scan",
                       "priority": "unknown",
                       "detail": ("no image scan on record" if not scan else
+                                 "image scan timestamp is untrusted "
+                                 "(future/corrupt); CVE state is unknown, "
+                                 "not all-clear"
+                                 if mon.get("scan_timestamp_untrusted")
+                                 or mon.get("scan_age_seconds") is None else
                                  "last image scan is %.1f days old; CVE state "
                                  "is unknown, not all-clear"
-                                 % ((mon["scan_age_seconds"] or 0) / 86400))})
+                                 % (mon["scan_age_seconds"] / 86400))})
     live_images = [im for im in scan.get("images") or []
                    if im.get("role") in ("running", "cron")]
     if scan and not live_images:
@@ -1394,8 +1599,7 @@ def _security_items(containers, apt, mon, versions_checked_at=None):
             and versions_checked_at >= up_checked)
         if superseded:
             pass
-        elif up.get("state") in ("drift", "repushed-unknown", "unknown",
-                                 "local", "local-rollback") \
+        elif up.get("state") in ("drift", "repushed-unknown", "unknown") \
                 and e.get("ref") not in flagged_images:
             behind = up.get("behind_days")
             # ntopng local build >7 days behind the ntop index is
@@ -1445,6 +1649,9 @@ def _overlay_monitoring(data):
     if not isinstance(data, dict):
         return data
     mon = _monitoring()
+    # A future/corrupt cached checked_at must not read as freshest.
+    if _trusted_timestamp(data.get("checked_at")) is None:
+        data["checked_at"] = None
     manifest, scan = mon["manifest"] or {}, mon["scan"] or {}
     # An inventory_error stamped on the manifest means its entries
     # are the preserved previous run, however fresh generated_at
@@ -1646,8 +1853,13 @@ def _overlay_monitoring(data):
             if c.get("container") == "ntopng" \
                     or image.startswith("ntopng-arm64"):
                 target_repo = "ntopng-arm64"
-            elif c.get("container") == "FingAgent" \
-                    or image.startswith("fing/fing-agent"):
+            elif image.startswith("fing/fing-agent") \
+                    or (c.get("container") == "FingAgent"
+                        and not image.startswith("fing-agent-patched")):
+                # The fing-agent-patched derivative row already
+                # reads "local" from _check_image; overlaying the
+                # manifest verdict (state "local", unmapped here)
+                # would clobber it to unknown.
                 target_repo = "fing/fing-agent"
             else:
                 continue
@@ -1869,7 +2081,11 @@ def _overlay_monitoring(data):
         "totals_unscanned": [u["name"] for u in unscanned],
         "manifest_generated_at": manifest.get("generated_at"),
         "manifest_age_seconds": mon.get("manifest_age_seconds"),
-        "manifest_stale": mon.get("manifest_stale")}
+        "manifest_stale": mon.get("manifest_stale"),
+        "manifest_timestamp_untrusted":
+            bool(mon.get("manifest_timestamp_untrusted")),
+        "scan_timestamp_untrusted":
+            bool(mon.get("scan_timestamp_untrusted"))}
     data["security_updates"] = _security_items(
         data.get("containers") or [], data.get("apt") or {}, mon,
         versions_checked_at=data.get("checked_at"))
@@ -1974,7 +2190,9 @@ def versions_payload():
         if _STATE["data"] is None:
             _STATE["data"] = _load_cache()
         data, checking, error = _STATE["data"], _STATE["checking"], _STATE["error"]
-    stale = (not data) or (time.time() - data.get("checked_at", 0) > CACHE_SECONDS)
+    _checked = _trusted_timestamp((data or {}).get("checked_at"))
+    stale = (not data) or _checked is None or \
+        (time.time() - _checked > CACHE_SECONDS)
     if stale and not checking:
         checking = start_refresh() or checking
     if data:

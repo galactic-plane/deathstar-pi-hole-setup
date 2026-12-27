@@ -1,0 +1,19 @@
+# Fing local derivative, adopted 2026-12-26 as
+# fing-agent-patched:candidate-20261226-ndt7removed
+# image ID sha256:a170463ca817f6dfa8ba97a25f3f8ceec7d5af0d7eca5bfbf191f37279b68566
+# Base: fing/fing-agent v1.2.0, pinned by digest. The OCI version
+# label 22.04 is the Ubuntu base, not the Fing version.
+# apt-get upgrade is date-dependent: a rebuild on another date is a
+# different image and must carry that date in its tag. Rebuild when
+# the fing/fing-agent:latest reference drifts or apt security fixes
+# land. Rollback: fing-agent-rollback:20261226-prepatch.
+# Removing ndt7-client loses only the on-demand M-Lab ndt7 internet
+# speed test; discovery/API/UPnP/mDNS/cloud attach are unaffected.
+# Residual risk outside the SBOM scan: bundled OpenSSL 1.0.2l
+# (libssl/libcrypto.so.1.0.0 in FingAgent/lib, loaded via
+# LD_LIBRARY_PATH) is EOL and unscanned. 0 fixable != clean.
+FROM fing/fing-agent@sha256:5b9844651285ab58e5d2885a2ba87f2183b0abb95e2c5cdd7f30a60743d8eef3
+LABEL local.base=fing/fing-agent:v1.2.0
+LABEL local.candidate=fing-apt-patched-ndt7removed-20261226
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && apt-get clean && rm -rf /var/lib/apt/lists/*
+RUN rm -f /usr/local/FingAgent/bin/ndt7-client

@@ -32,6 +32,10 @@ from pathlib import Path
 
 import cleanup
 import gatekeeper_tab
+try:
+    import command_tab
+except Exception:  # Command Center must never take the Bridge down
+    command_tab = None
 import eye
 import reactor
 import versions_tab
@@ -255,20 +259,29 @@ def tailnet():
 
 
 def firing_alerts():
+    """Firing/pending Prometheus alerts, or None if unknown.
+
+    B-033 G7: failure used to return [], which the Overview read
+    as ALL CLEAR. Failure/corrupt shape is None = UNKNOWN, never
+    an empty all-clear.
+    """
     try:
         with urllib.request.urlopen(PROM + "/alerts", timeout=8) as r:
             data = json.load(r)["data"]["alerts"]
+        if not isinstance(data, list):
+            return None
         return [
             {
-                "name": a["labels"].get("alertname", "?"),
-                "state": a["state"],
-                "summary": a.get("annotations", {}).get("summary", ""),
+                "name": (a.get("labels") or {}).get("alertname", "?"),
+                "state": a.get("state"),
+                "summary": (a.get("annotations") or {}).get("summary", ""),
             }
             for a in data
-            if a["state"] in ("firing", "pending")
+            if isinstance(a, dict)
+            and a.get("state") in ("firing", "pending")
         ]
     except Exception:
-        return []
+        return None
 
 
 def _fing_key():
@@ -990,8 +1003,15 @@ def _unbound_section():
 
 
 def _alertmanager_section():
+    # B-033: each sub-check failure is explicit unknown. firing=[]
+    # alone used to render ALL CLEAR / OK on the Security tab even
+    # when Alertmanager/Prometheus never answered.
     out = {"running": False, "status": "", "version": None,
-           "uptime": None, "rules": None, "firing": []}
+           "uptime": None, "rules": None, "firing": [],
+           "status_ok": False, "alerts_ok": False, "rules_ok": False,
+           "unknown": True,
+           "error": "Alertmanager/Prometheus alert state unknown, "
+                    "not all-clear"}
     for row in docker_status():
         if row["name"] == "internet-monitoring-alertmanager-1":
             out["running"] = row["up"]
@@ -1003,13 +1023,18 @@ def _alertmanager_section():
         vi = st.get("versionInfo") or {}
         out["version"] = vi.get("version")
         out["uptime"] = st.get("uptime")
+        out["status_ok"] = True
     except Exception:
         pass
     try:
         req = urllib.request.Request(ALERTMANAGER_API + "/alerts", method="GET")
         with urllib.request.urlopen(req, timeout=5) as r:
             alerts = json.loads(r.read().decode("utf-8", "replace"))
+        if not isinstance(alerts, list):
+            raise ValueError("alertmanager alerts not a list")
         for a in alerts:
+            if not isinstance(a, dict):
+                continue
             labels = a.get("labels") or {}
             ann = a.get("annotations") or {}
             out["firing"].append({
@@ -1018,8 +1043,9 @@ def _alertmanager_section():
                 "summary": ann.get("summary") or "",
                 "state": (a.get("status") or {}).get("state") or "",
             })
+        out["alerts_ok"] = True
     except Exception:
-        pass
+        out["firing"] = []
     try:
         req = urllib.request.Request(PROM + "/rules", method="GET")
         with urllib.request.urlopen(req, timeout=5) as r:
@@ -1032,8 +1058,12 @@ def _alertmanager_section():
                 stt = rule.get("state") or "?"
                 states[stt] = states.get(stt, 0) + 1
         out["rules"] = {"total": total, "states": states}
+        out["rules_ok"] = True
     except Exception:
         pass
+    out["unknown"] = not (out["alerts_ok"] and out["rules_ok"])
+    out["error"] = ("Alertmanager/Prometheus alert state unknown, "
+                    "not all-clear" if out["unknown"] else None)
     return out
 
 
@@ -1044,14 +1074,16 @@ def security_summary():
         return SECURITY_CACHE["data"]
     _vp = versions_tab.versions_payload()
     _vd = _vp.get("data") or {}
+    _am = _alertmanager_section()
     result = {"ok": True, "error": None, "updated": now,
+              "alerts_unknown": bool(_am.get("unknown")),
               "security_updates": _vd.get("security_updates") or [],
               "image_scan": _vd.get("image_scan"),
               "local_images": _vd.get("local_images") or [],
               "suricata": _suricata_section(),
               "nmap": _nmap_section(),
               "unbound": _unbound_section(),
-              "alertmanager": _alertmanager_section()}
+              "alertmanager": _am}
     SECURITY_CACHE["data"] = result
     SECURITY_CACHE["updated"] = now
     return result
@@ -1660,6 +1692,10 @@ def refresh():
         for key, expr in LABEL_QUERIES.items():
             data[key] = labeled(prom_query(expr))
         data["alerts"] = firing_alerts()
+        data["alerts_unknown"] = data["alerts"] is None
+        if data["alerts_unknown"]:
+            data["alerts_error"] = ("Prometheus alerts check failed; "
+                                    "alert state unknown, not all-clear")
         data["containers"] = docker_status()
         data["peers"] = tailnet()
         data["ok"] = True
@@ -1822,6 +1858,11 @@ AUTH_SESSION_DAYS = 30
 AUTH_STEPUP_SECONDS = 300
 _AUTH_LOCK = threading.Lock()
 _AUTH_CHALLENGES = {}  # id -> (challenge bytes, expiry, purpose)
+_AUTH_CHALLENGE_MAX = 128  # B-033 pre-auth DoS cap
+
+
+class _AuthChallengeLimit(Exception):
+    """Too many outstanding pre-auth challenges; answer 429."""
 
 
 def _b64u_enc(raw):
@@ -1883,13 +1924,24 @@ def _auth_credentials():
 
 
 def _auth_backdoor_ok(header):
-    if not header or not header.startswith("Bearer "):
+    if not header or not isinstance(header, str) \
+            or not header.startswith("Bearer "):
         return False
     try:
         token = AUTH_BACKDOOR_FILE.read_text().strip()
     except Exception:
         return False
-    return bool(token) and _hmac.compare_digest(header[7:].strip(), token)
+    if not token:
+        return False
+    try:
+        # B-033: compare_digest on str raises TypeError for
+        # non-ASCII header values, crashing the handler instead
+        # of a clean 401. Compare bytes; any oddity is just False.
+        return _hmac.compare_digest(
+            header[7:].strip().encode("utf-8", "surrogatepass"),
+            token.encode("utf-8"))
+    except Exception:
+        return False
 
 
 def _auth_session(cookie_header):
@@ -2101,6 +2153,11 @@ if(!window.PublicKeyCredential)msg('This browser does not support passkeys.');
 
 
 class Handler(BaseHTTPRequestHandler):
+    # B-033: bound slow/stalled request reads (pre-auth included).
+    # Socket timeouts bound blocking reads/writes, not handler
+    # compute time, so long gatekeeper actions still complete.
+    timeout = 30
+
     def log_message(self, *args):
         if "cast-announce" in (self.path or ""):
             print("ANNOUNCE-FETCH", self.client_address, self.command, self.path, flush=True)
@@ -2175,6 +2232,10 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             for k in [k for k, v in _AUTH_CHALLENGES.items() if v[1] < now]:
                 _AUTH_CHALLENGES.pop(k, None)
+            if len(_AUTH_CHALLENGES) >= _AUTH_CHALLENGE_MAX:
+                raise _AuthChallengeLimit(
+                    "too many outstanding sign-in challenges; "
+                    "try again shortly")
             _AUTH_CHALLENGES[cid] = (challenge, now + 300, purpose)
         return cid, challenge
 
@@ -2356,6 +2417,9 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             self._send_json({"error": "unknown auth route"}, 404)
             return True
+        except _AuthChallengeLimit as e:
+            self._send_json({"error": str(e)}, 429)
+            return True
         except Exception as e:
             self._send_json({"error": str(e)}, 400)
             return True
@@ -2510,6 +2574,34 @@ class Handler(BaseHTTPRequestHandler):
             out = gatekeeper_tab.action(body.get("action"),
                                         body.get("category"),
                                         dry_run=body.get("dry_run") is True)
+            self._send(json.dumps(out), "application/json")
+            return
+        if self.path == "/api/gatekeeper/enroll":
+            # Enrolled unlock-device allowlist proxy. Auth already
+            # enforced by _auth_gate above; action/IP/label allowlist
+            # validation lives in gatekeeper_tab (and again on
+            # gatekeeper itself). Token never leaves the Bridge.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 4096:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode())
+            except Exception:
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            if not isinstance(body, dict):
+                self._send(json.dumps({"ok": False, "error": "bad request"}), "application/json")
+                return
+            out = gatekeeper_tab.enroll_action(body.get("action"),
+                                               body.get("ip"),
+                                               body.get("label"))
+            if isinstance(out, dict) and out.get("ok") is True \
+                    and command_tab is not None:
+                command_tab.invalidate()
             self._send(json.dumps(out), "application/json")
             return
         if self.path == "/api/versions/refresh":
@@ -2741,6 +2833,14 @@ class Handler(BaseHTTPRequestHandler):
                        "application/json")
         elif self.path == "/api/versions":
             self._send(json.dumps(versions_tab.versions_payload()), "application/json")
+        elif self.path == "/api/command":
+            if command_tab is None:
+                self._send(json.dumps({"ok": False,
+                                       "error": "Command Center unavailable"}),
+                           "application/json")
+            else:
+                self._send(json.dumps(command_tab.payload()),
+                           "application/json")
         elif self.path == "/api/health":
             self._send(json.dumps({"ok": True}), "application/json")
         else:
@@ -2749,15 +2849,70 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class BridgeHTTPServer(ThreadingHTTPServer):
-    """HTTP server with a deep accept queue.
+    """HTTP server with a deep accept queue and a connection cap.
 
     The socketserver default queue is only 5. A burst of browser
     connections (or a few stalled ones) can fill it, after which new
     connections time out even though the handler threads are idle.
+
+    B-033 pre-auth DoS: ThreadingHTTPServer otherwise spawns an
+    unbounded thread per connection, and a silent connection held
+    its thread forever (no read timeout on 8080). Now: at most
+    max_connections concurrent (and per-IP) connection threads per
+    listener, excess sockets are closed immediately, and every
+    connection socket gets a read/write timeout. Cast MP3 fetches
+    and passkey login use a handful of connections, far under cap.
     """
 
     daemon_threads = True
     request_queue_size = 128
+    max_connections = 64
+    max_connections_per_ip = 32
+    connection_timeout = 30
+
+    def __init__(self, server_address, handler_class):
+        self._conn_lock = threading.Lock()
+        self._conn_active = 0
+        self._conn_by_ip = {}
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        ip = client_address[0] if client_address else "?"
+        with self._conn_lock:
+            if (self._conn_active >= self.max_connections
+                    or self._conn_by_ip.get(ip, 0)
+                    >= self.max_connections_per_ip):
+                try:
+                    request.close()
+                except Exception:
+                    pass
+                return
+            self._conn_active += 1
+            self._conn_by_ip[ip] = self._conn_by_ip.get(ip, 0) + 1
+        thread = threading.Thread(
+            target=self._run_connection, args=(request, client_address),
+            daemon=True)
+        thread.start()
+
+    def _run_connection(self, request, client_address):
+        ip = client_address[0] if client_address else "?"
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            with self._conn_lock:
+                self._conn_active -= 1
+                left = self._conn_by_ip.get(ip, 1) - 1
+                if left > 0:
+                    self._conn_by_ip[ip] = left
+                else:
+                    self._conn_by_ip.pop(ip, None)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(self.connection_timeout)
+        except Exception:
+            pass
+        super().process_request_thread(request, client_address)
 
 
 class BridgeHTTPSServer(BridgeHTTPServer):
@@ -2772,7 +2927,7 @@ class BridgeHTTPSServer(BridgeHTTPServer):
     """
 
     handshake_timeout = 10
-    connection_timeout = 120
+    connection_timeout = 30
 
     def __init__(self, server_address, handler_class, ssl_context):
         self.ssl_context = ssl_context

@@ -692,7 +692,7 @@
 
   /* Visual defect pass 2026-12-25 */
   /* Nav: size buttons to their labels (counts included) and share the
-     spare width, so all nine fit one row without ellipsising the
+     spare width, so all ten fit one row without ellipsising the
      longest label, Fing Devices (n). Ellipsis remains only as a
      last resort below the one-row breakpoint. */
   .tabs{display:flex;gap:8px;overflow:visible;flex-wrap:nowrap}
@@ -756,6 +756,177 @@
     #tab-security .kv>b{max-width:none;text-align:left}
     .eye-stage{width:100%;max-height:58vh}
     .rc-log{height:38vh;min-height:230px}
+  }
+
+  /* Command Center tab */
+  .cmd-badge{display:inline-block;border:1px solid #3a3a3a;border-radius:999px;padding:3px 10px;
+    font-size:11px;letter-spacing:.14em;font-weight:700;color:#adadad;white-space:nowrap}
+  .cmd-badge.cmd-ok{color:#35e08a;border-color:#1d7a4c}
+  .cmd-badge.cmd-warn{color:#ffb000;border-color:#7a5200}
+  .cmd-badge.cmd-bad{color:#ffb3b8;border-color:#ff2e3f;background:#3d0a10}
+  .cmd-badge.cmd-unknown{color:#ffb000;border-color:#7a5200}
+  .cmd-family-big{font-size:34px;font-weight:800;line-height:1.15;letter-spacing:.02em;color:#fff;
+    display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .cmd-family-big .dot{width:18px;height:18px;margin:0;flex:0 0 auto}
+  .dot.u{background:#ffb000;box-shadow:0 0 8px #ffb000}
+  .cmd-summary{color:#d6d6d6;font-size:15px;line-height:1.55;margin-top:10px;overflow-wrap:anywhere}
+  .cmd-list{list-style:none;margin-top:12px}
+  .cmd-list li{padding:7px 0;border-bottom:1px solid #1c1c1c;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+  .cmd-list li:last-child{border-bottom:0}
+  .cmd-list .cmd-sub{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+  .cmd-unknown{color:#ffb000;font-size:14px;padding:7px 0;line-height:1.5}
+  .cmd-note{color:var(--muted);font-size:12.5px;margin-top:10px;line-height:1.5}
+  .cmd-table{width:100%}
+  .cmd-table td,.cmd-table th{overflow-wrap:anywhere;vertical-align:top}
+  .cmd-table .mini-btn{margin:0 4px 4px 0}
+  .cmd-form{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center}
+  .cmd-form input{background:#000;border:1px solid #3a3a3a;color:#fff;border-radius:8px;
+    padding:9px 12px;font-size:13px;font-family:inherit;flex:1 1 150px;min-width:0}
+  .cmd-form .mini-btn{padding:9px 14px;font-size:13px;margin:0}
+  .cmd-diag{background:#050607;border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+    font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;
+    overflow-wrap:anywhere;color:#d6d6d6}
+  .cmd-strip{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .cmd-strip .cmd-strip-main{flex:1 1 260px;min-width:0}
+  .cmd-strip-label{font-size:20px;font-weight:800;color:#fff;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .cmd-strip-summary{color:#adadad;font-size:13.5px;line-height:1.5;margin-top:4px;overflow-wrap:anywhere}
+  @media (max-width:640px){
+    .cmd-family-big{font-size:25px}
+    .cmd-table td,.cmd-table th{padding:7px 3px;font-size:12.5px}
+    .cmd-form input{flex:1 1 100%}
+    .cmd-form .mini-btn{width:100%}
+  }
+  /* Command layout: explicit responsive grid rows (no masonry).
+     Cards keep natural height (align-items:start) so a shorter card never
+     stretches into an internal void beside a taller neighbour. Security
+     spans full width with its queue in balanced columns; Dependency and
+     Diagnostics pair below it. Page scrolls; cards never clip. */
+  #tab-command{color-scheme:dark}
+  #tab-command .cmd-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));
+    gap:14px;margin-top:14px;align-items:start}
+  #tab-command .card{display:flex;flex-direction:column;height:auto;max-height:none;
+    overflow:visible;margin:0;min-width:0;padding:16px}
+  #tab-command .s5{grid-column:span 5}#tab-command .s6{grid-column:span 6}
+  /* Paired cards stack in two columns (Exit+Backup | Update+Power) so
+     unequal card heights never leave a gap under the shorter card;
+     the two stacks total about the same height. */
+  #tab-command .cmd-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+  #tab-command .s7{grid-column:span 7}#tab-command .s12{grid-column:span 12}
+  #tab-command .card h2{justify-content:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:10px;letter-spacing:.16em}
+  #tab-command .cmd-badge{flex:0 0 auto;max-width:100%;letter-spacing:.08em;padding:3px 9px}
+  #tab-command .cmd-summary,#tab-command .cmd-list li,#tab-command .cmd-sub,
+  #tab-command .cmd-note,#tab-command .cmd-unknown,#tab-command .cmd-strip-summary{
+    overflow-wrap:break-word;word-break:normal;hyphens:none}
+  /* Family items use the full width in columns instead of one tall list */
+  #cmd-family-items .cmd-list{display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(300px,1fr));column-gap:28px;margin-top:8px}
+  #tab-command .kv{display:grid;grid-template-columns:minmax(150px,42%) minmax(0,1fr);
+    column-gap:14px;justify-content:start;padding:6px 0}
+  #tab-command .kv span,#tab-command .kv b{min-width:0;overflow-wrap:break-word;word-break:normal;hyphens:none}
+  #tab-command .kv b{font-family:inherit;font-weight:600;text-align:left}
+  #tab-command #cmd-family-items,#tab-command .cmd-list,#tab-command .cmd-scroll,
+  #tab-command .cmd-diag,#tab-command .admin-log{max-height:none;overflow:visible}
+  #tab-command .cmd-list{padding-right:0;margin-top:8px}
+  #tab-command .cmd-scroll{margin-top:12px;width:100%}
+  #tab-command .cmd-diag{overflow-wrap:break-word;word-break:normal;flex:1 1 auto}
+  #tab-command .cmd-detail{padding:7px 0;border-bottom:1px solid #1c1c1c}
+  #tab-command .cmd-detail span{display:block;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+  #tab-command .cmd-detail b{display:block;margin-top:3px;font-weight:500;line-height:1.5;
+    overflow-wrap:break-word;word-break:normal;hyphens:none}
+  #tab-command .cmd-table{width:100%;table-layout:fixed}
+  #tab-command .cmd-table td,#tab-command .cmd-table th{
+    overflow-wrap:break-word;word-break:normal;hyphens:none;vertical-align:top}
+  /* Network Clients: full-width card, fixed shares, Identified column always fits */
+  #tab-command .cmd-clients-table th:nth-child(1){width:25%}
+  #tab-command .cmd-clients-table th:nth-child(2){width:9%}
+  #tab-command .cmd-clients-table th:nth-child(3){width:17%}
+  #tab-command .cmd-clients-table th:nth-child(4){width:25%}
+  #tab-command .cmd-clients-table th:nth-child(5){width:24%}
+  #tab-command .cmd-enrolled-table th:nth-child(1){width:32%}
+  #tab-command .cmd-enrolled-table th:nth-child(2){width:24%}
+  #tab-command .cmd-enrolled-table th:nth-child(3){width:14%}
+  #tab-command .cmd-enrolled-table th:nth-child(4){width:30%}
+  #tab-command .cmd-actions{display:flex;flex-wrap:wrap;gap:4px}
+  /* Security queue: full-width card, items flow in balanced columns so
+     its height matches the Dependency/Diagnostics row below instead of
+     towering over a stretched neighbour. */
+  #cmd-security{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+    column-gap:28px}
+  #cmd-security .kv{display:block;padding:6px 0}
+  #cmd-security .kv b{display:block;margin-top:2px}
+  #cmd-security .cmd-note,#cmd-security .cmd-list,
+  #cmd-security .cmd-unknown{grid-column:1/-1}
+  #cmd-security .cmd-list{columns:1;column-gap:28px}
+  #cmd-security .cmd-list li{break-inside:avoid}
+  /* Unlock facts in two columns instead of label/value stretched wide. */
+  #cmd-unlock{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+    column-gap:28px}
+  #cmd-unlock .kv{display:block;padding:6px 0}
+  #cmd-unlock .kv b{display:block;margin-top:2px}
+  #cmd-unlock .cmd-detail,#cmd-unlock .cmd-note,
+  #cmd-unlock .cmd-list,#cmd-unlock .cmd-unknown{grid-column:1/-1}
+  /* Dependency lists side by side in columns: half the height. */
+  #cmd-deps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+    column-gap:28px}
+  #cmd-deps .kv{display:block;padding:6px 0}
+  #cmd-deps .kv b{display:block;margin-top:2px}
+  #cmd-deps .cmd-note,#cmd-deps .cmd-list,
+  #cmd-deps .cmd-unknown{grid-column:1/-1}
+  #cmd-deps .cmd-list{columns:2;column-gap:28px}
+  #cmd-deps .cmd-list li{break-inside:avoid}
+  /* Client totals across the top instead of four stacked rows. */
+  #cmd-clients{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+    column-gap:28px}
+  #cmd-clients .kv{display:block;padding:6px 0}
+  #cmd-clients .kv b{display:block;margin-top:2px}
+  #cmd-clients .cmd-scroll,#cmd-clients .cmd-note,
+  #cmd-clients .cmd-unknown{grid-column:1/-1}
+  @media(min-width:1100px){
+    #cmd-security{grid-template-columns:repeat(4,minmax(0,1fr))}
+    #cmd-security .cmd-list{columns:2}
+    #cmd-deps{grid-template-columns:repeat(4,minmax(0,1fr))}
+    #cmd-deps .cmd-list{columns:3}
+    #tab-command .cmd-diag{column-count:2;column-gap:28px}
+  }
+  @media(min-width:1900px){
+    #cmd-security .cmd-list{columns:3}
+  }
+  @media(max-width:640px){
+    #cmd-security,#cmd-deps,#cmd-clients,#cmd-unlock{grid-template-columns:minmax(0,1fr)}
+    #tab-command .cmd-diag{column-count:1}
+    #cmd-deps .cmd-list{columns:1}
+    #cmd-clients{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+  #tab-command .cmd-actions .mini-btn{margin:0;white-space:nowrap}
+  @media(max-width:980px){
+    #tab-command .s5,#tab-command .s6,#tab-command .s7{grid-column:span 12}
+  }
+  @media(max-width:640px){
+    #tab-command .kv{grid-template-columns:minmax(118px,42%) minmax(0,1fr);column-gap:10px}
+    #tab-command .cmd-family-big{font-size:25px}
+    #cmd-family-items .cmd-list{grid-template-columns:minmax(0,1fr)}
+    #tab-command .cmd-clients-table th:nth-child(1){width:24%}
+    #tab-command .cmd-clients-table th:nth-child(2){width:11%}
+    #tab-command .cmd-clients-table th:nth-child(3){width:18%}
+    #tab-command .cmd-clients-table th:nth-child(4){width:23%}
+    #tab-command .cmd-clients-table th:nth-child(5){width:24%}
+  }
+  /* Large screens: use width, Command paired rows use the width. */
+  @media (min-width:1600px){
+    .wrap{max-width:min(1760px,calc(100vw - 48px));padding:22px 24px 36px}
+    .tabs{gap:10px}.tab-btn{font-size:12px;padding:12px 8px;letter-spacing:.08em}
+    .tab-btn .ds-icon{width:16px;height:16px}.grid{gap:16px}
+    #tab-command .cmd-grid{gap:16px}
+    #tab-command .cmd-stack{gap:16px}
+    #tab-command .card{padding:18px}
+    #tab-command .kv{grid-template-columns:minmax(130px,36%) minmax(0,1fr)}
+    #cleanup-list{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .modal{max-width:1280px}.rc-log{height:clamp(320px,48vh,560px)}
+    .eye-stage{width:min(100%,calc(72vh * 4 / 3));max-height:72vh}
+  }
+  @media (min-width:2200px){
+    .wrap{max-width:min(2160px,calc(100vw - 64px))}
+    .tab-btn{font-size:13px;padding:13px 10px}
   }
 </style>
 </head>
@@ -924,6 +1095,7 @@ return r;};})();
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="overview" onclick="showTab('overview')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-overview"/></svg><span class="tab-label">Overview</span></button>
+    <button class="tab-btn" id="command-tab-btn" data-tab="command" onclick="showTab('command')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-command"/></svg><span class="tab-label">Command</span></button>
     <button class="tab-btn" id="fing-tab-btn" data-tab="fing" onclick="showTab('fing')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-devices"/></svg><span class="tab-label">Fing Devices</span></button>
     <button class="tab-btn" id="cast-tab-btn" data-tab="cast" onclick="showTab('cast')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-cast"/></svg><span class="tab-label">Cast</span></button>
     <button class="tab-btn" id="traffic-tab-btn" data-tab="traffic" onclick="showTab('traffic')"><svg class="ds-icon" aria-hidden="true"><use href="#ds-traffic"/></svg><span class="tab-label">Traffic</span></button>
@@ -936,6 +1108,16 @@ return r;};})();
 
   <div id="tab-overview">
   <div class="grid">
+    <section class="card s12" id="cmd-family-strip">
+      <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-command"/></svg>Family Status</span><b>COMMAND CENTER</b></h2>
+      <div class="cmd-strip">
+        <div class="cmd-strip-main">
+          <div class="cmd-strip-label"><span class="dot u" id="cmd-strip-dot"></span><span id="cmd-strip-label">Status unknown</span><span class="cmd-badge cmd-unknown" id="cmd-strip-state">UNKNOWN</span></div>
+          <div class="cmd-strip-summary" id="cmd-strip-summary">Waiting for the Command Center report&hellip;</div>
+        </div>
+        <button class="mini-btn" onclick="showTab('command')">Open Command Center</button>
+      </div>
+    </section>
     <section class="card s8">
       <h2>Pi-hole &mdash; DNS <b id="ph-status">ENABLED</b></h2>
       <div class="bignum"><span id="q-today">&mdash;</span> <small>queries today</small></div>
@@ -1457,6 +1639,76 @@ return r;};})();
     </div>
   </div>
 
+
+  <div id="tab-command" hidden>
+    <div class="grid cmd-grid">
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-command"/></svg>Family Status</span><span class="cmd-badge cmd-unknown" id="cmd-family-state">UNKNOWN</span></h2>
+        <div class="cmd-family-big"><span class="dot u" id="cmd-family-dot"></span><span id="cmd-family-label">Status unknown</span></div>
+        <div class="cmd-summary" id="cmd-family-summary">Waiting for the Command Center report&hellip;</div>
+        <div id="cmd-family-items"></div>
+        <div class="cmd-note" id="cmd-generated">Report time unknown.</div>
+      </section>
+      <div class="cmd-stack s6">
+        <section class="card s6">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-internet"/></svg>Exit Node</span><span class="cmd-badge cmd-unknown" id="cmd-exit-state">UNKNOWN</span></h2>
+        <div id="cmd-exit"><div class="cmd-unknown">UNKNOWN &mdash; no exit-node data yet.</div></div>
+      </section>
+        <section class="card s6">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-package"/></svg>Backup Proof</span><span class="cmd-badge cmd-unknown" id="cmd-backup-state">UNKNOWN</span></h2>
+        <div id="cmd-backup"><div class="cmd-unknown">UNKNOWN &mdash; no backup data yet.</div></div>
+      </section>
+      </div>
+      <div class="cmd-stack s6">
+        <section class="card s6">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-versions"/></svg>Update Center</span><span class="cmd-badge cmd-unknown" id="cmd-updates-state">UNKNOWN</span></h2>
+        <div id="cmd-updates"><div class="cmd-unknown">UNKNOWN &mdash; no update data yet.</div></div>
+      </section>
+        <section class="card s6">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-vitals"/></svg>Power &amp; Thermal</span><span class="cmd-badge cmd-unknown" id="cmd-power-state">UNKNOWN</span></h2>
+        <div id="cmd-power"><div class="cmd-unknown">UNKNOWN &mdash; no power data yet. UPS status unknown.</div></div>
+      </section>
+      </div>
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-lock"/></svg>Unlock Readiness &amp; Enrolled Devices</span><span class="cmd-badge cmd-unknown" id="cmd-unlock-state">UNKNOWN</span></h2>
+        <div id="cmd-unlock"><div class="cmd-unknown">UNKNOWN &mdash; no unlock data yet.</div></div>
+        <div class="cmd-scroll">
+          <table class="cmd-table cmd-enrolled-table">
+            <thead><tr><th>Device</th><th>IP</th><th>Enabled</th><th>Actions</th></tr></thead>
+            <tbody id="cmd-enrolled"><tr><td colspan="4">UNKNOWN &mdash; enrolled devices not loaded yet.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="cmd-form">
+          <input type="text" id="cmd-enroll-ip" placeholder="Device IP (e.g. 192.168.0.50)" aria-label="Enroll device IP" autocomplete="off" inputmode="decimal">
+          <input type="text" id="cmd-enroll-label" placeholder="Label (e.g. Daniel phone)" aria-label="Enroll device label" autocomplete="off" maxlength="80">
+          <button class="mini-btn" id="cmd-enroll-btn">Enroll device</button>
+        </div>
+        <div class="cmd-note">Enrolled devices are the only ones allowed to open the gatekeeper unlock page. Every change asks first.</div>
+        <div class="admin-log" id="cmd-enroll-log">No enrollment changes run yet.</div>
+      </section>
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-clients"/></svg>Network Clients</span><span class="cmd-badge cmd-unknown" id="cmd-clients-state">UNKNOWN</span></h2>
+        <div id="cmd-clients"><div class="cmd-unknown">UNKNOWN &mdash; no client data yet.</div></div>
+      </section>
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-security"/></svg>Security Queue</span><span class="cmd-badge cmd-unknown" id="cmd-security-state">UNKNOWN</span></h2>
+        <div id="cmd-security"><div class="cmd-unknown">UNKNOWN &mdash; no security data yet.</div></div>
+      </section>
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-services"/></svg>Dependency Map</span><span class="cmd-badge cmd-unknown" id="cmd-deps-state">UNKNOWN</span></h2>
+        <div id="cmd-deps"><div class="cmd-unknown">UNKNOWN &mdash; no dependency data yet.</div></div>
+      </section>
+      <section class="card s12">
+        <h2><span class="h2-label"><svg class="ds-icon" aria-hidden="true"><use href="#ds-system"/></svg>Diagnostics</span><span class="cmd-badge cmd-unknown" id="cmd-diag-state">UNKNOWN</span></h2>
+        <pre class="cmd-diag" id="cmd-diag">UNKNOWN &mdash; no diagnostics yet.</pre>
+        <div class="cmd-form">
+          <button class="mini-btn" id="cmd-copy-btn">Copy diagnostics</button>
+          <span class="cmd-note" id="cmd-copy-status" style="margin:0"></span>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <div class="modal-backdrop" id="detail-modal" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="detail-title">
       <div class="modal-head">
@@ -1512,6 +1764,7 @@ function showTab(name){
   $("tab-gatekeeper").hidden = name !== "gatekeeper";
   $("tab-reactor").hidden = name !== "reactor";
   $("tab-eye").hidden = name !== "eye";
+  $("tab-command").hidden = name !== "command";
   // eyeStarting covers a camera start still awaiting permission:
   // leaving the tab must cancel it, not just stop a live stream.
   if(name !== "eye" && (eyeStream || eyeStarting)) eyeStop();
@@ -1521,6 +1774,7 @@ function showTab(name){
   if(name === "security") securityOpen();
   if(name === "versions") versionsOpen();
   if(name === "gatekeeper") gatekeeperOpen();
+  if(name === "command") commandOpen();
   if(name === "reactor") reactorOpen();
 }
 
@@ -1932,7 +2186,7 @@ const DETAIL = {
     filters:[{id:"state", label:"State", options:() => ["Firing", "Pending"],
       test:(r, v) => v === "All" || r.state === v}],
     defaultSort:{key:"state", dir:1},
-    emptyText:"No alerts firing \u2014 all clear.",
+    emptyText:"No alerts to show \u2014 if the alerts check failed, the Overview reads UNKNOWN, not all-clear.",
   },
 };
 
@@ -2194,10 +2448,11 @@ async function tick(){
     { const jobs=Object.keys(byJob), up=jobs.filter(j=>byJob[j]).length;
       if(jobs.length) $("services").insertAdjacentHTML("beforeend","<div class='card-foot'><b>"+up+" / "+jobs.length+"</b> service groups up"+(up===jobs.length?" · all reporting":" · <b>"+(jobs.length-up)+"</b> down")+"</div>"); }
 
-    const al = d.alerts || [];
-    $("alerts").innerHTML = statsError
+    const al = Array.isArray(d.alerts) ? d.alerts : [];
+    const alertsUnknown = statsError || d.alerts_unknown || !Array.isArray(d.alerts);
+    $("alerts").innerHTML = alertsUnknown
       ? "<div class='alert-item'><b>UNKNOWN</b> &mdash; alert state unknown, not all-clear<br>" +
-        esc(statsError) + "</div><div class='clear-sub'>Prometheus/stats data is not current; " +
+        esc(statsError || d.alerts_error || "Prometheus alerts check failed") + "</div><div class='clear-sub'>Prometheus alert data is not current; " +
         "<b>0</b> alerts firing cannot be claimed.</div>"
       : al.length
       ? al.map(a => "<div class='alert-item' data-detail='alerts' data-key='" + esc(a.name) + "' title='Click for details'><b>" + esc(a.name) + "</b> &mdash; " + esc(a.state) +
@@ -2669,16 +2924,20 @@ function sevLabel(sv){
 }
 function renderSecurity(j){
   const am = j.alertmanager || {};
-  const firing = am.firing || [];
+  const firing = Array.isArray(am.firing) ? am.firing : [];
   const rules = am.rules || {};
-  $("security-alert-count").textContent = firing.length ? firing.length + " FIRING" : "ALL CLEAR";
-  setTabLabel("security-tab-btn",firing.length ? "Security (" + firing.length + ")" : "Security");
+  const amUnknown = !!(j.alerts_unknown || am.unknown || am.alerts_ok === false || am.rules_ok === false);
+  $("security-alert-count").textContent = firing.length ? firing.length + " FIRING" : (amUnknown ? "UNKNOWN" : "ALL CLEAR");
+  setTabLabel("security-tab-btn",firing.length ? "Security (" + firing.length + ")" : (amUnknown ? "Security (?)" : "Security"));
   let ah = "";
   ah += "<div class='kv'><span>Alertmanager</span><b>" + (am.running ? "running" : "not running") + (am.version ? " · v" + esc(am.version) : "") + "</b></div>";
   ah += "<div class='kv'><span>Prometheus rules</span><b>" + fmt(rules.total) + (rules.states ? " (" + Object.keys(rules.states).map(k => rules.states[k] + " " + k).join(", ") + ")" : "") + "</b></div>";
   ah += "<div class='kv'><span>Notifications</span><b>ntfy · deathstar-alerts</b></div>";
   if(firing.length){
     ah += firing.map(f => "<div class='flag warn'><div><span class='flag-level'>" + esc((f.severity || "warning").toUpperCase()) + "</span> &nbsp;<b>" + esc(f.name) + "</b> — " + esc(f.summary) + "</div><div class='flag-detail'>" + esc(f.state) + "</div></div>").join("");
+    if(amUnknown) ah += "<div class='kv'><span>alert state may be incomplete — a check failed</span><b>UNKNOWN</b></div>";
+  } else if(amUnknown) {
+    ah += "<div class='kv'><span>alert state unknown — Alertmanager/Prometheus check failed, not all-clear</span><b>UNKNOWN</b></div>";
   } else {
     ah += "<div class='kv'><span>no alerts firing right now</span><b>OK</b></div>";
   }
@@ -3405,12 +3664,13 @@ setInterval(gatekeeperTick, 5000);
 
 /* ---- Gatekeeper cleanup + command (POST /api/gatekeeper/action) ---- */
 let gkCleanupData = null, gkCleanupBusy = false, gkBusy = false, gkJobLoggedFor = null;
-function gkLog(id, ok, out){
+function gkLog(id, ok, out, stateLabel){
   const log = $(id);
   const time = new Date().toLocaleTimeString("en-US", {hour12:false});
   const line = document.createElement("div");
-  line.innerHTML = "<span class='" + (ok ? "ok" : "bad") + "'>[" + time + "] " +
-    (ok ? "OK" : "FAILED") + "</span>" + (out ? "\n" + esc(String(out)) : "");
+  const label = stateLabel || (ok ? "OK" : "FAILED");
+  line.innerHTML = "<span class='" + (label === "OK" ? "ok" : "bad") + "'>[" + time + "] " +
+    esc(label) + "</span>" + (out ? "\n" + esc(String(out)) : "");
   if(log.children.length === 0 || log.textContent.indexOf("No gatekeeper") === 0) log.innerHTML = "";
   log.prepend(line);
   while(log.children.length > 8) log.removeChild(log.lastChild);
@@ -3460,11 +3720,15 @@ async function runGkCleanup(category){
       gkLog("gk-cleanup-log", !!j.ok, "freed " + fmtBytes(j.freed_bytes) + "\n" +
         j.results.map(x => (x.ok ? "✓ " : "✗ ") + x.label + ": " + fmtBytes(x.freed_bytes) + " — " + x.message).join("\n"));
     }else{
-      gkLog("gk-cleanup-log", false, j.error || "gatekeeper cleanup failed");
+      gkLog("gk-cleanup-log", false, j.error || "gatekeeper cleanup failed",
+        (j.unknown || j.may_have_applied || j.timed_out ||
+        j.still_running || j.state === "running" ||
+        j.state === "unknown") ? "UNKNOWN" : null);
     }
     if(j.inventory) renderGkCleanup(j.inventory);
   }catch(e){
-    gkLog("gk-cleanup-log", false, "gatekeeper cleanup request failed: " + e.message);
+    gkLog("gk-cleanup-log", false, "gatekeeper cleanup outcome unknown: " + e.message +
+      "; it may still be running -- check gatekeeper before retrying", "UNKNOWN");
   }
   gkCleanupBusy = false;
   if(gkCleanupData) renderGkCleanup(gkCleanupData);
@@ -3480,9 +3744,13 @@ async function gkAction(action, label, confirmText){
     const r = await fetch("/api/gatekeeper/action", {method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify({action}), cache:"no-store"});
     const j = await r.json();
-    gkLog("gk-command-log", !!j.ok, j.message || j.error || label + " done");
+    gkLog("gk-command-log", !!j.ok, j.message || j.error || label + " done",
+      (j.unknown || j.may_have_applied || j.timed_out ||
+        j.still_running || j.state === "running" ||
+        j.state === "unknown") ? "UNKNOWN" : null);
   }catch(e){
-    gkLog("gk-command-log", false, label + " request failed: " + e.message);
+    gkLog("gk-command-log", false, label + " outcome unknown: " + e.message +
+      "; it may still be running -- check the Gatekeeper tab / job state before retrying", "UNKNOWN");
   }
   gkBusy = false;
   ["gk-update-all","gk-restart-unlock","gk-restart-api","gk-reboot"].forEach(id => { const b = $(id); if(b) b.disabled = false; });
@@ -3492,10 +3760,10 @@ function renderGkJob(job, sw){
   const box = $("gk-update-job");
   if(!box) return;
   const rebootBtn = "<button class='admin-btn danger' id='gk-job-reboot'>Reboot gatekeeper now<small>only when you say so &mdash; the update never reboots by itself</small></button>";
-  if(job && job.state === "running"){
+  if(job && (job.state === "running" || job.state === "starting")){
     $("gk-update-all").disabled = true;
-    $("gk-update-all").textContent = "UPDATE RUNNING…";
-    box.innerHTML = gkKv([["Update Everything", "running — " + (job.current_step || "starting")],
+    $("gk-update-all").textContent = job.state === "starting" ? "UPDATE STARTING…" : "UPDATE RUNNING…";
+    box.innerHTML = gkKv([["Update Everything", job.state + " — " + (job.current_step || "starting")],
       ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "—"]]);
     return;
   }
@@ -3507,7 +3775,10 @@ function renderGkJob(job, sw){
       ["Steps", steps || "—"],
       ["Updates still waiting", job.upgradable_after != null ? String(job.upgradable_after) : "unknown"],
       ["Services after", Object.keys(svc).map(k => k + ": " + svc[k]).join(" · ") || "—"]];
-    if(job.eeprom) rows.push(["Bootloader EEPROM", job.eeprom.update_available ? "update available (checked only, not staged)" : "up to date"]);
+    if(job.eeprom) rows.push(["Bootloader EEPROM",
+      job.eeprom.update_available === true ? "update available (checked only, not staged)" :
+      job.eeprom.update_available === false ? "up to date" :
+      "unknown" + (job.eeprom.error ? " — " + job.eeprom.error : "")]);
     rows.push(["Reboot required", job.reboot_required ? "YES" + ((job.reboot_pkgs || []).length ? " (" + job.reboot_pkgs.join(", ") + ")" : "") : "no"]);
     box.innerHTML = gkKv(rows) + (job.reboot_required ? rebootBtn : "");
     if(job.finished_at && gkJobLoggedFor !== job.finished_at){
@@ -3516,9 +3787,20 @@ function renderGkJob(job, sw){
         "Update Everything " + job.state + "; updates still waiting: " +
         (job.upgradable_after != null ? job.upgradable_after : "unknown") +
         "; reboot required: " + (job.reboot_required ? "YES — offered separately, not done" : "no") +
-        (job.eeprom && job.eeprom.update_available ? "; EEPROM update available (not staged)" : ""));
+        (job.eeprom && job.eeprom.update_available === true ? "; EEPROM update available (not staged)" :
+         job.eeprom && job.eeprom.update_available !== false ? "; EEPROM state unknown" : ""));
       loadGkCleanup();
     }
+  }else if(job && (job.state === "unknown" || job.stale || job.error)){
+    // A stale/corrupt job is visible, never silently absent. The
+    // helper refuses a retry while a unit is actually active; the
+    // button stays available only as a deliberate retry after the
+    // operator reads this unknown outcome.
+    box.innerHTML = gkKv([
+      ["Update Everything", "unknown — outcome not proven"],
+      ["Previous state", job.previous_state || job.state || "unknown"],
+      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "—"],
+      ["Detail", job.error || "update job state is unknown; check gatekeeper before retrying"]]);
   }else if(sw && sw.reboot_required){
     box.innerHTML = gkKv([["Reboot required", "YES"]]) + rebootBtn;
   }else{
@@ -3537,6 +3819,424 @@ $("gk-restart-unlock").addEventListener("click", () => gkAction("restart-unlock"
 $("gk-restart-api").addEventListener("click", () => gkAction("restart-api", "Restart gatekeeper API",
   "Restart the gatekeeper API (gatekeeper-api.service)?\n\nThis tab's gatekeeper data will pause for a few seconds. The unlock site is not touched."));
 $("gk-reboot").addEventListener("click", () => gkAction("reboot", "Reboot gatekeeper", GK_REBOOT_CONFIRM));
+
+
+/* ---- Command Center tab (GET /api/command; POST /api/gatekeeper/enroll) ----
+   Defensive by design: any missing field renders UNKNOWN, never an
+   all-clear, and a failed fetch renders UNKNOWN everywhere. Every
+   server value goes through esc() (kvRow escapes both sides) or
+   textContent. */
+let commandCache = null, commandLastFetch = 0, commandBusy = false, cmdEnrollBusy = false;
+function cmdObj(v){ return (v && typeof v === "object" && !Array.isArray(v)) ? v : {}; }
+function cmdArr(v){ return Array.isArray(v) ? v : null; }
+function cmdVal(v){ return (v === null || v === undefined || v === "") ? "UNKNOWN" : String(v); }
+function cmdNum(v){
+  if(v === null || v === undefined || v === "" || typeof v === "boolean") return "UNKNOWN";
+  const n = Number(v);
+  return isFinite(n) ? fmt(n) : "UNKNOWN";
+}
+function cmdBool(v, yes, no){
+  if(v === true) return yes || "yes";
+  if(v === false) return no || "no";
+  if(v === null || v === undefined || v === "") return "UNKNOWN";
+  return String(v);
+}
+function cmdWhen(v){
+  if(v === null || v === undefined || v === "") return "UNKNOWN";
+  if(typeof v === "number" && isFinite(v)) return dateStr(new Date(v < 1e12 ? v * 1000 : v).toISOString());
+  const d = new Date(v);
+  return isNaN(d) ? String(v) : dateStr(d.toISOString());
+}
+function cmdStateKind(state){
+  const s = String(state === null || state === undefined ? "" : state).toLowerCase();
+  if(["ok","good","green","healthy","up","current","ready","pass","passed","online","enabled","active","running","none","clear"].indexOf(s) >= 0) return "ok";
+  if(["warn","warning","yellow","amber","degraded","attention","pending","stale","partial","due"].indexOf(s) >= 0) return "warn";
+  if(["bad","error","red","down","failed","fail","critical","offline","disabled","inactive","blocked"].indexOf(s) >= 0) return "bad";
+  return "unknown";
+}
+function cmdBadge(id, state){
+  const el = $(id); if(!el) return;
+  el.textContent = (state === null || state === undefined || state === "") ? "UNKNOWN" : String(state).toUpperCase();
+  el.className = "cmd-badge cmd-" + cmdStateKind(state);
+}
+function cmdDot(id, state){
+  const el = $(id); if(!el) return;
+  const k = cmdStateKind(state);
+  el.className = "dot " + (k === "ok" ? "g" : k === "bad" ? "r" : k === "warn" ? "a" : "u");
+}
+function cmdItemParts(it){
+  if(it === null || it === undefined) return {main:"UNKNOWN", sub:"", state:null};
+  if(typeof it !== "object") return {main:String(it), sub:"", state:null};
+  const main = it.title || it.label || it.name || it.detail || it.message || it.state || "UNKNOWN";
+  let sub = "";
+  if(it.detail && it.detail !== main) sub = String(it.detail);
+  if(it.source) sub += (sub ? " · " : "") + String(it.source);
+  if(it.severity) sub = String(it.severity).toUpperCase() + (sub ? " · " + sub : "");
+  return {main:String(main), sub:sub, state:(it.state || it.severity || null)};
+}
+function cmdListHtml(items, emptyText){
+  const arr = cmdArr(items);
+  if(arr === null) return "<div class='cmd-unknown'>UNKNOWN — not reported.</div>";
+  if(!arr.length) return "<div class='cmd-note'>" + esc(emptyText) + "</div>";
+  return "<ul class='cmd-list'>" + arr.map(it => {
+    const p = cmdItemParts(it);
+    const k = cmdStateKind(p.state);
+    const dot = p.state ? "<span class='dot " + (k === "ok" ? "g" : k === "bad" ? "r" : k === "warn" ? "a" : "u") + "'></span>" : "";
+    return "<li>" + dot + esc(p.main) +
+      (p.sub ? "<span class='cmd-sub'>" + esc(p.sub) + "</span>" : "") + "</li>";
+  }).join("") + "</ul>";
+}
+function cmdScalarRows(obj){
+  return Object.keys(obj).map(k => {
+    const v = obj[k];
+    return kvRow(k, (v && typeof v === "object") ? JSON.stringify(v) : cmdVal(v));
+  }).join("");
+}
+function cmdDetailRow(label,value){return "<div class='cmd-detail'><span>"+esc(label)+"</span><b>"+esc(cmdVal(value))+"</b></div>";}
+function cmdFamilyLabel(fam){
+  if(fam.label) return String(fam.label);
+  const k = cmdStateKind(fam.state);
+  return k === "ok" ? "All good" : k === "warn" ? "Needs attention" :
+         k === "bad" ? "Something is wrong" : "Status unknown";
+}
+let commandRenderSig = "";
+function renderCommand(d, errMsg){
+  d = cmdObj(d);
+  const sigObj = Object.assign({}, d); delete sigObj.generated_at;
+  const sig = JSON.stringify(sigObj) + "|" + (errMsg || "");
+  if(sig === commandRenderSig){ if(d.generated_at) $("cmd-generated").textContent = "Report generated: " + cmdWhen(d.generated_at) + " · report ok: " + cmdBool(d.ok); return; }
+  commandRenderSig = sig;
+  const fam = cmdObj(d.family), exit = cmdObj(d.exit_node), unlock = cmdObj(d.unlock),
+        backup = cmdObj(d.backup), upd = cmdObj(d.updates), clients = cmdObj(d.clients),
+        sec = cmdObj(d.security), deps = cmdObj(d.dependencies), power = cmdObj(d.power),
+        diag = cmdObj(d.diagnostics);
+
+  /* Family Status + Overview strip (shared payload) */
+  const famLabel = cmdFamilyLabel(fam);
+  const famSummary = fam.summary ? String(fam.summary)
+    : "UNKNOWN — no family summary reported" + (errMsg ? " (" + errMsg + ")" : "") + ".";
+  cmdBadge("cmd-family-state", fam.state);
+  cmdDot("cmd-family-dot", fam.state);
+  $("cmd-family-label").textContent = famLabel;
+  $("cmd-family-summary").textContent = famSummary;
+  $("cmd-family-items").innerHTML = cmdListHtml(fam.items, "No family items reported.");
+  $("cmd-generated").textContent = "Report generated: " + cmdWhen(d.generated_at) +
+    " · report ok: " + cmdBool(d.ok) + (errMsg ? " · last fetch failed: " + errMsg : "");
+  cmdBadge("cmd-strip-state", fam.state);
+  cmdDot("cmd-strip-dot", fam.state);
+  $("cmd-strip-label").textContent = famLabel;
+  $("cmd-strip-summary").textContent = famSummary;
+
+  /* Exit Node */
+  cmdBadge("cmd-exit-state", exit.state);
+  const peers = cmdArr(exit.peers);
+  $("cmd-exit").innerHTML =
+    kvRow("Advertised as exit node", cmdBool(exit.advertised)) +
+    kvRow("Forwarding", cmdBool(exit.forwarding)) +
+    kvRow("Tailscale MTU", cmdNum(exit.mtu)) +
+    kvRow("Ethernet MTU", cmdNum(exit.eth_mtu)) +
+    cmdDetailRow("Detail", exit.detail) +
+    (peers === null ? "<div class='cmd-unknown'>Peers: UNKNOWN — not reported.</div>"
+     : !peers.length ? "<div class='cmd-note'>No peers reported.</div>"
+     : "<ul class='cmd-list'>" + peers.map(p0 => {
+         const p = cmdObj(p0);
+         const online = p.online === true ? "online" : p.online === false ? "offline" : "UNKNOWN";
+         const route = cmdVal(p.direct_or_relay);
+         const k = p.online === true ? "g" : p.online === false ? "r" : "u";
+         return "<li><span class='dot " + k + "'></span>" + esc(cmdVal(p.name)) +
+           "<span class='cmd-sub'>" + esc(online) + " · " + esc(route) + "</span></li>";
+       }).join("") + "</ul>");
+
+  /* Backup Proof */
+  cmdBadge("cmd-backup-state", backup.state);
+  let backupHtml = cmdDetailRow("Detail", backup.detail);
+  if(backup.last_known && typeof backup.last_known === "object" && !Array.isArray(backup.last_known)){
+    backupHtml += cmdScalarRows(backup.last_known);
+  }else{
+    backupHtml += kvRow("Last known", cmdVal(backup.last_known));
+  }
+  backupHtml += kvRow("Proof", cmdVal(backup.proof_state)) +
+    kvRow("Age (days)", cmdNum(backup.age_days)) +
+    kvRow("Next weekly due", cmdVal(backup.next_due));
+  $("cmd-backup").innerHTML = backupHtml;
+
+  /* Unlock Readiness + Enrolled Devices */
+  cmdBadge("cmd-unlock-state", unlock.state);
+  const enrolled = cmdObj(unlock.enrolled);
+  const svc = (unlock.unlock_service && typeof unlock.unlock_service === "object")
+    ? (unlock.unlock_service.state || unlock.unlock_service.status || unlock.unlock_service.detail || "UNKNOWN")
+    : cmdVal(unlock.unlock_service);
+  $("cmd-unlock").innerHTML =
+    kvRow("Gatekeeper API reachable", cmdBool(unlock.gatekeeper_api_ok)) +
+    kvRow("Unlock service", svc) +
+    kvRow("Enrolled devices", enrolled.ok === false ? "UNKNOWN — list unavailable" : cmdNum(enrolled.count)) +
+    kvRow("Pending test reboot", unlock.pending_test_reboot === true ? "YES — still to prove with Daniel present"
+          : unlock.pending_test_reboot === false ? "no" : "UNKNOWN") +
+    cmdDetailRow("Detail", unlock.detail);
+  const devices = cmdArr(enrolled.devices);
+  if(enrolled.ok === false || devices === null){
+    $("cmd-enrolled").innerHTML = "<tr><td colspan='4'>UNKNOWN — enrolled device list unavailable; nothing here can be assumed enrolled.</td></tr>";
+  }else if(!devices.length){
+    $("cmd-enrolled").innerHTML = "<tr><td colspan='4'>No enrolled devices reported — nobody could open the unlock page.</td></tr>";
+  }else{
+    $("cmd-enrolled").innerHTML = devices.map(d0 => {
+      const dev = cmdObj(d0);
+      const label = cmdVal(dev.label), ip = cmdVal(dev.ip);
+      const enabled = dev.enabled === true ? "yes" : dev.enabled === false ? "no" : "UNKNOWN";
+      let btns = "";
+      if(dev.enabled !== true)
+        btns += "<button class='mini-btn' data-cmd-enroll-action='enable' data-ip='" + esc(ip) + "' data-label='" + esc(label) + "'>Enable</button>";
+      if(dev.enabled !== false)
+        btns += "<button class='mini-btn' data-cmd-enroll-action='disable' data-ip='" + esc(ip) + "' data-label='" + esc(label) + "'>Disable</button>";
+      btns += "<button class='mini-btn' data-cmd-enroll-action='revoke' data-ip='" + esc(ip) + "' data-label='" + esc(label) + "'>Revoke</button>";
+      return "<tr><td>" + esc(label) + "</td><td>" + esc(ip) + "</td><td>" + esc(enabled) +
+             "</td><td><span class='cmd-actions'>" + btns + "</span></td></tr>";
+    }).join("");
+  }
+
+  /* Update Center */
+  cmdBadge("cmd-updates-state", upd.state);
+  const core = cmdObj(upd.core), gk = cmdObj(upd.gatekeeper), dk = cmdObj(upd.docker);
+  $("cmd-updates").innerHTML =
+    kvRow("deathstar.core packages waiting", cmdNum(core.upgradable)) +
+    kvRow("Of those, security", cmdNum(core.security)) +
+    kvRow("deathstar.core reboot required", cmdBool(core.reboot_required, "YES", "no")) +
+    kvRow("Gatekeeper packages waiting", cmdNum(gk.upgradable)) +
+    kvRow("Gatekeeper reboot required", cmdBool(gk.reboot_required, "YES", "no")) +
+    kvRow("Gatekeeper EEPROM update", cmdBool(gk.eeprom_update, "available", "none")) +
+    kvRow("Containers current", (dk.containers_current === null || dk.containers_current === undefined ||
+          dk.containers_total === null || dk.containers_total === undefined)
+          ? "UNKNOWN" : cmdNum(dk.containers_current) + " / " + cmdNum(dk.containers_total)) +
+    cmdListHtml(upd.items, "No update items reported.");
+
+  /* Network Clients */
+  cmdBadge("cmd-clients-state", clients.state);
+  const cdevs = cmdArr(clients.devices);
+  let clientsHtml =
+    kvRow("Total", cmdNum(clients.total)) +
+    kvRow("Up", cmdNum(clients.up)) +
+    kvRow("Down", cmdNum(clients.down)) +
+    kvRow("Unidentified", cmdNum(clients.unknown_count));
+  if(cdevs === null){
+    clientsHtml += "<div class='cmd-unknown'>Devices: UNKNOWN — not reported.</div>";
+  }else if(!cdevs.length){
+    clientsHtml += "<div class='cmd-note'>No devices reported.</div>";
+  }else{
+    clientsHtml += "<div class='cmd-scroll'><table class='cmd-table cmd-clients-table'><thead><tr><th>Device</th><th>State</th><th>Type</th><th>Make / model</th><th>Identified by</th></tr></thead><tbody>" +
+      cdevs.slice(0, 60).map(d0 => {
+        const dev = cmdObj(d0);
+        return "<tr><td>" + esc(cmdVal(dev.name)) + (dev.ignored ? " (ignored)" : "") + "</td><td>" + esc(cmdVal(dev.state)) +
+               "</td><td>" + esc(cmdVal(dev.type)) + "</td><td>" + esc(cmdVal(dev.make_model)) +
+               "</td><td>" + esc(cmdVal(dev.identity)) + "</td></tr>";
+      }).join("") + "</tbody></table></div>" +
+      (cdevs.length > 60 ? "<div class='cmd-note'>Showing 60 of " + esc(fmt(cdevs.length)) + " devices.</div>" : "");
+  }
+  $("cmd-clients").innerHTML = clientsHtml;
+
+  /* Security Queue */
+  cmdBadge("cmd-security-state", sec.state);
+  const totals = cmdObj(sec.totals);
+  const am = sec.alertmanager_alerts;
+  const amText = Array.isArray(am) ? fmt(am.length)
+    : (am && typeof am === "object") ? cmdNum(am.count !== undefined ? am.count : am.active)
+    : cmdNum(am);
+  const secQueue = cmdArr(sec.queue);
+  $("cmd-security").innerHTML =
+    kvRow("Critical", cmdNum(totals.critical)) +
+    kvRow("High", cmdNum(totals.high)) +
+    kvRow("Known exploited (KEV)", cmdNum(totals.kev)) +
+    kvRow("Alertmanager alerts", amText) +
+    "<div class='cmd-note'>" + esc(sec.fixable_meaning || "Fixable means a patched package version is known; upstream may not have published a patched image yet.") + "</div>" +
+    (secQueue === null ? "<div class='cmd-unknown'>UNKNOWN — security queue not reported.</div>"
+     : !secQueue.length ? "<div class='cmd-note'>Security queue is empty as reported.</div>"
+     : "<ul class='cmd-list'>" + secQueue.slice(0,30).map(it0 => {
+         const it = cmdObj(it0);
+         return "<li>" + esc(cmdVal(it.title)) +
+           "<span class='cmd-sub'>" + esc(cmdVal(it.severity).toUpperCase()) +
+           (it.image ? " · " + esc(it.image) : "") + "</span>" +
+           (it.detail ? "<span class='cmd-sub'>" + esc(it.detail) + "</span>" : "") +
+           "<span class='cmd-sub'><b>How to fix:</b> " + esc(cmdVal(it.action)) + " — " + esc(cmdVal(it.action_detail)) + "</span></li>";
+       }).join("") + "</ul>");
+
+  /* Dependency Map */
+  cmdBadge("cmd-deps-state", deps.state);
+  const failed = deps.systemd_failed;
+  const failedText = Array.isArray(failed)
+    ? (failed.length ? failed.map(x => String(x)).join(", ") : "none reported")
+    : cmdNum(failed);
+  const prom = deps.prometheus_targets_up;
+  const promText = (prom && typeof prom === "object" && !Array.isArray(prom))
+    ? ((prom.up === null || prom.up === undefined || prom.total === null || prom.total === undefined)
+       ? "UNKNOWN" : cmdNum(prom.up) + " / " + cmdNum(prom.total))
+    : cmdVal(prom);
+  const containers = cmdArr(deps.containers);
+  const depMap = cmdArr(deps.map);
+  let depsHtml =
+    kvRow("Failed systemd units", failedText) +
+    kvRow("Prometheus targets up", promText);
+  if(containers === null){
+    depsHtml += "<div class='cmd-unknown'>Containers: UNKNOWN — not reported.</div>";
+  }else if(!containers.length){
+    depsHtml += "<div class='cmd-note'>No containers reported.</div>";
+  }else{
+    depsHtml += "<ul class='cmd-list'>" + containers.slice(0, 50).map(c0 => {
+      const c = cmdObj(c0);
+      const k = cmdStateKind(c.health || c.state);
+      return "<li><span class='dot " + (k === "ok" ? "g" : k === "bad" ? "r" : k === "warn" ? "a" : "u") + "'></span>" +
+        esc(cmdVal(c.name)) + "<span class='cmd-sub'>" + esc(cmdVal(c.state)) +
+        " · health " + esc(cmdVal(c.health)) + "</span></li>";
+    }).join("") + "</ul>";
+  }
+  if(depMap === null){
+    depsHtml += "<div class='cmd-unknown'>Dependency map: UNKNOWN — not reported.</div>";
+  }else if(!depMap.length){
+    depsHtml += "<div class='cmd-note'>No dependency links reported.</div>";
+  }else{
+    depsHtml += "<div class='cmd-note'>Links</div><ul class='cmd-list'>" + depMap.map(m0 => {
+      const m = cmdObj(m0);
+      const k = cmdStateKind(m.state);
+      return "<li><span class='dot " + (k === "ok" ? "g" : k === "bad" ? "r" : k === "warn" ? "a" : "u") + "'></span>" +
+        esc(cmdVal(m.from)) + " → " + esc(cmdVal(m.to)) +
+        "<span class='cmd-sub'>" + esc(cmdVal(m.label)) + " · " + esc(cmdVal(m.state)) + "</span></li>";
+    }).join("") + "</ul>";
+  }
+  $("cmd-deps").innerHTML = depsHtml;
+
+  /* Power & Thermal (thermal known; UPS unknown stays unknown) */
+  cmdBadge("cmd-power-state", power.state);
+  const ups = cmdObj(power.ups);
+  $("cmd-power").innerHTML =
+    kvRow("Thermal", cmdVal(power.thermal_state)) +
+    kvRow("UPS", ups.state ? String(ups.state) : "UNKNOWN — no UPS data reported") +
+    cmdDetailRow("UPS detail", ups.detail) +
+    kvRow("CPU temperature", (power.cpu_temp_c === null || power.cpu_temp_c === undefined ||
+          !isFinite(Number(power.cpu_temp_c))) ? "UNKNOWN" : fmt1(Number(power.cpu_temp_c)) + "°C") +
+    kvRow("Throttled now", cmdBool(power.throttled_now, "YES", "no")) +
+    kvRow("Busy-loop watchdog", cmdVal(cmdObj(power.orphan_watchdog).state)) +
+    cmdDetailRow("Watchdog detail", cmdObj(power.orphan_watchdog).detail) +
+    "<div class='cmd-note'>Throttle history</div>" +
+    cmdListHtml(power.throttled_history, "No throttle history reported.");
+
+  /* Diagnostics */
+  cmdBadge("cmd-diag-state", diag.state || null);
+  $("cmd-diag").textContent = diag.text ? String(diag.text)
+    : "UNKNOWN — no diagnostics reported" + (errMsg ? " (" + errMsg + ")" : "") + ".";
+}
+async function fetchCommand(){
+  if(commandBusy) return;
+  commandBusy = true;
+  try{
+    const r = await fetch("/api/command", {cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    if(!j || typeof j !== "object" || Array.isArray(j)) throw new Error("bad report shape");
+    commandCache = j;
+    commandLastFetch = Date.now();
+    renderCommand(j, null);
+  }catch(e){
+    commandLastFetch = Date.now();
+    renderCommand(null, e && e.message ? e.message : "fetch failed");
+  }
+  commandBusy = false;
+}
+function commandOpen(){ fetchCommand(); }
+function commandTick(){
+  const cmdEl = $("tab-command"), ovEl = $("tab-overview");
+  if(cmdEl && !cmdEl.hidden){ fetchCommand(); return; }
+  if(ovEl && !ovEl.hidden && Date.now() - commandLastFetch >= 30000) fetchCommand();
+}
+setInterval(commandTick, 15000);
+setTimeout(commandTick, 0);
+
+function cmdEnrollLog(ok, out, stateLabel){
+  const log = $("cmd-enroll-log");
+  const time = new Date().toLocaleTimeString("en-US", {hour12:false});
+  const line = document.createElement("div");
+  const label = stateLabel || (ok ? "OK" : "FAILED");
+  line.innerHTML = "<span class='" + (label === "OK" ? "ok" : "bad") + "'>[" + time + "] " +
+    esc(label) + "</span>" + (out ? "\n" + esc(String(out)) : "");
+  if(log.children.length === 0 || log.textContent.indexOf("No enrollment") === 0) log.innerHTML = "";
+  log.prepend(line);
+  while(log.children.length > 8) log.removeChild(log.lastChild);
+}
+async function cmdEnrollAction(action, ip, label){
+  if(cmdEnrollBusy) return;
+  const verbs = {enroll:"Enroll", revoke:"Revoke", disable:"Disable", enable:"Enable"};
+  const extra = action === "revoke" ? "\n\nIt will no longer be allowed to open the unlock page."
+    : action === "disable" ? "\n\nIt stays listed but cannot open the unlock page until re-enabled."
+    : action === "enable" ? "\n\nIt will be allowed to open the unlock page again."
+    : "\n\nIt will be allowed to open the gatekeeper unlock page.";
+  if(!confirm((verbs[action] || action) + " " + label + " (" + ip + ")?" + extra)) return;
+  cmdEnrollBusy = true;
+  const btn = $("cmd-enroll-btn"); if(btn) btn.disabled = true;
+  cmdEnrollLog(true, "running " + action + " for " + label + " (" + ip + ") …");
+  try{
+    const r = await fetch("/api/gatekeeper/enroll", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:action, ip:ip, label:label}), cache:"no-store"});
+    let j = null;
+    try{ j = await r.json(); }catch(e){ j = null; }
+    // B-043: OK only on proven success JSON; unknown/may-have-
+    // applied/timed-out/still-running and missing/non-JSON bodies
+    // log UNKNOWN, never OK or FAILED (B-033/B-038 rule).
+    const ok = r.ok && !!j && j.ok === true;
+    const unknown = !j || j.unknown || j.may_have_applied ||
+      j.timed_out || j.still_running || j.state === "running" ||
+      j.state === "unknown";
+    cmdEnrollLog(ok, (j && (j.message || j.error)) ||
+      (ok ? action + " done for " + label + " (" + ip + ")"
+          : unknown ? action + " outcome unknown for " + label +
+              " (" + ip + ") — HTTP " + r.status +
+              "; check the enrolled list before retrying"
+          : action + " failed for " + label + " (" + ip + ") — HTTP " + r.status),
+      (!ok && unknown) ? "UNKNOWN" : null);
+    if(ok && action === "enroll"){ $("cmd-enroll-ip").value = ""; $("cmd-enroll-label").value = ""; }
+  }catch(e){
+    cmdEnrollLog(false, action + " outcome unknown: " +
+      (e && e.message ? e.message : "network error") +
+      "; it may have applied -- check the enrolled list before retrying",
+      "UNKNOWN");
+  }
+  cmdEnrollBusy = false;
+  if(btn) btn.disabled = false;
+  fetchCommand();
+}
+$("cmd-enroll-btn").addEventListener("click", () => {
+  const ip = $("cmd-enroll-ip").value.trim(), label = $("cmd-enroll-label").value.trim();
+  if(!ip || !label){ cmdEnrollLog(false, "enter both an IP and a label first"); return; }
+  cmdEnrollAction("enroll", ip, label);
+});
+$("cmd-enrolled").addEventListener("click", ev => {
+  const b = ev.target.closest ? ev.target.closest("button[data-cmd-enroll-action]") : null;
+  if(!b) return;
+  cmdEnrollAction(b.dataset.cmdEnrollAction, b.dataset.ip || "", b.dataset.label || "");
+});
+$("cmd-copy-btn").addEventListener("click", async () => {
+  const text = $("cmd-diag").textContent;
+  const status = $("cmd-copy-status");
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text);
+    }else{
+      throw new Error("clipboard API unavailable");
+    }
+    status.textContent = "Copied.";
+  }catch(e){
+    try{
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const done = document.execCommand("copy");
+      document.body.removeChild(ta);
+      status.textContent = done ? "Copied." : "Copy failed — select the text manually.";
+    }catch(e2){
+      status.textContent = "Copy failed — select the text manually.";
+    }
+  }
+});
+if(location.hash === "#command") showTab("command");
 
 if(location.hash==="#gatekeeper") showTab("gatekeeper");
 

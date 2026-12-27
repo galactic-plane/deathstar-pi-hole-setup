@@ -134,15 +134,40 @@ KNOWN = {
         source="Docker Hub fing/fing-agent:latest (proprietary; OCI version "
                "label 22.04 is the Ubuntu base, not the Fing version)",
         exposure="host network (LAN device discovery)"),
-    "miguelndecarvalho/speedtest-exporter": dict(
-        kind="digest-pinned",
-        source="Docker Hub miguelndecarvalho/speedtest-exporter, digest-pinned "
-               "in compose; image built 2023-06, Alpine 3.15 (EOL 2023-11)",
+    "fing-agent-patched": dict(
+        kind="local-build",
+        source="local derivative (2026-12-26): FROM fing/fing-agent "
+               "v1.2.0 pinned sha256:5b9844651285ab58e5d2885a2ba87f2183"
+               "b0abb95e2c5cdd7f30a60743d8eef3 + apt-get update/upgrade "
+               "(Ubuntu 22.04 packages) + rm "
+               "/usr/local/FingAgent/bin/ndt7-client (M-Lab speed test "
+               "only; discovery unaffected). Rebuild when the "
+               "fing/fing-agent:latest reference drifts or apt fixes "
+               "land; apt upgrade is date-dependent, tag carries the "
+               "build date. Rollback: "
+               "fing-agent-rollback:20261226-prepatch. Residual risk "
+               "outside the SBOM: bundled OpenSSL 1.0.2l "
+               "(libssl/libcrypto.so.1.0.0 in FingAgent/lib, loaded "
+               "via LD_LIBRARY_PATH) is EOL and unscanned -- 0 "
+               "fixable does not mean clean",
+        exposure="host network (LAN device discovery), NET_ADMIN, "
+                 "local API 49090, UPnP 44444, SSDP/mDNS"),
+    "fing-agent-rollback": dict(
+        kind="local-rollback",
+        source="rollback copy of the pre-derivative Fing image "
+               "(layers identical to fing/fing-agent:latest on disk), "
+               "kept on the Pi only; not a registry repository",
+        exposure="not run; rollback only"),
+    "deathstar/speedtest-exporter": dict(
+        kind="local-build",
+        source="local build: ~/internet-monitoring/speedtest-exporter/Dockerfile "
+               "(tzockt v2.1.2 code on python:3.13-alpine, Alpine 3.25.1)",
         exposure="back-tier only, expose 9798, no published port"),
-    "instrumentisto/nmap": dict(
-        kind="cron-ephemeral",
-        source="Docker Hub instrumentisto/nmap:latest, run by "
-               "~/netscan/nightly-scan.sh (cron 03:00, --rm, host network)",
+    "deathstar/nmap": dict(
+        kind="local-build",
+        source="local build: ~/netscan/nmap/Dockerfile (nmap 7.993 source, "
+               "errno patch, Alpine 3.25.1), run by ~/netscan/nightly-scan.sh "
+               "(cron 03:00, --rm, host network)",
         exposure="ephemeral nightly, host network, SYN scan of LAN"),
     "debian": dict(
         kind="base-image",
@@ -212,10 +237,16 @@ def inventory():
         tags = im.get("RepoTags") or []
         digests = im.get("RepoDigests") or []
         # Rollback: another on-disk image of the same repo, preferring
-        # an explicit *-rollback* tag.
+        # an explicit *-rollback* tag. The Fing derivative's rollback
+        # lives under its own repo (fing-agent-rollback), so that
+        # pairing is named explicitly.
+        rollback_repos = {repo}
+        if repo == "fing-agent-patched":
+            rollback_repos.add("fing-agent-rollback")
         rollbacks = [t for other in images.values() if other["Id"] != image_id
                      for t in (other.get("RepoTags") or [])
-                     if split_ref(t)[0] == repo and "rollback" in t]
+                     if split_ref(t)[0] in rollback_repos
+                     and "rollback" in t]
         e = {
             "key": key, "name": container or ref, "container": container,
             "ref": ref, "repo": repo, "tag": tag, "pinned_digest": pinned,
@@ -227,7 +258,8 @@ def inventory():
                 "org.opencontainers.image.source") or ("Docker Hub " + repo),
             "version_label": labels.get("org.opencontainers.image.version"),
             "labels": {k: v for k, v in labels.items()
-                       if k.startswith(("com.deathstar.", "org.opencontainers.image."))},
+                       if k.startswith(("com.deathstar.", "local.",
+                                        "org.opencontainers.image."))},
             "base": labels.get("org.opencontainers.image.base.name"),
             "base_digest": labels.get("org.opencontainers.image.base.digest"),
             "created": im.get("Created"), "age_days": age_days,
@@ -318,17 +350,49 @@ def check_upstream(entries, prev):
         old = prev_by_key.get(e["key"]) or {}
         old_up = old.get("upstream") or {}
         try:
-            if "rollback" in tag:
+            if "rollback" in tag or "rollback" in repo:
+                # Fing's rollback lives under its own repo
+                # (fing-agent-rollback:20261226-prepatch), so the
+                # tag alone does not carry the word.
                 e["upstream"] = {"state": "local-rollback",
-                                 "detail": "rollback tag kept on the Pi; not a registry tag",
+                                 "detail": "rollback image kept on the Pi; not a registry tag",
                                  "checked_at": time.time()}
             elif repo == "ntopng-arm64":
                 e["upstream"] = ntop_upstream(e, old_up)
             elif repo == "fing/fing-agent":
                 e["upstream"] = fing_upstream(e, entries)
-            elif e["kind"] == "local-build" and not e["repo_digests"]:
-                e["upstream"] = {"state": "local",
-                                 "detail": "built on the Pi; no registry upstream"}
+            elif repo == "fing-agent-patched" and not (
+                    str((e.get("labels") or {}).get(
+                        "local.candidate") or "").startswith(
+                            "fing-apt-patched")
+                    and (e.get("labels") or {}).get("local.base")):
+                # Derivative identity is the repo name PLUS its
+                # local.* build labels (B-037, same check as
+                # versions_tab's FingAgent row). Without them an
+                # unlabelled image is unknown, never assumed local
+                # just because the repo name is in KNOWN (B-039).
+                e["upstream"] = {
+                    "state": "unknown",
+                    "detail": "fing-agent-patched image without the "
+                              "local.candidate/local.base build labels; "
+                              "derivative identity unknown, not assumed "
+                              "a known local build",
+                    "checked_at": time.time()}
+            elif e["kind"] == "local-build" and (
+                    not e["repo_digests"] or all(
+                        "@" in d and d.split("@", 1)[1] == e.get("image_id")
+                        for d in e["repo_digests"])):
+                # Containerd image store synthesizes RepoDigests for a
+                # local build with the image ID itself as the digest;
+                # that is not a registry manifest digest. A pulled
+                # image carries a distinct manifest digest and still
+                # goes through the registry check below.
+                e["upstream"] = {
+                    "state": "local",
+                    "detail": "known local build; no registry upstream "
+                              "to pull -- rebuild from its pinned source "
+                              "when its inputs change",
+                    "checked_at": time.time()}
             else:
                 digest, pushed = hub_digest(repo, tag)
                 local = None
