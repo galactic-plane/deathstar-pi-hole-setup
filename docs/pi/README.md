@@ -737,8 +737,10 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - Updates: an unreadable Pi EEPROM check does not stop green; after a failed Versions refresh the old cache is used until it is 48 h old.
 - A cleanup size read that times out logs FAILED, and a partly unknown cleanup total is not marked.
 - Cleanup can report success when a deletion step fails (journal, APT, caches), and the Docker size may leave out build cache. If Docker inspect fails, the Suricata logs are rotated as if it were stopped.
-- The Security tab's CVE cards refresh when the Versions data is loaded, not on the tab's own 5 s poll.
+- The Security tab's CVE cards refresh when the Versions data is loaded, not on the tab's own 5 s poll, and are empty while there is no versions cache (the Command tab reads unknown).
 - A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
+- A `docker inspect` that answers for only some containers is accepted, so the others drop out until the next refresh.
+- A `POST /api/cleanup` whose `category` is not a string closes the connection instead of answering.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 - Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
 
