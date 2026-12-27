@@ -1185,6 +1185,22 @@ t_lacks "and no warning about the process" "${OUT}" "no Python process"
 rm -rf "${DS_AUDIT_ROOT}/proc"
 
 #===============================================================================
+t_section "the Bridge: check_bridge runs the tab checks"
+#===============================================================================
+(
+    bridge_reset
+    for name in cleanup gatekeeper command; do
+        eval "check_bridge_${name}() { echo ran-${name}; }"
+    done
+    check_orphan_watchdog() { echo ran-watchdog; }
+    run check_bridge
+    printf '%s\n' "${OUT}" >"${T_TMP}/tab-checks"
+)
+for name in cleanup gatekeeper command watchdog; do
+    t_has "check_bridge runs the ${name} check" "$(<"${T_TMP}/tab-checks")" "ran-${name}"
+done
+
+#===============================================================================
 t_section "the Bridge: its port in a UFW port list"
 #===============================================================================
 bridge_reset

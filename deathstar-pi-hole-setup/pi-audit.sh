@@ -2257,6 +2257,8 @@ check_bridge() {
         fi
     fi
 
+    check_bridge_cleanup
+
     check_bridge_gatekeeper
     check_bridge_command
     check_orphan_watchdog
