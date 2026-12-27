@@ -8,7 +8,8 @@
 #              files. Suricata keeps recent archives, numbered or date-named, and
 #              rotates without the netscan script (compressing only after a
 #              proven reopen, keeping any log it cannot compress), /tmp keeps
-#              live socket folders, Pi-hole keeps its query history, the Bridge's
+#              an item with anything live, recent, unreadable or mounted inside
+#              it, Pi-hole keeps its query history, the Bridge's
 #              version and scan reports stay, and the sizes shown count only
 #              what Clean removes.
 #
@@ -44,12 +45,16 @@ cp "${T_ROOT}/bridge/cleanup.py" "${T_TMP}/bridge/cleanup.py"
 HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 python3 - "${T_TMP}/bridge" >"${T_TMP}/results" <<'PY'
 import datetime
 import gzip
+import io
 import os
 import pathlib
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import time
+import types
 
 here = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(here))
@@ -385,7 +390,8 @@ nested = socket.socket(socket.AF_UNIX)
 nested.bind("nested.sock")
 os.chdir(here.parent)
 for name in ("deep", "private", "plain"):
-    os.utime(tmp / name, (1, 1))
+    for p in (tmp / name, *(tmp / name).rglob("*")):
+        os.utime(p, (1, 1))
 real_iterdir = real_path.iterdir
 
 
@@ -400,6 +406,96 @@ check("a socket at any depth or an unreadable folder keeps the /tmp item; a plai
       "|".join(sorted(p.name for p in cleanup._tmp_items())), "plain|stale-dir|stale-file")
 real_path.iterdir = real_iterdir
 nested.close()
+
+# A folder's own mtime does not move when a file already in it is written, so every entry below
+# a /tmp item counts, when it is listed and again just before it is removed
+tmp = here.parent / "scratch-tmp-below"
+outside = here.parent / "scratch-outside"
+cleanup.Path = lambda p: tmp if str(p) == "/tmp" else real_path(p)
+for rel in ("rewritten/sub", "edge/sub", "older/sub", "mounted/a mount", "otherdev/sub",
+            "linked", "later-recent/sub", "later-live"):
+    (tmp / rel).mkdir(parents=True)
+for rel in ("rewritten", "edge", "older", "later-recent"):
+    (tmp / rel / "sub/file").write_text("x")
+outside.mkdir()
+(outside / "fresh").write_text("keep")
+(tmp / "linked/to-recent").symlink_to(outside)
+(tmp / "top-link").symlink_to(outside)
+for p in tmp.rglob("*"):
+    os.utime(p, (1, 1), follow_symlinks=False)
+now = int(time.time())
+os.utime(tmp / "edge/sub/file", (now - 6 * 3600,) * 2)
+os.utime(tmp / "older/sub/file", (now - 6 * 3600 - 1,) * 2)
+(tmp / "rewritten/sub/file").write_text("written moments ago")
+(tmp / "recent-top").write_text("x")
+real_time, real_lstat, real_items = time.time, real_path.lstat, cleanup._tmp_items
+time.time = lambda: now
+
+
+def mounts_open(path, *args, **kwargs):
+    if path == "/proc/self/mounts":
+        return io.StringIO("bind %s ext4 rw 0 0\n" % str(tmp / "mounted/a mount").replace(" ", "\\040"))
+    return open(path, *args, **kwargs)
+
+
+def lstat(self):
+    st = real_lstat(self)
+    if self != tmp / "otherdev/sub":
+        return st
+    return types.SimpleNamespace(st_mode=st.st_mode, st_dev=st.st_dev + 1, st_mtime=st.st_mtime)
+
+
+cleanup.open = mounts_open
+real_path.lstat = lstat
+listed = {p.name for p in cleanup._tmp_items()}
+for name, why, goes in (
+        ("rewritten", "an old folder with a file written moments ago is kept", False),
+        ("edge", "a file modified exactly at the 6 hour cutoff keeps its folder", False),
+        ("older", "a tree that is all older than the cutoff goes", True),
+        ("mounted", "a mount inside keeps the item", False),
+        ("otherdev", "another device inside keeps the item", False),
+        ("linked", "a symlink inside is not followed", True),
+        ("top-link", "an old symlink to a recent folder goes", True),
+        ("recent-top", "a recent top-level file is kept", False)):
+    check(why, name in listed, goes)
+
+live = socket.socket(socket.AF_UNIX)
+
+
+def items_then_change():
+    found = real_items()
+    (tmp / "later-recent/sub/file").write_text("written after the list was made")
+    os.chdir(tmp / "later-live")
+    live.bind("late.sock")
+    os.chdir(here.parent)
+    os.utime(tmp / "later-live/late.sock", (1, 1))
+    os.utime(tmp / "later-live", (1, 1))
+    return found
+
+
+def remove(cmd, timeout=180):
+    target = real_path(cmd[-1])
+    if cmd[:5] != ["sudo", "-n", "rm", "-rf", "--"] or target.parent != tmp:
+        return False, "unexpected command"
+    if target.is_symlink() or not target.is_dir():
+        target.unlink()
+    else:
+        shutil.rmtree(target)
+    return True, ""
+
+
+cleanup._tmp_items = items_then_change
+cleanup._run = remove
+check("the temp clean succeeds", result("tmp")["ok"], True)
+check("a folder that became recent after the list was made is kept", (tmp / "later-recent").exists(), True)
+check("a folder that became live after the list was made is kept", (tmp / "later-live").exists(), True)
+check("the temp clean removes only what is old all the way down",
+      "|".join(sorted(p.name for p in tmp.iterdir())),
+      "edge|later-live|later-recent|mounted|otherdev|recent-top|rewritten")
+check("a symlink's target is untouched", (outside / "fresh").read_text(), "keep")
+live.close()
+time.time, real_path.lstat, cleanup._tmp_items = real_time, real_lstat, real_items
+del cleanup.open
 cleanup.Path = real_path
 
 phlog = pathlib.Path(sys.argv[1]).parent / "pihole"

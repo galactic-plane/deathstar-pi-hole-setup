@@ -606,7 +606,7 @@ The Overview card clears the categories below, each after confirmation (or **CLE
 | `journal` | Vacuum to 50 MB, delete rotated `/var/log` archives | yes |
 | `pihole_logs` | Empties log files; **query history kept** | no |
 | `apt_cache` | Package cache | yes |
-| `tmp` | `/tmp` items over 6 h. Kept: ssh, tmux, and anything holding a socket at any depth or that cannot be read through | yes |
+| `tmp` | `/tmp` items with everything inside over 6 h old. Kept whole: ssh, tmux and system folders, and any item holding, at any depth, a socket, something changed in the last 6 h, something unreadable, or a mount or other device. Symlinks are not followed; each item is checked again just before removal | yes |
 | `user_cache` | `~/.cache` | no |
 | `bridge_backups` | `.bak-*` except the newest per file | no |
 | `bridge_cache` | Bridge logs, temp audio, `__pycache__` (scan and version reports kept) | no |
@@ -741,7 +741,7 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
 - A `docker inspect` that answers for only some containers is accepted, so the others drop out until the next refresh.
 - A `POST /api/cleanup` whose `category` is not a string closes the connection instead of answering.
-- Cleanup judges a `/tmp` folder by its own age, so one with recently written files inside is deleted; it follows a `~/.cache` that is a symlink and clears the target.
+- Cleanup follows a `~/.cache` that is a symlink and clears the target.
 - Watchdog: earlier busy checks still count after a gap in its runs.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 - Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
@@ -789,7 +789,7 @@ Ten wrong tokens in a minute from one source get 429. An action still running af
 
 | Action (`category`) | Does |
 |---------------------|------|
-| `clean` (`apt_cache`, `journal`, `tmp`, `user_cache`, `autoremove`, `all`) | Package cache; vacuum journal to 50 MB and delete rotated `/var/log` archives; `/tmp` and `/var/tmp` over 6 h (sockets, private dirs kept); `~/.cache`; `apt autoremove` (no purge); `all` is CLEAN EVERYTHING |
+| `clean` (`apt_cache`, `journal`, `tmp`, `user_cache`, `autoremove`, `all`) | Package cache; vacuum journal to 50 MB and delete rotated `/var/log` archives; `/tmp` and `/var/tmp` over 6 h (same keep rule as the Bridge's [`tmp`](#cleanup)); `~/.cache`; `apt autoremove` (no purge); `all` is CLEAN EVERYTHING |
 | `restart-unlock`, `restart-api`, `reboot` | Restart the page (checks 8443) or the API; reboot |
 | `update-everything` | `apt-get update`, `full-upgrade` (`--force-confold`), `autoremove`, service check, `rpi-eeprom-update` **check only**. **Never reboots**; reports `reboot_required`, and the tab offers Reboot only on a click |
 

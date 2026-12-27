@@ -617,49 +617,91 @@ TMP_KEEP_PREFIXES = ("systemd-private-", ".X11-unix", ".ICE-unix", ".XIM-unix",
                      ".font-unix", "snap-private", "ssh-", "tmux-", ".ssh")
 
 
-def _tmp_is_live_socket_dir(p):
-    """True means keep: any socket at any depth, or contents that
-    cannot be fully inspected. Cleanup runs sudo rm -rf, so an
-    other-user/unreadable /tmp directory is unknown, never proof
-    that it contains no live socket/session state."""
-    import stat as _stat
+def _mountpoints():
+    mounts = set()
     try:
-        mode = p.lstat().st_mode
+        with open("/proc/self/mounts") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mounts.add(re.sub(r"\\([0-7]{3})",
+                                      lambda m: chr(int(m.group(1), 8)),
+                                      parts[1]))
     except OSError:
-        return True
-    if _stat.S_ISSOCK(mode):
-        return True
-    if p.is_symlink() or not _stat.S_ISDIR(mode):
-        return False
+        pass
+    return mounts
+
+
+def _tmp_keep_reason(p, cutoff, base_dev, mounts=None):
+    """Why a /tmp entry must be kept, or None if it may be removed.
+
+    Walks the whole tree (never following symlinks): a live socket at
+    ANY depth, any entry modified at/after the cutoff (a directory's
+    own mtime does not move when a file inside it is written), a
+    nested mount/st_dev crossing, or an unreadable entry all keep the
+    whole top-level item. Cleanup runs sudo rm -rf, so unknown or
+    recently used contents are never proof an item is stale.
+    """
+    import stat as _stat
+    if mounts is None:
+        mounts = _mountpoints()
+    try:
+        st = p.lstat()
+    except OSError:
+        return "unreadable"
+    if _stat.S_ISSOCK(st.st_mode):
+        return "live socket"
+    if cutoff is not None and st.st_mtime >= cutoff:
+        return "recently modified"
+    if not _stat.S_ISDIR(st.st_mode):
+        return None  # old file/symlink/fifo: unlink itself only
+    if st.st_dev != base_dev or str(p) in mounts:
+        return "mountpoint"
     stack = [p]
     while stack:
         cur = stack.pop()
         try:
             children = list(cur.iterdir())
         except OSError:
-            return True
+            return "unreadable"
         for child in children:
             try:
-                child_mode = child.lstat().st_mode
+                cst = child.lstat()
             except OSError:
-                return True
-            if _stat.S_ISSOCK(child_mode):
-                return True
-            if _stat.S_ISDIR(child_mode) and not child.is_symlink():
+                return "unreadable"
+            if _stat.S_ISSOCK(cst.st_mode):
+                return "live socket"
+            if cutoff is not None and cst.st_mtime >= cutoff:
+                return "recently modified"
+            if _stat.S_ISDIR(cst.st_mode):
+                if cst.st_dev != base_dev or str(child) in mounts:
+                    return "mountpoint"
                 stack.append(child)
-    return False
+    return None
+
+
+def _tmp_is_live_socket_dir(p):
+    try:
+        return _tmp_keep_reason(p, None, p.lstat().st_dev) == "live socket"
+    except OSError:
+        return True
+
 
 def _tmp_items():
     items = []
     cutoff = time.time() - 6 * 3600
-    for p in Path("/tmp").iterdir():
-        if p.name.startswith(TMP_KEEP_PREFIXES) or _tmp_is_live_socket_dir(p):
+    base = Path("/tmp")
+    mounts = _mountpoints()
+    try:
+        base_dev = base.lstat().st_dev
+        entries = list(base.iterdir())
+    except OSError:
+        return items
+    for p in entries:
+        if p.name.startswith(TMP_KEEP_PREFIXES):
             continue
-        try:
-            if p.lstat().st_mtime < cutoff:
-                items.append(p)
-        except OSError:
-            pass
+        if _tmp_keep_reason(p, cutoff, base_dev, mounts) is None:
+            items.append(p)
     return items
 
 
@@ -673,9 +715,16 @@ def _tmp_clean():
     removed = 0
     freed = 0
     failed = 0
+    cutoff = time.time() - 6 * 3600
+    mounts = _mountpoints()
+    try:
+        base_dev = Path("/tmp").lstat().st_dev
+    except OSError:
+        return False, "temp cleanup could not inspect /tmp", 0
     for p in items:
+        # Re-check at delete time: it may have become live/recent.
         if p.parent != Path("/tmp") or p.name.startswith(TMP_KEEP_PREFIXES) \
-                or _tmp_is_live_socket_dir(p):
+                or _tmp_keep_reason(p, cutoff, base_dev, mounts) is not None:
             continue
         size = _size(p)
         ok, _out = _run(["sudo", "-n", "rm", "-rf", "--", str(p)], timeout=120)
