@@ -107,16 +107,23 @@ u.CONFIRM_POLLS, u.CONFIRM_INTERVAL = 1, 0  # one quick poll after an inconclusi
 # The stand-in for ssh: records its arguments, environment and a hash of what is typed into it, asks for
 # the passphrase as cryptroot-unlock does and answers what $FAKE_ANSWER says; $FAKE_NOPROMPT is printed
 # and ssh exits before asking for anything. $FAKE_REPROMPT asks again after the answer and waits, as an
-# interactive cryptroot-unlock does after a rejection
+# interactive cryptroot-unlock does after a rejection. $FAKE_ECHO writes the typed line back in one piece:
+# left to the terminal it can arrive split, and only a whole echo is scrubbed
 calls = here / "ssh-calls.jsonl"
 fake = here / "bin" / "ssh"
 fake.write_text("""#!%s
-import hashlib, json, os, sys, time
+import hashlib, json, os, sys, termios, time
 early = os.environ.get("FAKE_NOPROMPT")
 if not early or os.environ.get("FAKE_EARLY_ONCE") and "initramfs-node" not in " ".join(sys.argv):
     early = None
+    if os.environ.get("FAKE_ECHO"):
+        mode = termios.tcgetattr(0)
+        mode[3] &= ~termios.ECHO
+        termios.tcsetattr(0, termios.TCSANOW, mode)
     print(%r, end="", flush=True)
 typed = "" if early else sys.stdin.readline().rstrip("\\n")
+if os.environ.get("FAKE_ECHO"):
+    print(typed, flush=True)
 with open(%r, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ),
                          "typed": hashlib.sha256(typed.encode()).hexdigest()}) + "\\n")
@@ -544,8 +551,17 @@ attempt("a later unreachable route does not hide a host-key or unknown result",
         lambda: [verdict(early=HOST_KEY, hosts=("initramfs-node",), initramfs=two)[2],
                  verdict("something odd", hosts=("initramfs-node",), initramfs=two)[2]],
         [["host-key"], ["unknown"]])
-attempt("a passphrase echoed by the terminal cannot decide the verdict",
-        lambda: (u._attempts.clear(), net(*WAITING), unlock("bad password " + CANARY))[2][0], 200)
+def echoed():
+    u._attempts.clear()
+    net(*WAITING)
+    os.environ["FAKE_ECHO"] = "1"
+    try:
+        return unlock("bad password " + CANARY)[0]
+    finally:
+        del os.environ["FAKE_ECHO"]
+
+
+attempt("a passphrase echoed by the terminal cannot decide the verdict", echoed, 200)
 
 
 def text_plain():

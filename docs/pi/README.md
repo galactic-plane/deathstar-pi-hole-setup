@@ -837,7 +837,7 @@ Never commit `token`, `local_config.json`, `enrolled.db` or its backups, certifi
 
 The page and API were built and run on the live appliance. **The end-to-end proof, a deliberate reboot of the Death Star Pi unlocked from this page, is still pending.** The 2026-12-26 attempt failed (no terminal for `cryptroot-unlock`); the fix is on the appliance and unit-tested here, and SSH by hand is the proven way. The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
 
-Minor, accepted for now: with two silently unreachable routes the status probes can push an attempt past the page's 180 s (it then reports not verified up).
+Minor, accepted for now: with two silently unreachable routes the status probes can push an attempt past the page's 180 s (it then reports not verified up). Only a whole echo of the passphrase is removed from the SSH output, so if the far end echoed it in pieces, a passphrase containing a verdict phrase (such as `bad password`) could be misread; `cryptroot-unlock` reads with echo off.
 
 ---
 
