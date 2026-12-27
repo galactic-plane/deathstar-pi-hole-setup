@@ -8,13 +8,13 @@ How to operate the Death Star Pi (scripts, services, security stack) and the gat
 
 **Tested status** (more in the [main README](../../README.md#tested-status)):
 
-- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded `pi-audit.sh` run there (2026-12-24) reported 74 passed, 15 warnings, 0 failed.
+- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-25, the Pi's [own copy](#notes)) reported 74 passed, 15 warnings, 0 failed.
 - **Merged is not deployed.** Changes after the 2026-12-23 deploy are not on the Pi. They go there only after the stormtrooper replica passes a full-script test.
 - `setup.sh` from blank media has not been rehearsed end to end.
 - The encrypted root has booted and been unlocked for real, but no run of the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi is recorded; its boot-file restore has only run against fakes.
 - `bridge/` and `gatekeeper/` were imported byte for byte from the live devices, where they were built and run. Nothing was deployed from this repository, and tests use stand-ins.
 - The gatekeeper's "Update Everything" was run live once (an EEPROM update was reported available: check only, not staged; no reboot needed). Its "CLEAN EVERYTHING" has **not** been run live.
-- **The deliberate unlock test reboot (the unlock page unlocking the core after a reboot) is still pending.**
+- **The deliberate unlock test reboot (the unlock page unlocking the core after a reboot) is still pending**; the 2026-12-26 attempt failed and was [fixed](#tested-status-and-known-gaps).
 
 ## Script Overview
 
@@ -145,7 +145,9 @@ It needs `bash`, `curl` and Docker, and uses `dig`, `ss`, `openssl`, `python3`, 
 | Alertmanager | Healthy on `127.0.0.1:9093`, active alerts, Prometheus sends to it |
 | ntfy | Healthy at its published address; warns if on all interfaces or none |
 | Fing agent | Container state (missing fails only if the API key file exists), API on 49090, key file permissions, device counts |
-| Death Star Bridge | HTTPS 8443 answers; one process, started by full path; certificate expiry (warns under 30 days, fails expired); HTTP 8080 answers locally, 403 for the UI on the LAN, 200 or 404 for the announcement; login redirect; passkey enrolled, enrollment closed, store readable; CA key mode 600; Cleanup and Gatekeeper tab files complete; a UFW allow/limit rule opens TCP 8443 |
+| Death Star Bridge | HTTPS 8443 answers; one process, started by full path; certificate expiry (warns under 30 days, fails expired); HTTP 8080 answers locally, 403 for the UI on the LAN, 200 or 404 for the announcement; login redirect; passkey enrolled, enrollment closed, store readable; CA key mode 600; Cleanup, Gatekeeper and [Command](#command-tab) tab files complete (`/api/command` itself is not requested); a UFW allow/limit rule opens TCP 8443 |
+| [Orphan watchdog](#orphan-busy-loop-watchdog) | Present beside the Command tab; crontab line; state at most 15 minutes old and no busy-loop candidates. Missing, unreadable or future state is **unknown** |
+| Unlock allowlist | Only where `~/unlock` is (run on the appliance; `DS_AUDIT_UNLOCK_DIR`): `enrolled.db` mode 600, version and schema, device counts. Never addresses or labels |
 
 **Optional parts** (also in `--security`). Absent ones are one `[INFO]` line and count for nothing:
 
@@ -192,11 +194,11 @@ It needs `bash`, `curl` and Docker, and uses `dig`, `ss`, `openssl`, `python3`, 
 ### Notes
 
 - A fresh install warns that Pi-hole does not use Unbound yet; see [Switching Pi-hole to Unbound](#switching-pi-hole-to-unbound).
-- **Two audit copies exist.** The live Pi also runs its own `~/pi-audit.sh` from cron. Nothing syncs them: `push_to_pi.sh` never touches it and `status.sh` never calls it.
+- **Two audit copies exist.** The live Pi also runs its own `~/pi-audit.sh` from cron. Nothing syncs them: `push_to_pi.sh` never touches it and `status.sh` never calls it. The repository's copy is ahead (Command tab, watchdog, unlock allowlist, Cleanup, Gatekeeper tab, unscanned and orphaned scan rows are checked only here), so their results can differ; the Pi's copy is not imported.
 - **Expected-offline devices:** `TAILNET_EXPECTED_OFFLINE` in the script (default `stormtrooper`), or `DS_AUDIT_TAILNET_IGNORE=name,name` for one run (empty shows all). Offline `tag:initramfs` is expected on an encrypted root.
 - **The exit-node failure is the live Pi's expectation.** If you declined it at setup, run the printed `sudo tailscale set --advertise-exit-node` and approve it, or ignore that line.
 - Thresholds are variables at the top of the script (`FTL_CLOSED_WARN`, `FTL_CLOSED_FAIL`, `RESTART_WARN`, `GRAVITY_MAX_DAYS`, `SURICATA_RULES_MAX_DAYS`, `NETSCAN_MAX_AGE_DAYS`, `IMAGE_SCAN_MAX_AGE_HOURS`, `PROM_FIRST_SCRAPE_GRACE`, `CERT_WARN_DAYS`). `DS_AUDIT_*` overrides paths and ports, mainly for tests.
-- **Secrets:** the Fing key is sent on stdin, never printed. The Bridge's CA key is only checked for its mode; its tokens, sessions and `local_config.json` are never read. No key, fingerprint or UUID from the encryption checks is printed. The audit never calls the gatekeeper or Cleanup.
+- **Secrets:** the Fing key is sent on stdin, never printed. The Bridge's CA key is only checked for its mode; its tokens, sessions and `local_config.json` are never read. No key, fingerprint or UUID from the encryption checks is printed. The audit never calls the gatekeeper, Cleanup or the Command tab.
 
 ---
 
@@ -227,7 +229,7 @@ Both methods first apply the hardening that asks nothing: journal, X11 off, Mode
 3. The [monitoring stack](#how-the-monitoring-stack-is-updated).
 4. Optional Shelly, Starlink and AirGradient folders: `pull`, `up -d --no-deps`, check. **Not pinned**; a failure only warns.
 5. Unused images removed, but never the replaced Unbound image, any `mvance/unbound-rpi` image or any `rollback` tag.
-6. The Fing image is pulled after the cleanup (so it survives). The container is never touched; you are told to recreate it.
+6. The Fing image is pulled after the cleanup (so it survives). The container is never touched; you are told to recreate it, or for the [local patched derivative](#fing-agent) to rebuild it when the base moved.
 7. PADD reinstalled (pinned, SHA-256 checked).
 
 **Option 2, Ansible playbook:** only for internet-pi's own layout; **refused** for hand-built security services ([playbook guard](#the-playbook-guard)). It runs `git pull` in internet-pi, moves an old Unbound declared in the override first, sets the override aside, runs the playbook (failure restores it and exits 1), then re-applies hardening and migration. Gravity, monitoring and Fing follow as in option 1; no Docker cleanup.
@@ -410,7 +412,25 @@ Prometheus sends internet-pi's alerts to Alertmanager (the `alerting:` block and
 
 ### Fing Agent
 
-A container `FingAgent` (`fing/fing-agent:latest`) started by hand outside Compose; local read-only API on 49090. This repo holds no `docker run` for it: `update.sh` pulls a newer image and you recreate it; `remove.sh` leaves it. Its API key is in `~/network-dashboard/fing_api_key` (600), never stored here. Setup keeps its UFW rules (44444 tcp/udp) but never creates them.
+A container `FingAgent` started by hand outside Compose; local read-only API on 49090. Its API key is in `~/network-dashboard/fing_api_key` (600), never stored here. Setup keeps its UFW rules (44444 tcp/udp) but never creates them; `remove.sh` leaves it.
+
+A stock install runs `fing/fing-agent:latest`: `update.sh` pulls a newer image and you recreate the container.
+
+**The production Pi runs a local patched derivative** (adopted 2026-12-26), from [`stack/internet-monitoring/fing/Dockerfile.fing-agent-patched`](../../deathstar-pi-hole-setup/stack/internet-monitoring/fing/Dockerfile.fing-agent-patched): `fing/fing-agent` v1.2.0 pinned at `sha256:5b9844651285ab58e5d2885a2ba87f2183b0abb95e2c5cdd7f30a60743d8eef3`, `apt-get upgrade`, and `ndt7-client` removed. Its SBOM-covered packages scanned 0 fixable, 0 KEV.
+
+- **Fing is not "fixed":** the bundled OpenSSL 1.0.2l (`libssl`/`libcrypto.so.1.0.0` in `FingAgent/lib`) is end-of-life and outside the SBOM scan.
+- **Lost:** the on-demand M-Lab ndt7 internet speed test. Discovery, the API, UPnP, mDNS and cloud attach still work.
+- **Told apart** by its `local.base` and `local.candidate` labels; a `fing-agent-patched` image without them reads unknown, never local.
+- **Rebuild** when `fing/fing-agent:latest` moves off that digest (`update.sh` says so) or Ubuntu has security fixes: update the `FROM` digest if the base moved, then on the Pi (`apt-get upgrade` depends on the date, so the tag carries it):
+  ```bash
+  cd ~/Repo/deathstar-pi-hole-setup/stack/internet-monitoring/fing
+  day=$(date +%Y%m%d)
+  docker build --no-cache -t fing-agent-patched:candidate-$day-ndt7removed \
+      --label local.candidate=fing-apt-patched-ndt7removed-$day -f Dockerfile.fing-agent-patched .
+  ```
+- **Recreate** `FingAgent` from the new tag with the same options: that name, host network, `NET_ADMIN`, the data volume `fing-data-volume` (back it up first; it holds the agent's identity). This repository records no full `docker run`; read the rest from the running container with `docker inspect`, whose output includes secrets.
+- **Roll back** by recreating it from `fing-agent-rollback:20261226-prepatch`, kept on the Pi.
+- **Never** recreate it from `latest`: that drops the patches. Never commit its volume, identity or API key.
 
 ### Safe to Re-run
 
@@ -528,7 +548,7 @@ Off by default: it is a remote-access path through Raspberry Pi's cloud. Opting 
 - asks about Tailscale SSH (default yes), advertising the home subnet (default yes) and exit node (default no); routes enable forwarding in `/etc/sysctl.d/99-tailscale.conf`;
 - runs `tailscale up` (or `set`), enables auto-update, and allows `tailscale0` and `41641/udp` in an active UFW.
 
-Then, in the admin console: disable key expiry, approve routes and exit node, add the Pi as nameserver with **Override DNS servers**, add your search domain, and for an exit node allow `autogroup:internet`. No auth key is asked for or stored; `remove.sh` leaves Tailscale alone.
+Then, in the admin console: disable key expiry, approve routes and exit node, add your search domain, and for an exit node allow `autogroup:internet`. To filter tailnet devices with Pi-hole too, add the Pi as nameserver with **Override DNS servers**: those devices then need the Pi for DNS, and cannot resolve names while it is off or locked. That is your choice (the production tailnet's setting is not recorded here). No auth key is asked for or stored; `remove.sh` leaves Tailscale alone.
 
 ---
 
@@ -559,15 +579,15 @@ These run on the live Pi. **No script here installs or configures them**; `setup
 
 ### The Death Star Bridge source (`bridge/`)
 
-A Python web app in `~/network-dashboard`: **HTTPS 8443** behind a passkey (private CA; the key stays on the Pi); **HTTP 8080** serves the LAN only the Cast announcement (403 otherwise). **Localhost skips login**, so anything on the Pi can call every API, including Cleanup and gatekeeper actions; a backdoor token file also grants API access. The first passkey can be enrolled only while none is stored; an unreadable store keeps enrollment closed. Started from the crontab (`@reboot` and every 5 minutes) by full path. TLS handshakes are per connection (10 s limit).
+A Python web app in `~/network-dashboard`: **HTTPS 8443** behind a passkey (private CA; the key stays on the Pi); **HTTP 8080** serves the LAN only the Cast announcement (403 otherwise). **Localhost skips login**, so anything on the Pi can call every API, including Cleanup, enrollment and gatekeeper actions; a backdoor token file also grants API access. The first passkey can be enrolled only while none is stored; an unreadable store keeps enrollment closed. Started from the crontab (`@reboot` and every 5 minutes) by full path. TLS handshakes are per connection (10 s limit), with 64 connections (32 per address) and a capped number of sign-in challenges. It never follows a redirect with the gatekeeper token.
 
-Tabs: Overview (DNS health, vitals including **Throttled now** (live bits, soft temperature limit included; needs `sudo -n`), [Cleanup](#cleanup)), Fing devices, Cast (silent until you use a control), Traffic, Security, Versions, [Gatekeeper](#the-gatekeeper-appliance-gatekeeper), Reactor Core, The Eye; plus fixed admin actions (restarts, gravity, blocking, reboot). The **Reboot** button needs a sudo rule only you can add. The **Flush Pi-hole logs** button runs `pihole -f`, which **deletes the last 24 hours of queries** (it says so).
+Tabs: Overview (DNS health, vitals including **Throttled now** (live bits, soft temperature limit included; needs `sudo -n`), [Cleanup](#cleanup)), [Command](#command-tab), Fing devices, Cast (silent until you use a control), Traffic, Security, Versions, [Gatekeeper](#the-gatekeeper-appliance-gatekeeper), Reactor Core, The Eye; plus fixed admin actions (restarts, gravity, blocking, reboot). The **Reboot** button needs a sudo rule only you can add. The **Flush Pi-hole logs** button runs `pihole -f`, which **deletes the last 24 hours of queries** (it says so).
 
-**Unproven reads unknown, never all-clear:** Overview alerts before the first refresh or on a stats error; a failed Versions refresh in Reactor `/security` and `/versions`; a failed apt check (never "0 waiting"); a registry 404 for a pulled image ("local build" only with no or a foreign RepoDigest); and a cached Versions row when the manifest shows another or no image.
+**Unproven reads unknown, never all-clear:** Overview alerts before the first refresh, on a stats error or when Prometheus alerts cannot be read; a failed Versions refresh in Reactor `/security` and `/versions`; a failed apt check (never "0 waiting"); a failed image inspect; a registry 404 for a pulled image ("local build" only with no or a foreign RepoDigest); and a cached Versions row when the manifest shows another or no image.
 
 Files are listed in [bridge/README.md](../../bridge/README.md). The source keeps the live user `r2-d2` in its paths; other names will not resolve. `cast-volume.sh <0-100> [mute|unmute]` sets a speaker's volume (for cron).
 
-**Deploying (owner only, a reviewed copy; `push_to_pi.sh` skips `bridge/`).** Fix on the Pi first and re-import byte for byte.
+**Deploying (owner only, a reviewed copy; `push_to_pi.sh` skips `bridge/`).** Fix on the Pi first and re-import byte for byte. `orphan_watchdog.py` also needs its [crontab line](#orphan-busy-loop-watchdog).
 
 1. `cp -p ~/network-dashboard/<file> ~/network-dashboard/<file>.bak-$(date +%Y%m%d)`
 2. Copy file by file (never mirror the folder: it holds secrets and state not in git), keep scripts executable, compare `sha256sum`, leave `local_config.json`.
@@ -604,8 +624,44 @@ Network values stay on the Pi in `~/network-dashboard/local_config.json` (600), 
 | `dns_check_server`, `lan_ip_fallback` | Test resolver; announcement address |
 | `office_cast_uuid` | Device for `cast-volume.sh` |
 | `gatekeeper_url`, `gatekeeper_token` | [Gatekeeper API](#the-status-api) (`http://<address>:8787`) |
+| `known_devices` | `{"mac", "name", "type", "ignored"}` entries naming devices on the Command tab |
 
 Restart the Bridge after changes (the Gatekeeper tab rereads it on every pull). Without the file the LAN flags find nothing.
+
+#### Command tab
+
+The second tab (`GET /api/command`, cached about 30 s). **Family Status** takes the worst card: red over yellow or unknown over green, and nothing unproven reads green.
+
+| Card | Says |
+|------|------|
+| Exit node | Tailscale advertises it, forwarding and health |
+| Unlock | Gatekeeper services and the enrolled devices, with Enroll, Enable, Disable and Revoke (LAN or tailnet addresses; each asks first). Yellow at best until the test reboot. A stale or unreachable gatekeeper is down, its list unknown |
+| Backup | Green only from a `backup_proof.json` marker (`{"ok": true, "last_success": "YYYY-MM-DD"}`, at most 8 days old, else yellow). A date in `backup_record.json` (`{"last_known": "YYYY-MM-DD"}`) reads yellow, recorded but not live. Neither, a future date or an unreadable file: unknown. Both files stay on the Pi |
+| Updates | Green only when the Pi, the gatekeeper and the containers are proven current; known local builds are counted apart |
+| Clients | Fing devices, named from `known_devices` or make and model; no IP or MAC is sent |
+| Security | Totals only from a complete scan at most 48 h old. KEV is red. The queue lists KEV first, then firing alerts, then the rest, each with a How to fix. "Fixable" means a patched package exists, not that upstream has published a patched image |
+| Dependencies | Containers (matched by whole name: `pihole-exporter` is not Pi-hole), systemd, Prometheus targets and the links between them |
+| Power | Thermal apart from the UPS (none monitored, so yellow at best); red when throttling now or at 85 °C; the [watchdog](#orphan-busy-loop-watchdog) |
+| Diagnostics | Copyable text without addresses or tokens |
+
+Enrollment and gatekeeper actions log **OK** only on proof and **UNKNOWN** (check before retrying) on a timeout or an unclear answer.
+
+#### Orphan busy-loop watchdog
+
+Added after two days of orphaned busy loops heated the Pi unnoticed. `orphan_watchdog.py` runs from cron:
+
+```text
+*/5 * * * * /usr/bin/python3 /home/<user>/network-dashboard/orphan_watchdog.py >>/home/<user>/network-dashboard/orphan-watchdog.log 2>&1
+```
+
+- **Candidate:** at least 70% of one core, at least 20 minutes old and not an always-on service; acted on after 3 checks in a row (about 15 minutes).
+- **Capture first:** process list, `docker stats`, temperature and process detail go to `orphan-captures/` (mode 700, files 600), then an `OrphanBusyLoop` alert goes to Alertmanager.
+- **Kills only** its user's headless browser that is orphaned (parent 1) and 30 minutes old, or 2 hours old. Everything else is only alerted.
+- **Termination:** the snapshot is only a hint. The tree is found again in `/proc`, frozen with `SIGSTOP` and rescanned until nothing new appears, then sent `SIGTERM`; survivors are frozen again and killed. Every signal follows a check of PID and start time. An unreadable or reused PID is never signalled and counts as a failure (the candidate is kept). `OrphanBusyLoopCleaned` is sent only when the whole tree is proven dead.
+- **State:** `orphan_watchdog_state.json` feeds the Command tab; missing or over 15 minutes old reads unknown. `--no-cleanup` runs it without killing.
+- **Prometheus rules** (installed by hand; the file replaces internet-pi's whole `alert.rules`, and a playbook run may replace it back): `PiCpuSustainedHigh` (total CPU over 22% for 30 minutes, about one of four cores) and `PiTempWarmSustained` (over 65 °C for 30 minutes). Back up `~/internet-monitoring/prometheus/alert.rules`, copy [`stack/internet-monitoring/prometheus/alert.rules`](../../deathstar-pi-hole-setup/stack/internet-monitoring/prometheus/alert.rules) over it, then `cd ~/internet-monitoring && docker compose kill -s HUP prometheus`.
+- **Capture before rebooting** or killing: a reboot destroys the evidence.
+- **Headless browser or screenshot jobs on the Pi** run under `timeout`, with a throwaway profile, and are checked to have exited. The watchdog is a backstop, not permission to leak.
 
 ### Image CVE monitoring
 
@@ -639,6 +695,10 @@ Then `./update.sh` adds these (when tools, stack and Bridge folder exist and no 
 
 A run of `image_monitor.py daily` rescans and clears stale unknowns.
 
+#### Known local builds
+
+The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2 on a current Python) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image, and `update.sh` leaves a custom one alone. The monitor and Versions read these two and the [Fing derivative](#fing-agent) as **local** (no registry to compare; rebuild when their inputs change), and a `fing-agent-rollback` image as a local rollback. Another image with a registry digest is checked as usual, and a deleted or private repository reads unknown.
+
 ### Local AI
 
 Optional, set up by hand.
@@ -670,10 +730,12 @@ Optional, set up by hand.
 
 ### Bridge Known Gaps
 
-Fix on the live Pi first, then re-import.
+Minor, accepted for now; fix on the live Pi first, then re-import.
 
-- G7: if only Prometheus `/alerts` fails, the Overview still reads ALL CLEAR.
-- G8: only an image's first RepoDigest is compared; a pulled image with two can read "local build".
+- Watchdog: a command such as `grep firefox -headless` counts as a headless browser; Firefox content processes are only alerted; a future-dated state reads fresh on the Power card (the audit warns).
+- Power: an unreadable CPU temperature with a working throttle check reads thermal green.
+- Updates: an unreadable Pi EEPROM check does not stop green; after a failed Versions refresh the old cache is used until it is 48 h old.
+- A cleanup size read that times out logs FAILED, and a partly unknown cleanup total is not marked.
 
 ---
 
@@ -687,14 +749,15 @@ A second Pi 5 (4 GB), **not the Death Star Pi**, built by hand. It serves the [u
 
 `https://unlock.empire:8443/` (a Pi-hole name for `gatekeeper.gate`; certificate signed by the Bridge CA). When the core, and so house DNS, is down, use the hosts entries on the PC and stormtrooper, or the appliance's LAN or tailnet address.
 
-- **Who:** only enrolled addresses (owner's PC, phone, stormtrooper; DHCP-reserved; LAN or tailnet) and loopback; others get 403. 5 attempts per 10 minutes per device, one unlock at a time, refused unless the core is waiting.
+- **Who:** only devices enabled in `~/unlock/enrolled.db` (the owner's PC, phone and stormtrooper; DHCP-reserved; LAN or tailnet) and loopback; others get 403. A missing, unreadable or wrong-schema database refuses every device but loopback. 5 attempts per 10 minutes per device, one unlock at a time, refused unless the core is waiting.
+- **Enrollment:** `python3 ~/unlock/enroll.py list | enroll <ip> <label> | disable <ip> | enable <ip> | revoke <ip>`, or the Command tab. Every change is preceded by a mode-600 `enrolled.db.bak-*` copy. `enroll.py` never creates the database ([setting one up](#setting-one-up-by-hand)); the `allowed_ips` key in `local_config.json` is no longer read. It accepts public addresses, which the Bridge refuses.
 - **State:** UP, WAITING or DOWN. Tailnet nodes are authoritative; on the shared LAN address the SSH banner decides (dropbear = waiting, OpenSSH/Tailscale = up, unknown = waiting).
-- **Unlock:** SSH with the appliance's own key and a pinned host key, running `cryptroot-unlock`.
+- **Unlock:** SSH with the appliance's own key and a pinned host key, running `cryptroot-unlock` with a forced terminal (`ssh -tt`). **Without the terminal `cryptroot-unlock` waits for ever**, which is why the first test reboot failed. The passphrase is sent at its prompt, the answer is judged as soon as it appears, and a route gets 60 s plus confirmation checks; a second route is not offered it once the core is up.
 - **Outcomes:** unlocked; host-key (neither accepted nor rejected: check the pinned key); rejected; unknown (**check status before retrying**); unreachable. Only explicit success text or a verified "up" counts.
-- **Passphrase:** typed each time (paste allowed; autofill and password managers off), cleared on submit and hide, no browser storage. In server memory only; body, passphrase and SSH output are zeroed `bytearray`s, but **Python's JSON parser makes a short-lived `str` copy that cannot be zeroed**. The POST must be `application/json`. Never logged, stored, or put in arguments, environment or files. The journal records only addresses (refused, failed TLS) and attempt outcomes.
+- **Passphrase:** typed each time (paste allowed; autofill and password managers off), cleared on submit and hide, no browser storage. In server memory only, in zeroed `bytearray`s; the body is parsed without ever making a `str` of it. The POST must be `application/json`. Never logged, stored, or put in arguments, environment or files. The journal records addresses (refused, failed TLS) and each route's outcome, whether it was sent and how long it took.
 - **Headers:** `no-store`, CSP, `X-Frame-Options: DENY`, no referrer. Three.js is served locally.
-- **Server limits:** per-connection TLS handshake (10 s), 30 s socket timeout, 32 connections.
-- **Warp:** submitting, or finding the core already up (about 2.5 s), starts a warp, which goes to `https://bridge.empire:8443/` only on a verified-up core. Losing "up" cancels the redirect (an accepted unlock keeps warping and rechecks).
+- **Server limits:** per-connection TLS handshake (10 s), 30 s socket timeout, 32 connections, 6 per device (12 from the appliance itself).
+- **Warp:** submitting, or finding the core already up (about 2.5 s), starts a warp, which goes to `https://bridge.empire:8443/` only on a verified-up core. Losing "up", or a status older than 7 s, cancels the redirect (an accepted unlock keeps warping and rechecks); after 180 s it gives up and says so.
 
 **Core side:** the appliance's key is an extra line in the Pi's Dropbear `authorized_keys`, added by hand before rebuilding the initramfs.
 
@@ -711,6 +774,9 @@ The SD card is **not encrypted** so the appliance boots unattended. It holds no 
 | `GET /api/v1/status` (`/health`) | Vitals, Tailscale, software, services, pending updates, maintenance job. Never runs `apt update`; firewall state is the configured one (`ufw.conf` and unit), unknown if unproven; a failed apt check is unknown |
 | `GET /api/v1/cleanup` | Cleanup inventory |
 | `POST /api/v1/actions` | `{"action": ..., "category": ..., "dry_run": true}`: only the names below; every action has a dry run |
+| `GET`/`POST /api/v1/enrolled` | The [enrolled devices](#the-unlock-page); `POST {"action": "enroll"\|"disable"\|"enable"\|"revoke", "ip": ..., "label": ...}` |
+
+Ten wrong tokens in a minute from one source get 429. An action still running after the timeout answers 202 (never "failed"), a busy lock 409, a failure 502.
 
 | Action (`category`) | Does |
 |---------------------|------|
@@ -718,9 +784,11 @@ The SD card is **not encrypted** so the appliance boots unattended. It holds no 
 | `restart-unlock`, `restart-api`, `reboot` | Restart the page (checks 8443) or the API; reboot |
 | `update-everything` | `apt-get update`, `full-upgrade` (`--force-confold`), `autoremove`, service check, `rpi-eeprom-update` **check only**. **Never reboots**; reports `reboot_required`, and the tab offers Reboot only on a click |
 
-No Docker category (there is no Docker). **Always preserved:** all of `~/unlock`, API code, token and backups, SSH and host keys, Tailscale state, apt lists, existing conffiles.
+No Docker category (there is no Docker). Cleanup follows no symlink and crosses no mount. **Always preserved:** all of `~/unlock`, API code, token and backups, SSH and host keys, Tailscale state, apt lists, existing conffiles.
 
-**Three allowlist layers:** the Bridge module (`bridge/gatekeeper_tab.py`, `POST /api/gatekeeper/action`, `GET /api/gatekeeper/cleanup`, behind the Bridge's login), the API, and a root-owned helper with exact-command sudoers (21 `NOPASSWD` lines, no wildcards; each runs `systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-<arg> /usr/local/sbin/gatekeeper-maintenance <arg>`). The token stays on the Bridge, never in the browser. One changing action runs at a time (`/run/gatekeeper-maintenance.lock`). Job: `/var/lib/gatekeeper-maintenance/job.json`; logs: `/var/log/gatekeeper-maintenance/update-*.log` (newest 10).
+An update stops if `apt-get update` fails to fetch, and then counts nothing as waiting; a failed EEPROM check reads unknown, and a job whose unit died reads unknown, not running.
+
+**Three allowlist layers:** the Bridge module (`bridge/gatekeeper_tab.py`, `POST /api/gatekeeper/action`, `GET /api/gatekeeper/cleanup`, `POST /api/gatekeeper/enroll`, behind the Bridge's login), the API, and a root-owned helper with exact-command sudoers (21 `NOPASSWD` lines, no wildcards; each runs `systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-<arg> /usr/local/sbin/gatekeeper-maintenance <arg>`). The token stays on the Bridge, never in the browser. One changing action runs at a time (`/run/gatekeeper-maintenance.lock`). Job: `/var/lib/gatekeeper-maintenance/job.json`; logs: `/var/log/gatekeeper-maintenance/update-*.log` (newest 10).
 
 **Bridge tab:** vitals with uptime, system, network, updates, job progress, cleanup and commands; refreshes every 5 s; every button asks first and is disabled while busy. It reads **NOT CONFIGURED** (no or placeholder URL/token), **OFFLINE** or **STALE**.
 
@@ -728,7 +796,7 @@ No Docker category (there is no Docker). **Always preserved:** all of `~/unlock`
 
 Use the user `gate-keeper`: units, helper and sudoers hard-code it and `/home/gate-keeper`. From `gatekeeper/`:
 
-1. API: put `gatekeeper_api.py` in `~/gatekeeper-api/` and make the token: `(umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > ~/gatekeeper-api/token)`.
+1. API: `mkdir -p ~/unlock` (the unit's `ReadWritePaths` needs it), put `gatekeeper_api.py` in `~/gatekeeper-api/` and make the token: `(umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > ~/gatekeeper-api/token)`.
 2. Helper and sudoers:
    ```bash
    sudo install -o root -g root -m 755 gatekeeper-maintenance /usr/local/sbin/gatekeeper-maintenance
@@ -738,27 +806,31 @@ Use the user `gate-keeper`: units, helper and sudoers hard-code it and `/home/ga
 3. Copy `gatekeeper-api.service` to `/etc/systemd/system/`; `sudo systemctl daemon-reload && sudo systemctl enable --now gatekeeper-api`. (It has `NoNewPrivileges=false` because the API must sudo the helper, plus `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`; the helper runs in its own transient unit.)
 4. `sudo ufw allow from <your LAN> to any port 8787 proto tcp` and `sudo ufw allow in on tailscale0 to any port 8787 proto tcp`.
 5. Put the address and token in the Bridge's [`local_config.json`](#local-configuration-local_configjson).
-6. Unlock page: copy `unlock_server.py`, `index.html`, `three.min.js`, `local_config.example.json` to `~/unlock/`; copy the example to `local_config.json`, `chmod 600`, fill `initramfs_targets`, `core_targets`, `allowed_ips`. Missing or invalid fails closed (loopback only).
+6. Unlock page: copy `unlock_server.py`, `enroll.py`, `index.html`, `three.min.js`, `local_config.example.json` to `~/unlock/`; copy the example to `local_config.json`, `chmod 600`, fill `initramfs_targets` and `core_targets` (missing or invalid: no targets). Then create the empty database and enroll your own devices (nothing ships an address list; when moving from an older install, enroll each old `allowed_ips` entry):
+   ```bash
+   cd ~/unlock
+   (umask 077; python3 - <<'PY'
+   import sqlite3
+   db = sqlite3.connect("enrolled.db")
+   db.execute("CREATE TABLE enrolled_devices (id INTEGER PRIMARY KEY, ip TEXT NOT NULL UNIQUE, label TEXT NOT NULL, "
+              "enabled INTEGER NOT NULL, source TEXT, created_at TEXT, updated_at TEXT)")
+   db.execute("PRAGMA user_version = 1")
+   db.commit()
+   PY
+   )
+   python3 enroll.py enroll <device-address> "<label>"
+   ```
 7. `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_unlock -N ''`; add the public half to the Pi's Dropbear `authorized_keys`, rebuild its initramfs, and save the initramfs host key as `~/unlock/initramfs_known_hosts`, taken from the Pi itself, not over the network.
 8. Put `cert.pem` and `key.pem` in `~/unlock/` (make the request on the appliance so the CA key never leaves the core).
 9. Install `gatekeeper-unlock.service` as in step 3 and allow TCP 8443 from LAN and `tailscale0`.
 
-Never commit `token`, `local_config.json`, certificates, keys or the pinned host key.
+Never commit `token`, `local_config.json`, `enrolled.db` or its backups, certificates, keys or the pinned host key.
 
 ### Tested status and known gaps
 
-The page and API were built and run on the live appliance. **The end-to-end proof, a deliberate reboot of the Death Star Pi unlocked from this page, is still pending.** The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
+The page and API were built and run on the live appliance. **The end-to-end proof, a deliberate reboot of the Death Star Pi unlocked from this page, is still pending.** The 2026-12-26 attempt failed (no terminal for `cryptroot-unlock`); the fix is on the appliance and unit-tested here, and SSH by hand is the proven way. The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
 
-Fix on the appliance first, then re-import:
-
-- G1: Update Everything can answer "started" while another action holds the lock; the run then refuses and writes no job.
-- G2: if the run dies (error, power loss), `job.json` stays "running" and the tab disables UPDATE EVERYTHING until the file is removed.
-- G3: a failed or missing `rpi-eeprom-update` reads "update available".
-- G4: after a failed `apt-get update` the tab can show "updates still waiting: 0" from old lists; `apt-get update` also exits 0 on failed fetches, so a "done" run may have used old lists.
-- G5: a failed autoremove simulation reads "no orphaned packages".
-- G6: tmp cleanup judges a directory by its own age (may delete newer files inside) and finds sockets only one level down.
-- G9: 32 idle connections from one device, even unenrolled, make the page unreachable while held.
-- G10: the unlock server's JSON parser leaves an unzeroed copy of the request.
+Minor, accepted for now: with two silently unreachable routes the status probes can push an attempt past the page's 180 s (it then reports not verified up).
 
 ---
 
@@ -799,8 +871,8 @@ The repository is meant to hold no secrets; [what it does disclose](../../README
 | ntopng password | Set at first login, in its data volume |
 | Tailscale | Node state on the Pi (no auth key stored) |
 | Fing API key | `~/network-dashboard/fing_api_key` (600) |
-| Bridge passkeys, sessions, backdoor token, CA and server keys, ntopng password, `local_config.json` | `~/network-dashboard/` |
-| Gatekeeper token; unlock config, certificate, keys, pinned host key | `~/gatekeeper-api/`, `~/unlock/`, `~/.ssh/` on the appliance. The passphrase is stored nowhere |
+| Bridge passkeys, sessions, backdoor token, CA and server keys, ntopng password, `local_config.json`, backup record, watchdog state and captures | `~/network-dashboard/` |
+| Gatekeeper token; unlock config, `enrolled.db` (device addresses) and backups, certificate, keys, pinned host key | `~/gatekeeper-api/`, `~/unlock/`, `~/.ssh/` on the appliance. The passphrase is stored nowhere |
 
 A random password you accepted is shown once at its prompt (Pi-hole's is also in `.env`). Handy:
 

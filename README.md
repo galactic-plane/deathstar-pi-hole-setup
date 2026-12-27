@@ -6,13 +6,13 @@ Scripts and source for a home-network server on a Raspberry Pi 5: Pi-hole ad-blo
 |---|---|---|
 | [`deathstar-pi-hole-setup/`](docs/pi/README.md) | Pi scripts: install, check, audit, update, remove | `./push_to_pi.sh`, then `./setup.sh` on the Pi |
 | Repository root | Scripts you run on your computer: deploy, connect, check | Nothing to install |
-| [`bridge/`](bridge/README.md) | The Death Star Bridge, the Pi's web control panel | By hand |
-| [`gatekeeper/`](gatekeeper/README.md) | A second Pi: unlock page for the encrypted root, and a token API for status and a fixed set of maintenance actions | By hand |
+| [`bridge/`](bridge/README.md) | The Death Star Bridge, the Pi's web control panel, with the [orphan watchdog](docs/pi/README.md#orphan-busy-loop-watchdog) | By hand |
+| [`gatekeeper/`](gatekeeper/README.md) | A second Pi: unlock page for the encrypted root, its enrolled-device database, and a token API for status and a fixed set of maintenance actions | By hand |
 | Optional extras | [Image CVE monitoring](docs/pi/README.md#image-cve-monitoring), [local AI](docs/pi/README.md#local-ai), Tor, netscan, Fing agent | By hand; the audit checks them |
 
 No script here installs the extras. `setup.sh` and `update.sh` only schedule the image scan once you have deployed it, and `remove.sh` can remove those cron jobs.
 
-![Home lab overview: LAN clients, router, internet and Tailscale; the admin devices; the Death Star Pi (deathstar.core) with Pi-hole and Unbound, the Bridge, monitoring, local AI, Tor and its encrypted root; the gatekeeper appliance with its unlock page and token API; and the change process, with the unlock test reboot still pending.](docs/images/home-lab-diagram.png)
+![Home lab overview: LAN clients, router, internet and Tailscale; the admin devices (phone, PC, stormtrooper); deathstar.core with Pi-hole and Unbound, the Bridge, the Docker monitoring stack, local AI, Tor and its encrypted root; the gatekeeper appliance with its unlock page and status and control API; and the change process, with the unlock test reboot still pending.](docs/images/home-lab-diagram.png)
 
 ## Tested status
 
@@ -20,13 +20,13 @@ This is the house DNS server, so read this first.
 
 | What | Status |
 |---|---|
-| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-24, image monitoring live): 74 passed, 15 warnings (open image findings among them), 0 failed |
+| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-25): 74 passed, 15 warnings (open image findings among them), 0 failed. That was the Pi's own audit copy, not the newer one here |
 | Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. No run of the scripts' update and removal guard on the Pi is recorded; its restore path has only run against fakes |
 | Script changes after the 2026-12-23 deploy | Unit-tested with fake commands, **not on the Pi** |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
 | Gatekeeper actions | "Update Everything" was run live once (EEPROM update reported available: checked only, not staged; no reboot needed). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
-| Unlocking from the gatekeeper page | **The deliberate test reboot is still pending** |
+| Unlocking from the gatekeeper page | **Not proven.** The test reboot on 2026-12-26 failed: SSH gave `cryptroot-unlock` no terminal. Fixed on the appliance (`ssh -tt`), not yet re-tested. **The deliberate test reboot is still pending**; unlocking by hand over SSH is the proven way |
 | `./setup.sh` on blank media | Not rehearsed end to end |
 | `./update.sh` on a real older install | No run recorded; covered by unit tests and fixtures |
 | Host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh`) | No unit suite |
@@ -81,7 +81,7 @@ sudo apt update && sudo apt install -y jq
 | Command | What it does |
 |---|---|
 | `./setup.sh` | Install, or resume an install. Options: `--status`, `--reset` (forgets progress, removes no software), `--debug`, `--help` |
-| `./status.sh` | Health check with suggested fixes. Changes no service or configuration (it can install or upgrade the Rich library) |
+| `./status.sh` | Health check with suggested fixes. Changes no service or configuration, but installs Python 3 and pip with `apt` if missing (never on an encrypted root) and upgrades Rich with `pip3 --break-system-packages` |
 | `./pi-audit.sh` | Read-only audit. `--security` for that subset, `--no-color`. Exit 0 pass, 1 warnings, 2 failures, 64 bad option |
 | `./update.sh` | Update everything and migrate an older install. Menu: 1 Docker Compose (recommended), 2 Ansible playbook, 3 cancel. It can exit 0 and still list items needing attention: read them |
 | `./remove.sh` | The first run only writes `~/deathstar_removal_config.json`. Enable items, run again and type `EXECUTE REMOVAL PLAN`. Exit 1 when anything selected was not removed or restored |
@@ -104,7 +104,7 @@ While it is off, rebooting or mid-update, devices that only know the Pi cannot r
 - There is no automatic unlock, on purpose. **After every reboot or power cut the Pi waits, and DNS is down, until you unlock it** (SSH to its initramfs and run `cryptroot-unlock`, or use the gatekeeper's unlock page).
 - `setup.sh`, `update.sh` and `remove.sh` check the boot files around their own package operations. `unattended-upgrades` and anything you install by hand are **outside that guard**: run `./pi-audit.sh` after such a change and before a planned reboot.
 - Do not reboot while the audit's disk encryption section fails.
-- **The deliberate test reboot unlocked from the gatekeeper page is still pending.** Do not rely on the page as your only way in.
+- **The deliberate test reboot unlocked from the gatekeeper page is still pending.** Do not rely on the page as your only way in: keep SSH to the initramfs working.
 - The gatekeeper's SD card is not encrypted. It holds the SSH unlock key, so someone who takes or swaps the card could serve a look-alike page that captures the passphrase.
 
 ### Passkeys and secrets
@@ -116,11 +116,11 @@ While it is off, rebooting or mid-update, devices that only know the Pi cannot r
 | Grafana password | Grafana's database; the first-start copies are deleted |
 | Fing API key, Bridge CA key, passkeys, sessions, backdoor token, ntopng password, `local_config.json` (includes the gatekeeper URL and token) | `~/network-dashboard/` on the Pi |
 | Gatekeeper API token | `~/gatekeeper-api/token` on the appliance (mode 600) |
-| Unlock page config, TLS key, SSH unlock key, pinned initramfs host key | `~/unlock/` and `~/.ssh/` on the appliance |
+| Unlock page config, enrolled devices (`enrolled.db`), TLS key, SSH unlock key, pinned initramfs host key | `~/unlock/` and `~/.ssh/` on the appliance |
 | Disk passphrases | Not stored by anything here. The unlock page holds the one you type in memory only |
 
 - Never commit any of these. `.gitignore` and `integrity-check.sh` guard the common cases, not every case.
-- The Bridge needs a passkey over HTTPS (port 8443), except from the Pi itself or with its backdoor token. Plain HTTP (8080) gives the LAN only the Cast announcement file.
+- The Bridge needs a passkey over HTTPS (port 8443), but **anything on the Pi itself calls every API without logging in**, and so does anyone with its backdoor token. Plain HTTP (8080) gives the LAN only the Cast announcement file.
 - The unlock page (HTTPS, port 8443 on the appliance) answers only enrolled devices, with at most 5 attempts per 10 minutes each.
 - The gatekeeper API (port 8787) is **plain HTTP**: its bearer token crosses the LAN unencrypted. A tailnet `gatekeeper_url` is encrypted by Tailscale.
 
@@ -133,6 +133,7 @@ While it is off, rebooting or mid-update, devices that only know the Pi cannot r
 ### The appliance fence and the source rule
 
 - `setup.sh`, `update.sh` and `remove.sh` refuse to run where `gatekeeper-api.service`, `gatekeeper-unlock.service` or `/usr/local/sbin/gatekeeper-maintenance` exists. `push_to_pi.sh` never sends `gatekeeper/` or `bridge/`.
+- **Never push to the gatekeeper appliance:** `push_to_pi.sh` does not check what it is pushing to.
 - `bridge/` and `gatekeeper/` are byte-for-byte copies of the live devices. **Never edit them here:** fix on the live device first, then re-import.
 
 ### What this public repository discloses
@@ -140,9 +141,10 @@ While it is off, rebooting or mid-update, devices that only know the Pi cannot r
 It is meant to hold no secrets, but it does hold some of the owner's details:
 
 - `config.json` has the owner's lab address, and the ntfy compose template and docs have the owner's tailnet address as a fallback.
-- `bridge/` names local host names (`*.empire`, `deathstar.core`), the user (`r2-d2`), the printer model, the default speaker's room and the owner's first name.
+- `bridge/` names local host names (`*.empire`, `deathstar.core`, `gatekeeper`, `stormtrooper`), the user (`r2-d2`), the printer model, the default speaker's room and the owner's first name.
 - `gatekeeper/` names its user (`gate-keeper`), the Bridge address and the LAN range its API accepts. The docs name `unlock.empire` and `gatekeeper.gate`.
-- The diagram also shows the router's host name, device names and operating systems, that the internet connection is behind carrier-grade NAT, and the pending test.
+- The Fing derivative's definition and docs say the owner's Fing agent still carries an end-of-life OpenSSL.
+- The diagram also shows the router's host name, device names and operating systems, that the internet connection is behind carrier-grade NAT, the weekly backup, and the pending test.
 
 Do not add your own addresses: keep them in `.env` or on the device.
 
@@ -169,7 +171,7 @@ These versions are written once, in [`lib/stack_versions.sh`](deathstar-pi-hole-
 
 <!-- stack-versions:end -->
 
-`ntopng` is built on the Pi. Docker Engine, Tailscale, the Fing agent and the optional Shelly, Starlink and AirGradient pieces are not pinned here.
+`ntopng` is built on the Pi. Docker Engine, Tailscale, the Fing agent and the optional Shelly, Starlink and AirGradient pieces are not pinned here. The production Pi has since replaced the `speedtest` image with [its own build](docs/pi/README.md#known-local-builds); this table is what `setup.sh` installs.
 
 ## Point your router at the Pi
 
@@ -190,7 +192,7 @@ If ads get through, look for a manual DNS setting, DNS over HTTPS or "Private DN
 
 | Document | Covers |
 |---|---|
-| [docs/pi/README.md](docs/pi/README.md) | Operating the Pi and the gatekeeper appliance: scripts, services, ports, hardening, encryption, Bridge, known gaps, troubleshooting |
+| [docs/pi/README.md](docs/pi/README.md) | Operating the Pi and the gatekeeper appliance: scripts, services, ports, hardening, encryption, Bridge and its Command tab, watchdog, known gaps, troubleshooting |
 | [docs/host/README.md](docs/host/README.md) | Working from your computer: connect, deploy, drift and integrity checks, config files, tests |
 | [bridge/README.md](bridge/README.md) | Rules for the Bridge source |
 | [gatekeeper/README.md](gatekeeper/README.md) | Rules for the appliance source |

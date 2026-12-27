@@ -194,12 +194,13 @@ says nothing about a real Pi or appliance**.
 
 | Suite | Covers |
 |---|---|
-| `audit` | `pi-audit.sh`: vitals, firewall, hardening, encryption, Bridge and add-ons, image scan coverage, age limits |
+| `audit` | `pi-audit.sh`: vitals, firewall, hardening, encryption, Bridge and add-ons, watchdog, unlock allowlist, image scan coverage, age limits |
 | `bridge` | Versions tab, image monitor, honest unknown states, model calls, announcements, Cast, HTTPS with stalled clients |
 | `cleanup` | The Bridge's Cleanup: allowlist, dry run, what each category may remove |
+| `command` | Command tab, enrollment proxy, local builds and the Fing derivative, orphan watchdog, page logs and layout, Prometheus rules |
 | `firewall` | UFW rules kept across the reset, and the stale port 3000 rule |
-| `gatekeeper` | API token and source checks, one allowlist across tab, API, helper and sudoers, protected files, update never reboots, the Bridge tab, the appliance fence |
-| `gatekeeper-unlock` | Enrolled devices only, fail-closed config, rate limit, passphrase handling, outcomes, core status, stalled TLS clients, the page |
+| `gatekeeper` | API token, source and throttle checks, one allowlist across tab, API, helper and sudoers, enrollment, protected files, update never reboots, the Bridge tab, the appliance fence |
+| `gatekeeper-unlock` | Enrolled devices only, enroll.py, fail-closed database, rate limit, passphrase handling, terminal and outcomes, core status, stalled TLS clients, the page |
 | `integrity` | `integrity-check.sh` itself: exit status, summary, secret rules |
 | `login` | The console autologin guard |
 | `migration` | Compose migration on sample files and the fresh-install render |
