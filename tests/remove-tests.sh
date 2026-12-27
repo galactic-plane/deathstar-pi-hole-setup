@@ -922,6 +922,11 @@ RUN_MAIN=1 STATE_IN_HOME=1 LEFT_CONTAINERS_OF=pi-hole full_removal
 t_ok "leftovers found at the end keep the state file for the next run" test -f "${T_TMP}/rm-home/.deathstar_setup_state"
 
 pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 KEEP_PATH='*/pi-hole/.env' full_removal
+incomplete "a failure in the final cleanup itself" "Leftover configuration in"
+t_ok "keeps the state file too" test -f "${T_TMP}/rm-home/.deathstar_setup_state"
+
+pi_layout plain
 RUN_MAIN=1 LEFT_VOLUMES_OF=starlink-exporter full_removal
 incomplete "a volume of a stack with no directory left" "Starlink Monitoring: volumes leftover_data still there"
 

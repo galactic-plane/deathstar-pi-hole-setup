@@ -2691,7 +2691,7 @@ try:
         man_at, scan_at = (manifest or {}).get("generated_at"), scan.get("generated_at")
         timed = isinstance(man_at, (int, float)) and isinstance(scan_at, (int, float))
         # Only a fresh, unmarked manifest at least as new as the scan proves an image is gone
-        gone_proven = (timed and man_at >= scan_at and now - man_at <= float(sys.argv[4])
+        gone_proven = (timed and man_at >= scan_at and -300 <= now - man_at <= float(sys.argv[4])
                        and not manifest.get("inventory_error"))
         for im in images:
             name = im.get("name") or im.get("ref") or "?"
@@ -2866,9 +2866,10 @@ check_image_scan() {
                 fi
                 ;;
             manifest_age)
-                if [[ ! "${a}" =~ ^-?[0-9]+$ ]] || ((a > limit)); then
+                # More than five minutes ahead of the clock proves no freshness, as in the Bridge
+                if [[ ! "${a}" =~ ^-?[0-9]+$ ]] || ((a > limit || a < -300)); then
                     drift=$((drift + 1))
-                    warn "The local-images manifest is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit - upstream state is unknown"
+                    warn "The local-images manifest is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit or dated in the future - upstream state is unknown"
                     fix "Run it now: ${rerun}"
                 fi
                 ;;
@@ -2910,6 +2911,9 @@ check_image_scan() {
         if [[ ! "${age}" =~ ^-?[0-9]+$ ]]; then
             warn "The image CVE scan does not say when it ran - CVE state is unknown"
             fix "Run it again: ${rerun}"
+        elif ((age < -300)); then
+            warn "The last image CVE scan is dated in the future - CVE state is unknown, not all-clear"
+            fix "Check the Pi's clock (timedatectl), then: ${rerun}"
         elif ((age > limit)); then
             warn "The last image CVE scan is over the ${IMAGE_SCAN_MAX_AGE_HOURS}-hour limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old - CVE state is unknown, not all-clear"
             fix "Run it now: ${rerun} (and look at ${IMAGE_SCAN_DIR}/logs/monitor.log)"

@@ -301,7 +301,7 @@ If Pi-hole uses Unbound and you remove monitoring, DNS stops. The script prints 
 
 The two Suricata and two image-scan cron jobs are the exception: only the marked lines setup added are removed, after saving your crontab.
 
-**Exit status is `0` only when everything selected was removed or restored** (or there was nothing to do). Anything left (containers, volumes, packages, boot files, cron jobs, a check Docker could not answer and so on) is listed, the run says **INCOMPLETE** and exits `1`; the rest of the plan still runs. Fix it, run again and reselect (the state file is kept when something could not be restored). `1` also means root, gatekeeper, missing library or config, or the unlock guard.
+**Exit status is `0` only when everything selected was removed or restored** (or there was nothing to do). Anything left (containers, volumes, packages, boot files, cron jobs, a check Docker could not answer and so on) is listed, the run says **INCOMPLETE** and exits `1`; the rest of the plan still runs. Fix it, run again and reselect (the state file is kept while anything is left). `1` also means root, gatekeeper, missing library or config, or the unlock guard.
 
 ---
 
@@ -421,7 +421,7 @@ A stock install runs `fing/fing-agent:latest`: `update.sh` pulls a newer image a
 - **Fing is not "fixed":** the bundled OpenSSL 1.0.2l (`libssl`/`libcrypto.so.1.0.0` in `FingAgent/lib`) is end-of-life and outside the SBOM scan.
 - **Lost:** the on-demand M-Lab ndt7 internet speed test. Discovery, the API, UPnP, mDNS and cloud attach still work.
 - **Told apart** by its `local.base` and `local.candidate` labels; a `fing-agent-patched` image without them reads unknown, never local.
-- **Rebuild** when `fing/fing-agent:latest` moves off that digest (`update.sh` says so) or Ubuntu has security fixes: update the `FROM` digest if the base moved, then on the Pi (`apt-get upgrade` depends on the date, so the tag carries it):
+- **Rebuild** when `fing/fing-agent:latest` moves off that digest (`update.sh` asks for as long as the running image's layers do not start with `latest`'s) or Ubuntu has security fixes: update the `FROM` digest if the base moved, then on the Pi (`apt-get upgrade` depends on the date, so the tag carries it):
   ```bash
   cd ~/Repo/deathstar-pi-hole-setup/stack/internet-monitoring/fing
   day=$(date +%Y%m%d)
@@ -740,6 +740,7 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - The Security tab's CVE cards refresh when the Versions data is loaded, not on the tab's own 5 s poll.
 - A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
+- Command tab: the Security card reads green while a security-flagged release is pending, if the image scan counts nothing and no alert fires (the headline badge stays yellow through Updates), and the release's "Fix" text says it is already the newest image. A Fing device listed in `ignored_device_ips` is not recognised.
 
 ---
 
@@ -771,7 +772,7 @@ The SD card is **not encrypted** so the appliance boots unattended. It holds no 
 
 ### The status API
 
-`gatekeeper_api.py`, port 8787. **Source check:** loopback, `192.168.0.0/24` (edit for another LAN) and the tailnet ranges. **Then** `Authorization: Bearer <token>` against the `token` file beside it (a missing file refuses all). **Plain HTTP: on the LAN the token is unencrypted**; a tailnet `gatekeeper_url` is encrypted by Tailscale.
+`gatekeeper_api.py`, port 8787. **Source check:** loopback, `192.168.0.0/24` (edit for another LAN) and the tailnet ranges. **Then** `Authorization: Bearer <token>` against the `token` file beside it (a missing file refuses all). **Plain HTTP: on the LAN the token is unencrypted**; a tailnet `gatekeeper_url` is encrypted by Tailscale. **Unlike the unlock page it has no connection limit or read timeout**, so any host the firewall admits can tie up its threads without a token (open; fix on the appliance, then re-import).
 
 | Route | What |
 |-------|------|

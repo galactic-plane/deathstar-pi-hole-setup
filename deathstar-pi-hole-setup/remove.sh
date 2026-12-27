@@ -1300,14 +1300,6 @@ perform_final_cleanup() {
     print_status "🧹 Performing final cleanup..."
     local before=${#REMOVAL_INCOMPLETE[@]}
     
-    # Remove Death Star setup state and config files. An unfinished restore reads the state file (the
-    # boot target, Raspberry Pi Connect), so it stays for the run that finishes the removal
-    if [[ ${before} -gt 0 && -f "${HOME}/.deathstar_setup_state" ]]; then
-        print_warning "⚠️ Kept ${HOME}/.deathstar_setup_state: a later run needs it to finish this removal"
-        mark_incomplete cleanup "Setup state file: kept for the run that finishes the removal"
-    else
-        remove_cleanup_file "${HOME}/.deathstar_setup_state" "✅ Removed setup state file"
-    fi
     remove_cleanup_file "${HOME}/.deathstar_config" "✅ Removed setup config file"
     
     # Remove temporary installation files
@@ -1346,6 +1338,15 @@ perform_final_cleanup() {
                 mark_incomplete cleanup "Empty directory ${REPO_BASE} is still there"
             fi
         fi
+    fi
+    
+    # The state file goes last: whatever is unfinished, a later run reads it (the boot target,
+    # Raspberry Pi Connect) and must not fall back to the legacy defaults
+    if [[ ${#REMOVAL_INCOMPLETE[@]} -gt 0 && -f "${HOME}/.deathstar_setup_state" ]]; then
+        print_warning "⚠️ Kept ${HOME}/.deathstar_setup_state: a later run needs it to finish this removal"
+        mark_incomplete cleanup "Setup state file: kept for the run that finishes the removal"
+    else
+        remove_cleanup_file "${HOME}/.deathstar_setup_state" "✅ Removed setup state file"
     fi
     
     if [[ ${#REMOVAL_INCOMPLETE[@]} -eq ${before} ]]; then

@@ -2266,7 +2266,7 @@ ds_update_pihole_gravity() {
 # to be recreated from latest: only a moved base asks for a rebuild.
 #-------------------------------------------------------------------------------
 ds_update_fing_agent() {
-    local running latest labels dockerfile base_digest
+    local running latest labels dockerfile
     DS_FING_STALE=false
     DS_FING_REBUILD=false
     if ! _dsh_docker inspect --format '{{.Name}}' "${DS_FING_CONTAINER}" >/dev/null 2>&1; then
@@ -2281,9 +2281,11 @@ ds_update_fing_agent() {
     labels=$(_dsh_docker inspect --format '{{index .Config.Labels "local.candidate"}}|{{index .Config.Labels "local.base"}}' "${DS_FING_CONTAINER}" 2>/dev/null)
     if [[ "${labels}" == fing-apt-patched*'|'?* ]]; then
         dockerfile="$(ds_security_assets_dir)/fing/Dockerfile.fing-agent-patched"
-        base_digest=$(sed -n 's/^FROM [^@]*@\(sha256:[0-9a-f]\{64\}\).*/\1/p' "${dockerfile}" 2>/dev/null)
-        latest=$(_dsh_docker image inspect --format '{{join .RepoDigests " "}}' "${DS_FING_IMAGE}" 2>/dev/null)
-        if [[ -n "${base_digest}" && "${latest}" == *"@${base_digest}"* ]]; then
+        # Judged by the running image's own layers: the Dockerfile says what a next build would use
+        running=$(_dsh_docker inspect --format '{{.Image}}' "${DS_FING_CONTAINER}" 2>/dev/null)
+        running=$(_dsh_docker image inspect --format '{{join .RootFS.Layers " "}}' "${running}" 2>/dev/null)
+        latest=$(_dsh_docker image inspect --format '{{join .RootFS.Layers " "}}' "${DS_FING_IMAGE}" 2>/dev/null)
+        if [[ -n "${latest}" && "${running}" == "${latest} "* ]]; then
             _dsh_ok "Fing agent runs the local patched derivative of the current ${DS_FING_IMAGE} (bundled OpenSSL 1.0.2l stays unpatched)"
             return 0
         fi

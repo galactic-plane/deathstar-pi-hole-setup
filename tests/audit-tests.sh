@@ -1753,6 +1753,16 @@ else
     t_lacks "a stale scan is never an all-clear" "${OUT}" "[PASS] No fixable critical"
 
     scan_pi
+    write_summary -3600 '{"name":"pihole","role":"running","fixable_critical":0,"fixable_high":0,"kev":0}'
+    put "${BRIDGE_DIR}/local_images_manifest.json" \
+        "{\"generated_at\": $((NOW_HELD + 3600)), \"entries\": [], \"host_browsers\": []}"
+    image_scan
+    t_has "a future-dated scan is unknown" "${OUT}" "[WARN] The last image CVE scan is dated in the future - CVE state is unknown, not all-clear"
+    t_lacks "and is never an all-clear" "${OUT}" "[PASS] No fixable critical"
+    t_has "a future-dated manifest is unknown too" "${OUT}" "or dated in the future - upstream state is unknown"
+    t_lacks "and reports no absence of drift" "${OUT}" "[PASS] The local-images manifest"
+
+    scan_pi
     rm -f "${BRIDGE_DIR}/image_scan_summary.json"
     image_scan
     t_has "a missing scan is unknown" "${OUT}" "[WARN] No image CVE scan on record"

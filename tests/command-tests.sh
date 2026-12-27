@@ -1034,14 +1034,18 @@ t_section "update.sh never asks to recreate the Fing derivative from latest"
 #===============================================================================
 BASE="sha256:5b9844651285ab58e5d2885a2ba87f2183b0abb95e2c5cdd7f30a60743d8eef3"
 
-# fing_update <labels> <latest RepoDigests> - ds_update_fing_agent with a stand-in docker
+# fing_update <labels> <latest image's layers> - ds_update_fing_agent with a stand-in docker. The
+# running image is two layers on top of "base", and latest's digest is always the Dockerfile's
 fing_update() {
-    FING_LABELS="$1" FING_LATEST="$2" LIB="${T_PI}/lib/security_stack.sh" bash -c '
+    FING_LABELS="$1" FING_LAYERS="$2" FING_DIGEST="fing/fing-agent@${BASE}" \
+        LIB="${T_PI}/lib/security_stack.sh" bash -c '
         source "${LIB}" >/dev/null 2>&1
         _dsh_docker() {
             case "$*" in
                 *".Config.Labels"*) echo "${FING_LABELS}" ;;
-                *RepoDigests*) echo "${FING_LATEST}" ;;
+                *RootFS*sha256:running) echo "base upgrade removal" ;;
+                *RootFS*) echo "${FING_LAYERS}" ;;
+                *RepoDigests*) echo "${FING_DIGEST}" ;;
                 *"{{.Image}}"*) echo sha256:running ;;
                 *"{{.Id}}"*) echo sha256:latest ;;
             esac
@@ -1055,12 +1059,14 @@ if ! command -v sed >/dev/null 2>&1; then
     t_skip "the Fing update checks" "sed is missing"
 else
     DERIVED="fing-apt-patched-ndt7removed-20261226|fing/fing-agent:v1.2.0"
-    result="$(fing_update "${DERIVED}" "fing/fing-agent@${BASE}")"
+    result="$(fing_update "${DERIVED}" "base")"
     t_has "the derivative of the current base needs nothing" "${result}" "stale=false rebuild=false"
-    result="$(fing_update "${DERIVED}" "fing/fing-agent@sha256:$(printf '%064d' 7)")"
-    t_has "a moved base asks to rebuild the derivative" "${result}" "stale=false rebuild=true"
+    result="$(fing_update "${DERIVED}" "newbase")"
+    t_has "an old container asks for a rebuild, whatever the Dockerfile now says" "${result}" "stale=false rebuild=true"
     t_has "and warns against recreating from latest" "${result}" "Do not recreate it from"
-    result="$(fing_update "|" "fing/fing-agent@${BASE}")"
+    result="$(fing_update "${DERIVED}" "")"
+    t_has "a base that cannot be read is not called current" "${result}" "stale=false rebuild=true"
+    result="$(fing_update "|" "base")"
     t_has "a stock Fing with a newer image still asks to recreate it" "${result}" "stale=true rebuild=false"
 fi
 
