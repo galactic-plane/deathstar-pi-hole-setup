@@ -1675,7 +1675,8 @@ ds_sys_image_monitor_upkeep() {
     new+="# deathstar-pi-hole-setup: image CVE scan, weekly fresh SBOMs (lib/system_hardening.sh)"$'\n'
     new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/monitor.log' 2>&1"$'\n'
     existing="${DSY_CRONTAB_TEXT}"
-    backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)"
+    # Its own suffix: the Suricata step just before can save the crontab in the same second
+    backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)-image-scan"
     if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${existing}" >"${backup}") && \
        { [[ -z "${existing}" ]] && printf '%s' "${new}" || printf '%s\n%s' "${existing}" "${new}"; } | crontab - ; then
         _dsh_ok "Scheduled the image CVE scan: daily Monday to Saturday 05:23, fresh SBOMs Sunday 05:43 (crontab saved as ${backup})"

@@ -1088,13 +1088,14 @@ execute_removal_plan() {
         remove_system_packages_non_interactive
     fi
     
+    # Checked before the final cleanup, which keeps setup's state file when anything is incomplete
+    verify_removals "${config_file}"
+
     # Cleanup files
     if is_removal_enabled "${config_file}" ".cleanup_files"; then
         echo
         perform_final_cleanup
     fi
-
-    verify_removals "${config_file}"
 }
 
 # Helper functions to check if categories have any removals
@@ -1718,6 +1719,11 @@ remove_monitoring_stack() {
         if mv -f "${override}.paused" "${override}"; then
             print_status "↩️  Restored the compose override that an interrupted setup/update had set aside"
         fi
+    fi
+
+    # Read before the directory goes: the Docker cleanup still keeps the Unbound image it records
+    if [[ -z "${DS_UNBOUND_REPLACED_IMAGE:-}" && -r "${dir}/unbound/replaced-image" ]]; then
+        IFS= read -r DS_UNBOUND_REPLACED_IMAGE <"${dir}/unbound/replaced-image" || true
     fi
 
     remove_service "${dir}" "Internet Monitoring (with ${SECURITY_SERVICES_TEXT})"

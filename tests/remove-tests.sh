@@ -308,6 +308,13 @@ remove_monitoring_stack >/dev/null 2>&1
 t_not "once the directory is gone the jobs go" test -e "${CRON}"
 t_not "the directory is gone" test -e "${MON}"
 
+mkdir -p "${MON}/unbound"
+echo "klutchell/unbound:latest" >"${MON}/unbound/replaced-image"
+DS_UNBOUND_REPLACED_IMAGE=""
+remove_monitoring_stack >/dev/null 2>&1
+t_eq "the replaced Unbound image stays known to the Docker cleanup after the directory is gone" \
+    "${DS_UNBOUND_REPLACED_IMAGE}" "klutchell/unbound:latest"
+
 #===============================================================================
 t_section "the summary says that the hardening stays in place"
 #===============================================================================
@@ -909,6 +916,10 @@ t_not "and removes the setup state file" test -e "${T_TMP}/rm-home/.deathstar_se
 pi_layout plain
 RUN_MAIN=1 LEFT_CONTAINERS_OF=pi-hole full_removal
 incomplete "a Pi-hole container left" "Pi-hole: containers leftover-1 still there"
+
+pi_layout plain
+RUN_MAIN=1 STATE_IN_HOME=1 LEFT_CONTAINERS_OF=pi-hole full_removal
+t_ok "leftovers found at the end keep the state file for the next run" test -f "${T_TMP}/rm-home/.deathstar_setup_state"
 
 pi_layout plain
 RUN_MAIN=1 LEFT_VOLUMES_OF=starlink-exporter full_removal

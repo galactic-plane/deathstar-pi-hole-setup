@@ -441,6 +441,15 @@ scan_upkeep
 t_ok "a job of the user's own that runs the monitor wins" cmp -s "${T_TMP}/cron.before" "${FAKE_STATE}/crontab"
 
 image_env
+mkdir -p "${DS_BACKUP_DIR}"
+echo "before the Suricata jobs" >"${DS_BACKUP_DIR}/crontab.20260101-000000"
+_dsy_stamp() { echo 20260101-000000; }
+scan_upkeep
+_dsy_stamp() { date +%Y%m%d-%H%M%S; }
+t_eq "a crontab backup of the same second is not overwritten" \
+    "$(<"${DS_BACKUP_DIR}/crontab.20260101-000000")" "before the Suricata jobs"
+
+image_env
 rm -f "${HOME}/image-scan/image_monitor.py"
 scan_upkeep
 t_eq "not deployed: succeeds" "${SCAN_RC}" 0
