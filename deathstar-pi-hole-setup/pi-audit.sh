@@ -140,6 +140,10 @@ FING_CONTAINER="FingAgent"
 FING_URL="${DS_AUDIT_FING_URL:-http://127.0.0.1:49090}"
 BRIDGE_DIR="${DS_AUDIT_BRIDGE_DIR:-${HOME}/network-dashboard}"
 FING_KEY_FILE="${DS_AUDIT_FING_KEY_FILE:-${BRIDGE_DIR}/fing_api_key}"
+# The gatekeeper appliance's unlock page folder: its enrolled-devices database is checked when it is here
+UNLOCK_DIR="${DS_AUDIT_UNLOCK_DIR:-${HOME}/unlock}"
+# The orphan watchdog runs every 5 minutes: state older than this is not proof it runs (the Bridge's limit)
+WATCHDOG_MAX_AGE_SECONDS=900
 BRIDGE_HTTPS_PORT=8443
 BRIDGE_HTTP_PORT=8080
 # The Bridge's host name: the login checks send it as the Host header
@@ -1990,6 +1994,137 @@ check_bridge_gatekeeper() {
 }
 
 #===============================================================================
+# Command tab
+#===============================================================================
+# Read from disk only, like the other tabs: /api/command is never requested, since building it
+# polls the gatekeeper and refreshes the image-version cache
+check_bridge_command() {
+    check_bridge_tab "Command" command command_tab.py
+    if [[ -f "${BRIDGE_DIR}/command_tab.py" ]] && ! grep -q '"/api/command"' "${BRIDGE_DIR}/app.py" 2>/dev/null; then
+        warn "command_tab.py is present, but app.py does not serve /api/command: the Command tab stays empty"
+        fix "Restore app.py, index.html and command_tab.py together from the repository's bridge/ folder or your backup"
+    fi
+}
+
+#===============================================================================
+# Orphan busy-loop watchdog
+#===============================================================================
+# Prints "<age in seconds> <candidates>"; nothing when the state cannot be trusted
+WATCHDOG_STATE_PY='
+import json, math, sys, time
+data = json.load(open(sys.argv[1]))
+last = float(data["last_run"])
+now = time.time()
+if not math.isfinite(last) or last > now + 300:
+    sys.exit(1)
+print(max(0, int(now - last)), len(data["candidates"]))
+'
+
+# The watchdog's program, its crontab line and how fresh its state is. A missing or stale state is
+# never an all-clear. Only the candidate count is read out, never a command line
+check_orphan_watchdog() {
+    local state="${BRIDGE_DIR}/orphan_watchdog_state.json" summary="" age="" count="" ran=""
+    if [[ ! -f "${BRIDGE_DIR}/orphan_watchdog.py" ]]; then
+        if [[ -f "${BRIDGE_DIR}/command_tab.py" ]]; then
+            warn "The Bridge has the Command tab, but orphan_watchdog.py is missing: its Power card cannot report busy loops"
+            fix "Copy orphan_watchdog.py from the repository's bridge/ folder and add its crontab line (bridge/README.md)"
+        else
+            absent "The orphan busy-loop watchdog"
+        fi
+        return 0
+    fi
+    load_crontab
+    if [[ "${CRONTAB_READ}" != "true" ]]; then
+        note "Could not read the crontab, so the orphan watchdog's cron job was not checked"
+    elif grep -q 'orphan_watchdog\.py' <<<"${CRONTAB_TEXT}"; then
+        pass "The orphan watchdog cron job is present (orphan_watchdog.py)"
+    else
+        warn "No orphan watchdog cron job (orphan_watchdog.py) in this user's crontab: runaway processes go unnoticed"
+        fix "Add it with crontab -e: */5 * * * * /usr/bin/python3 ${BRIDGE_DIR}/orphan_watchdog.py >>${BRIDGE_DIR}/orphan-watchdog.log 2>&1"
+    fi
+    if have python3; then
+        summary=$(python3 -c "${WATCHDOG_STATE_PY}" "${state}" 2>/dev/null) || summary=""
+    fi
+    read -r age count <<<"${summary}" || true
+    if [[ ! "${age}" =~ ^[0-9]+$ || ! "${count}" =~ ^[0-9]+$ ]]; then
+        warn "The orphan watchdog's state is unknown: ${state} is missing or unreadable, so it is not proven to run"
+        fix "python3 ${BRIDGE_DIR}/orphan_watchdog.py --no-cleanup writes it; then check the crontab line"
+        return 0
+    fi
+    ran=$(duration_text "${age}")
+    if ((age > WATCHDOG_MAX_AGE_SECONDS)); then
+        warn "The orphan watchdog last ran ${ran} ago: it is not proven to run now"
+        fix "Check the crontab line and ${BRIDGE_DIR}/orphan-watchdog.log"
+    elif ((count > 0)); then
+        warn "The orphan watchdog tracks ${count} busy-loop candidate(s)"
+        fix "Open the Command tab's Power card, and look in ${BRIDGE_DIR}/orphan-captures before rebooting"
+    else
+        pass "The orphan watchdog ran ${ran} ago and tracks no busy loops"
+    fi
+}
+
+#===============================================================================
+# Unlock allowlist (on the gatekeeper appliance only)
+#===============================================================================
+# Prints "ok <rows> <enabled>", "version", "schema" or "unreadable"; never an address or a label
+ENROLLED_DB_PY='
+import sqlite3, sys, urllib.request
+columns = ["id", "ip", "label", "enabled", "source", "created_at", "updated_at"]
+try:
+    db = sqlite3.connect("file:" + urllib.request.pathname2url(sys.argv[1]) + "?mode=ro", uri=True, timeout=5)
+    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+        print("version")
+    elif [row[1] for row in db.execute("PRAGMA table_info(enrolled_devices)")] != columns:
+        print("schema")
+    else:
+        rows = db.execute("SELECT COUNT(*), COALESCE(SUM(enabled = 1), 0) FROM enrolled_devices").fetchone()
+        print("ok", rows[0], rows[1])
+except Exception:
+    print("unreadable")
+'
+
+# The enrolled-devices database sits beside unlock_server.py, so it is checked only when this
+# audit runs on the appliance. The unlock page refuses every device when it cannot use it
+check_unlock_allowlist() {
+    local db="${UNLOCK_DIR}/enrolled.db" result="unreadable" rows="" enabled="" mode
+    if [[ ! -f "${UNLOCK_DIR}/unlock_server.py" && ! -e "${db}" ]]; then
+        return 0
+    fi
+    section "Unlock allowlist (gatekeeper appliance)"
+    if [[ ! -e "${db}" ]]; then
+        warn "No enrolled-devices database at ${db}: the unlock page refuses every device"
+        fix "Create and seed it as in docs/pi/README.md (Gatekeeper), then: python3 ${UNLOCK_DIR}/enroll.py list"
+        return 0
+    fi
+    mode=$(stat -c '%a' "${db}" 2>/dev/null) || mode=""
+    if [[ "${mode}" != "600" ]]; then
+        warn "The enrolled-devices database has mode ${mode:-unknown} - it should be 600"
+        fix "chmod 600 ${db}"
+    fi
+    if have python3; then
+        result=$(python3 -c "${ENROLLED_DB_PY}" "${db}" 2>/dev/null) || result="unreadable"
+    fi
+    case "${result}" in
+        "ok "*)
+            read -r _ rows enabled <<<"${result}"
+            if ((enabled > 0)); then
+                pass "The enrolled-devices table is readable: ${rows} device(s), ${enabled} enabled"
+            else
+                warn "The enrolled-devices table has no enabled device (${rows} device(s)): only localhost reaches the unlock page"
+            fi
+            ;;
+        version | schema)
+            warn "The enrolled-devices database has the wrong ${result}: the unlock page refuses every device"
+            fix "Restore an enrolled.db.bak-* copy beside it, or recreate it as in docs/pi/README.md (Gatekeeper)"
+            ;;
+        *)
+            warn "The enrolled-devices database could not be read, so its state is unknown"
+            fix "Run this audit as the user that owns ${db}, and check: python3 ${UNLOCK_DIR}/enroll.py list"
+            ;;
+    esac
+}
+
+#===============================================================================
 # Cleanup (the Overview tab)
 #===============================================================================
 # Read from disk only. /api/cleanup is never requested: localhost is trusted by the Bridge,
@@ -2122,9 +2257,9 @@ check_bridge() {
         fi
     fi
 
-    check_bridge_cleanup
     check_bridge_gatekeeper
-
+    check_bridge_command
+    check_orphan_watchdog
     if have ufw && have sudo; then
         ufw_out=$(sudo -n ufw status 2>/dev/null) || ufw_out=""
         if [[ "${ufw_out}" == *"Status: active"* ]]; then
@@ -3611,6 +3746,7 @@ main() {
     check_security_services
     check_fing
     check_bridge
+    check_unlock_allowlist
     check_local_ai
     check_tor
     check_netscan

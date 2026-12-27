@@ -43,9 +43,10 @@ else
     mkdir -p "${T_TMP}/unlock/bin" "${T_TMP}/unlock/tmp" "${T_TMP}/home"
     cp "${UNLOCK}/unlock_server.py" "${UNLOCK}/index.html" "${UNLOCK}/three.min.js" \
         "${UNLOCK}/local_config.example.json" "${T_TMP}/unlock/"
+    cp "${UNLOCK}/enroll.py" "${T_TMP}/unlock/" 2>/dev/null || true
     # The Python part prints "name<TAB>got<TAB>want" lines, checked below
     HOME="${T_TMP}/home" TMPDIR="${T_TMP}/unlock/tmp" PYTHONDONTWRITEBYTECODE=1 \
-        timeout 180 python3 - "${T_TMP}/unlock" >"${T_TMP}/results" <<'PY'
+        timeout 400 python3 - "${T_TMP}/unlock" >"${T_TMP}/results" <<'PY'
 import contextlib
 import hashlib
 import http.client
@@ -55,6 +56,8 @@ import os
 import pathlib
 import re
 import socket
+import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -74,23 +77,45 @@ def attempt(name, fn, want):
     print(name, got, want, sep="\t", file=out, flush=True)
 
 
+# Hermetic: every name other than loopback that reaches the resolver is recorded and refused
+looked_up = []
+real_getaddrinfo = socket.getaddrinfo
+
+
+def guarded_getaddrinfo(host, *args, **kwargs):
+    if host not in ("127.0.0.1", "::1", "localhost", "", None):
+        looked_up.append(host)
+        raise OSError("no network in tests")
+    return real_getaddrinfo(host, *args, **kwargs)
+
+
+socket.getaddrinfo = guarded_getaddrinfo
+
 import unlock_server as u
 
 CANARY = "canary-" + uuid.uuid4().hex
 log = io.StringIO()
+# The server's own messages go to the log, never into the results
+contextlib.redirect_stdout(log).__enter__()
+contextlib.redirect_stderr(log).__enter__()
 REAL_TCP = u.tcp_open
+REAL_BANNER = getattr(u, "ssh_banner", None)
+PROMPT = "Please unlock disk cryptroot: "
+CONFIRM_DEFAULTS = (u.CONFIRM_POLLS, u.CONFIRM_INTERVAL)
 u.CONFIRM_POLLS, u.CONFIRM_INTERVAL = 1, 0  # one quick poll after an inconclusive session
 
 # The stand-in for ssh: records its arguments, environment and a hash of what is typed into it, asks for
-# the passphrase as cryptroot-unlock does (on a terminal that echoes) and answers what $FAKE_ANSWER says;
-# $FAKE_NOPROMPT is printed and ssh exits before asking for anything
+# the passphrase as cryptroot-unlock does and answers what $FAKE_ANSWER says; $FAKE_NOPROMPT is printed
+# and ssh exits before asking for anything. $FAKE_REPROMPT asks again after the answer and waits, as an
+# interactive cryptroot-unlock does after a rejection
 calls = here / "ssh-calls.jsonl"
 fake = here / "bin" / "ssh"
 fake.write_text("""#!%s
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 early = os.environ.get("FAKE_NOPROMPT")
-if not early:
-    print("Please unlock disk cryptroot - enter passphrase:", flush=True)
+if not early or os.environ.get("FAKE_EARLY_ONCE") and "initramfs-node" not in " ".join(sys.argv):
+    early = None
+    print(%r, end="", flush=True)
 typed = "" if early else sys.stdin.readline().rstrip("\\n")
 with open(%r, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ),
@@ -99,7 +124,10 @@ if early:
     print(early, flush=True)
     sys.exit(255)
 print(os.environ.get("FAKE_ANSWER") or "cryptsetup: cryptroot set up successfully", flush=True)
-""" % (sys.executable, str(calls)))
+if os.environ.get("FAKE_REPROMPT"):
+    print(%r, end="", flush=True)
+    time.sleep(40)
+""" % (sys.executable, PROMPT, str(calls), PROMPT))
 fake.chmod(0o755)
 os.environ["PATH"] = "%s%s%s" % (here / "bin", os.pathsep, os.environ["PATH"])
 
@@ -108,17 +136,32 @@ def ssh_calls():
     return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
 
 
+SCHEMA = """CREATE TABLE enrolled_devices (id INTEGER PRIMARY KEY, ip TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+            enabled INTEGER NOT NULL, source TEXT, created_at TEXT, updated_at TEXT)"""
+
+
+def make_db(path, rows=(("192.0.2.50", 1), ("192.0.2.51", 0)), version=1, schema=SCHEMA):
+    path.unlink(missing_ok=True)
+    db = sqlite3.connect(str(path))
+    db.execute(schema)
+    if "ip" in schema.split("(")[1]:
+        db.executemany("INSERT INTO enrolled_devices (ip, label, enabled) VALUES (?, 'made-up', ?)", rows)
+    db.execute("PRAGMA user_version = %d" % version)
+    db.commit()
+    db.close()
+
+
 def loaded(config):
     path = here / "local_config.json"
     if config is None:
         path.unlink(missing_ok=True)
     else:
         path.write_text(config)
-    initramfs, core, allowed = u._load_local_config()
-    return initramfs, core, sorted(allowed)
+    got = u._load_local_config()
+    return got[0], got[1], u.allowed("192.0.2.9")
 
 
-closed = ([], [], ["127.0.0.1", "::1"])
+closed = ([], [], False)
 for label, config in (("missing", None), ("not JSON", "{"), ("a list", "[1]"),
                       ("with a core target that is not a pair",
                        '{"core_targets": ["x"], "allowed_ips": ["192.0.2.1"]}')):
@@ -147,20 +190,93 @@ attempt("the example config holds placeholders only", placeholders_only,
 
 def example_copied():
     (here / "local_config.json").write_text(json.dumps(example))
-    u.INITRAMFS_TARGETS, u.CORE_TARGETS, u.ALLOWED_IPS = u._load_local_config()
+    u.INITRAMFS_TARGETS, u.CORE_TARGETS = u._load_local_config()[:2]
     return u.status(), u.allowed("192.0.2.9")
 
 
-attempt("the example copied as it is reaches nothing and enrolls no address", example_copied, ("down", False))
-
-# Made-up devices and a made-up core; NET holds what answers on the network
-(here / "local_config.json").write_text(json.dumps({
-    "initramfs_targets": ["initramfs-node", "core-lan"],
-    "core_targets": [["core-node", 22], ["core-lan", 22]], "allowed_ips": ["192.0.2.50"]}))
-u.INITRAMFS_TARGETS, u.CORE_TARGETS, u.ALLOWED_IPS = u._load_local_config()
+# Made-up devices and a made-up core; NET holds what answers on the network, dropbear on every SSH port
 NET = set()
 u.tcp_open = lambda host, port, timeout=2.0: (host, port) in NET
+u.ssh_banner = lambda host, port, timeout=1.5: b"SSH-2.0-dropbear_2025.88\r\n" if (host, port) in NET else None
+attempt("the example copied as it is reaches nothing and enrolls no address", example_copied, ("down", False))
+
+(here / "local_config.json").write_text(json.dumps({
+    "initramfs_targets": ["initramfs-node", "core-lan"],
+    "core_targets": [["core-node", 22], ["core-lan", 22]], "allowed_ips": ["192.0.2.60"]}))
+u.INITRAMFS_TARGETS, u.CORE_TARGETS = u._load_local_config()[:2]
 WAITING = ("core-lan", "initramfs-node")
+
+DB = here / "enrolled.db"
+make_db(DB)
+
+
+def enrolled(*addresses):
+    return [u.allowed(a) for a in addresses]
+
+
+attempt("only an enabled device in enrolled.db is allowed: not a disabled one, an absent one or a config entry",
+        lambda: enrolled("192.0.2.50", "192.0.2.51", "192.0.2.52", "192.0.2.60", "127.0.0.1"),
+        [True, False, False, False, True])
+
+
+def broken_databases():
+    results = []
+    DB.unlink()
+    results.append(enrolled("192.0.2.50", "127.0.0.1") + [DB.exists()])
+    DB.write_bytes(b"not a database")
+    results.append(enrolled("192.0.2.50"))
+    make_db(DB, version=2)
+    results.append(enrolled("192.0.2.50"))
+    make_db(DB, schema="CREATE TABLE enrolled_devices (name TEXT)")
+    results.append(enrolled("192.0.2.50"))
+    make_db(DB)
+    return results
+
+
+attempt("a missing, corrupt or wrong-schema database denies every device but loopback, and creates nothing",
+        broken_databases, [[False, True, False], [False], [False], [False]])
+
+
+def cli(*args):
+    return subprocess.run([sys.executable, str(here / "enroll.py"), *args], capture_output=True, text=True,
+                          timeout=60)
+
+
+def cli_never_creates():
+    DB.unlink()
+    codes = [cli(*a).returncode for a in (("list",), ("enroll", "192.0.2.70", "new"), ("revoke", "192.0.2.50"))]
+    created = DB.exists()
+    DB.write_bytes(b"junk")
+    codes.append(cli("enroll", "192.0.2.70", "new").returncode)
+    make_db(DB, version=3)
+    codes.append(cli("list").returncode)
+    make_db(DB)
+    return codes, created
+
+
+attempt("enroll.py fails on a missing, corrupt or wrong-version database and never creates one",
+        cli_never_creates, ([1] * 5, False))
+
+
+def round_trip():
+    make_db(DB, rows=())
+    for old in here.glob("enrolled.db.bak-*"):
+        old.unlink()
+    steps = []
+    for action in (("enroll", "192.0.2.70", "made-up phone"), ("disable", "192.0.2.70"),
+                   ("enable", "192.0.2.70"), ("revoke", "192.0.2.70")):
+        steps.append((cli(*action).returncode, u.allowed("192.0.2.70")))
+    backups = sorted(here.glob("enrolled.db.bak-*"))
+    return (steps, len(backups), sorted({oct(b.stat().st_mode & 0o777) for b in backups}),
+            oct(DB.stat().st_mode & 0o777), cli("revoke", "192.0.2.70").returncode)
+
+
+attempt("enroll, disable, enable and revoke round-trip, each after a 0600 backup", round_trip,
+        ([(0, True), (0, False), (0, True), (0, False)], 4, ["0o600"], "0o600", 1))
+attempt("enroll.py refuses loopback, unspecified and multicast addresses",
+        lambda: [cli("enroll", a, "x").returncode for a in ("127.0.0.1", "0.0.0.0", "224.%d.0.1" % 0, "::1")],
+        [1] * 4)
+make_db(DB)
 
 
 def net(*hosts):
@@ -178,8 +294,6 @@ attempt("status: up, waiting or down",
 
 server = u.ThreadingHTTPServer(("127.0.0.1", 0), u.Handler)
 server.daemon_threads = True
-contextlib.redirect_stdout(log).__enter__()
-contextlib.redirect_stderr(log).__enter__()
 threading.Thread(target=server.serve_forever, daemon=True).start()
 bodies = []
 
@@ -253,12 +367,81 @@ attempt("a waiting core gets the passphrase on the SSH terminal, with the host k
         (200, True, "unlocked", 1, True, True, ["root@initramfs-node", "cryptroot-unlock"]))
 
 
+# B-041: without -tt a remote command gets no tty, and cryptroot-unlock waits on stdin for ever
+attempt("ssh forces a remote tty, and the passphrase goes out at cryptroot-unlock's own prompt",
+        lambda: ("-tt" in ssh_calls()[-1]["argv"], bool(u._PROMPT_RE.search(PROMPT.encode()))), (True, True))
+
+
+def rejected_fast():
+    u._attempts.clear()
+    net(*WAITING)
+    os.environ["FAKE_ANSWER"] = "No key available with this passphrase."
+    os.environ["FAKE_REPROMPT"] = "1"
+    started = time.monotonic()
+    try:
+        answer = unlock()[1]["message"]
+    finally:
+        del os.environ["FAKE_ANSWER"], os.environ["FAKE_REPROMPT"]
+    return answer, time.monotonic() - started < 20
+
+
+attempt("a rejection is reported at once although cryptroot-unlock asks again", rejected_fast,
+        ("passphrase rejected", True))
+
+
+def host_key_then_success():
+    u._attempts.clear()
+    net(*WAITING)
+    os.environ["FAKE_NOPROMPT"] = "Host key verification failed."
+    os.environ["FAKE_EARLY_ONCE"] = "1"
+    before = len(ssh_calls())
+    try:
+        body = unlock()[1]
+    finally:
+        del os.environ["FAKE_NOPROMPT"], os.environ["FAKE_EARLY_ONCE"]
+    return body["message"], [c["argv"][-2] for c in ssh_calls()[before:]]
+
+
+attempt("a host-key failure on one route still unlocks on the next", host_key_then_success,
+        ("unlocked", ["root@initramfs-node", "root@core-lan"]))
+
+
+def no_second_offer():
+    u._attempts.clear()
+    states = iter(["waiting"])
+    saved, u.status = u.status, lambda: next(states, "up")
+    os.environ["FAKE_ANSWER"] = "Connection to host closed."
+    saved_polls, u.CONFIRM_POLLS = u.CONFIRM_POLLS, 0
+    before = len(ssh_calls())
+    try:
+        net(*WAITING)
+        body = unlock()[1]
+    finally:
+        u.status, u.CONFIRM_POLLS = saved, saved_polls
+        del os.environ["FAKE_ANSWER"]
+    return body["message"], len(ssh_calls()) - before
+
+
+attempt("once the core is up the passphrase is not offered to a second route", no_second_offer, ("unlocked", 1))
+
+
+def worst_case():
+    source = (here / "unlock_server.py").read_text()
+    deadline = int(re.search(r"deadline = started \+ (\d+)", source).group(1))
+    warp = int(re.search(r"WARP_TIMEOUT_MS=(\d+)", (here / "index.html").read_text()).group(1)) / 1000
+    return 2 * (deadline + CONFIRM_DEFAULTS[0] * CONFIRM_DEFAULTS[1]) < warp
+
+
+attempt("two routes' deadlines and confirmation polls end before the page's warp timeout", worst_case, True)
+
+
 def rate_limit():
+    before = len(ssh_calls())
     os.environ["FAKE_ANSWER"] = "No key available with this passphrase."
     try:
         answers = [unlock()[1]["message"] for _ in range(4)]
         sixth = unlock()[0]
-        ran = len(ssh_calls())
+        ran = len(ssh_calls()) - before
         other = from_device("192.0.2.50", "/api/unlock", "POST")
         real = time.time
         time.time = lambda: real() + u.RATE_WINDOW + 1
@@ -272,7 +455,7 @@ def rate_limit():
 
 
 attempt("five attempts in ten minutes per device, then refused without running ssh", rate_limit,
-        (["passphrase rejected"] * 4, 429, 5, True, 401))
+        (["passphrase rejected"] * 4, 429, 4, True, 401))
 
 
 # B-027: requests that all pass the early check while waiting on the status probe are still counted one
@@ -462,12 +645,18 @@ attempt("the passphrase is in no argument, environment, file, log or answer", le
 
 
 def logged():
-    return sorted({re.sub(r"\d+\.\d+\.\d+\.\d+", "IP", line) for line in log.getvalue().splitlines() if line})
+    lines = (re.sub(r"\d+\.\d+\.\d+\.\d+", "IP", line) for line in log.getvalue().splitlines() if line)
+    return sorted({re.sub(r"^unlock target \d: outcome=[\w-]+ sent=(True|False)( secs=\d+\.\d)?$",
+                          "target verdict", line) for line in lines})
 
 
-attempt("requests are not logged: only refused devices and attempts, by address", logged,
-        ["denied device IP", "unlock attempt from IP: host-key", "unlock attempt from IP: rejected",
+attempt("requests are not logged: only refused devices, attempts, each route's outcome, sent and seconds, and a "
+        "database error's class", logged,
+        ["denied device IP", "enrolled db lookup failed: DatabaseError",
+         "enrolled db lookup failed: OperationalError", "enrolled db lookup failed: ValueError", "target verdict",
+         "unlock attempt from IP: host-key", "unlock attempt from IP: rejected",
          "unlock attempt from IP: unknown", "unlock attempt from IP: unlocked"])
+attempt("no invented host name was looked up", lambda: looked_up, [])
 
 
 # B-027: the shared LAN address answers both in the initramfs (dropbear) and on the booted core, so its
@@ -495,6 +684,9 @@ def banner_server(banner):
 
 u.tcp_open = lambda host, port, timeout=2.0: (REAL_TCP(host, port, timeout) if host == "127.0.0.1"
                                               else (host, port) in NET)
+u.ssh_banner = lambda host, port, timeout=1.5: (
+    REAL_BANNER(host, port, timeout) if host == "127.0.0.1"
+    else b"SSH-2.0-dropbear_2025.88\r\n" if (host, port) in NET else None)
 
 
 def lan_status(banner, *tailnet):
@@ -601,8 +793,8 @@ try:
         except OSError:
             break
     time.sleep(2)
-    print("connections over the cap are closed at once, the others wait for their handshake",
-          (len(silent), sum(closed(s) for s in silent)), (40, 8), sep="\t")
+    print("connections over the source's cap are closed at once, the others wait for their handshake",
+          (len(silent), sum(closed(s) for s in silent)), (40, 28), sep="\t")
     for sock in silent:
         sock.close()
     time.sleep(1)
@@ -668,7 +860,8 @@ async function open(options = {}) {
         if (!reply) throw new Error("offline");
         return json(reply);
     };
-    let interval, timerId = 0;
+    let timerId = 0;
+    const intervals = [];
     const setTimer = (fn, ms) => {
         w.timers.push({id: ++timerId, at: w.clock + (ms || 0), fn});
         return timerId;
@@ -678,9 +871,11 @@ async function open(options = {}) {
     new Function("window", "document", "location", "performance", "setTimeout", "clearTimeout", "setInterval",
                  "fetch", script)(
         {addEventListener: on("window")}, document, {replace: url => w.redirects.push(url)},
-        {now: () => w.clock}, setTimer, clearTimer, fn => { interval = fn; }, fetch);
+        {now: () => w.clock}, setTimer, clearTimer, (fn, ms) => intervals.push({fn, ms}), fetch);
     Object.assign(w, {els, document, warping: () => classes.has("warping")});
-    w.poll = async core => { if (core) w.core = core; await interval(); };
+    // The page polls every 2 s and checks separately whether the last answer went stale
+    w.poll = async core => { if (core) w.core = core; await intervals.find(i => i.ms === 2000).fn(); };
+    w.stale = () => intervals.filter(i => i.ms !== 2000).forEach(i => i.fn());
     // Time passes: the timers due by then run in order
     w.pass = async ms => {
         const end = w.clock + ms;
@@ -753,7 +948,27 @@ async function open(options = {}) {
         await w.submit("secret");
         await w.pass(60000);
         return [w.warping(), w.els.msg.textContent, w.redirects];
-    }, [false, "Transmission failed", []]);
+    }, [false, "Transmission failed or timed out — result unknown, check status before retrying", []]);
+    await check("a status gone stale is unknown and cancels the Bridge exit", async () => {
+        const w = await open();
+        await w.poll("up");
+        w.clock += 2500;
+        await w.poll();
+        w.clock += 8000;
+        w.stale();
+        await w.pass(10000);
+        return [w.redirects.length, w.warping(), w.els.stateText.textContent];
+    }, [0, false, "Gatekeeper status stale — core state unknown"]);
+    await check("a warp that never verifies the core ends after 180 s, honestly", async () => {
+        const w = await open();
+        await w.poll("waiting");
+        w.reply = {ok: true, state: "waiting", message: "unlocked"};
+        await w.submit("secret");
+        await w.pass(179000);
+        const still = w.warping();
+        await w.pass(2000);
+        return [still, w.warping(), w.els.msg.textContent.startsWith("Warp timed out"), w.redirects];
+    }, [true, false, true, []]);
     await check("an empty passkey sends nothing", async () => {
         const w = await open();
         await w.poll("waiting");
@@ -834,8 +1049,13 @@ else
         t_ok "gatekeeper/unlock/${file} is ignored" \
             git -C "${T_ROOT}" check-ignore -q --no-index "gatekeeper/unlock/${file}"
     done
-    for file in unlock_server.py index.html three.min.js local_config.example.json gatekeeper-unlock.service; do
+    for file in unlock_server.py enroll.py index.html three.min.js local_config.example.json \
+        gatekeeper-unlock.service; do
         t_not "gatekeeper/unlock/${file} is not ignored" \
+            git -C "${T_ROOT}" check-ignore -q --no-index "gatekeeper/unlock/${file}"
+    done
+    for file in enrolled.db enrolled.db.bak-20260101-000000-enroll; do
+        t_ok "gatekeeper/unlock/${file} is ignored" \
             git -C "${T_ROOT}" check-ignore -q --no-index "gatekeeper/unlock/${file}"
     done
 fi

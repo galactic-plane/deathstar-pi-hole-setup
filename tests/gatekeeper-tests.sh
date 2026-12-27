@@ -40,6 +40,7 @@ import http.client
 import json
 import pathlib
 import re
+import sqlite3
 import sys
 import threading
 import uuid
@@ -393,6 +394,8 @@ def configure(**values):
 
 def pull():
     tab._cache["at"] = 0
+    # A failed GET backs off the next ones (B-033); these checks start from no backoff
+    getattr(tab, "_note_success", lambda: None)()
     return tab.payload()
 
 
@@ -508,10 +511,117 @@ def never_reached():
 attempt("with nothing to show yet an unreachable appliance is an error", never_reached, (False, True, False))
 
 
+# B-033: a redirect never carries the token on; bad tokens are throttled; enrollment is the SQLite table
+def redirect():
+    import http.server as hs
+    second = []
+
+    class Target(hs.BaseHTTPRequestHandler):
+        def do_GET(self):
+            second.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *a):
+            pass
+    target = hs.HTTPServer(("127.0.0.1", 0), Target)
+
+    class Redirect(Target):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:%d/" % target.server_address[1])
+            self.end_headers()
+    first = hs.HTTPServer(("127.0.0.1", 0), Redirect)
+    for s in (target, first):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        configure(gatekeeper_url="http://127.0.0.1:%d" % first.server_address[1], gatekeeper_token=key)
+        tab._cache.update(at=0, data=None)
+        ok = pull()["ok"]
+    finally:
+        for s in (target, first):
+            s.shutdown()
+            s.server_close()
+    return ok, second
+
+
+attempt("the Bridge refuses a redirect, so the token is never sent on", redirect, (False, []))
+
+enrolled_server = gk.ThreadingHTTPServer(("127.0.0.1", 0), gk.Handler)
+threading.Thread(target=enrolled_server.serve_forever, daemon=True).start()
+gk.ENROLLED_DB = api_dir / "enrolled.db"
+
+
+def api_call(method, path, body=None, auth="Bearer " + key):
+    conn = http.client.HTTPConnection("127.0.0.1", enrolled_server.server_address[1], timeout=30)
+    conn.request(method, path, body=json.dumps(body) if body else None, headers={"Authorization": auth})
+    response = conn.getresponse()
+    return response.status, json.loads(response.read())
+
+
+def missing_db():
+    statuses = [api_call("GET", "/api/v1/enrolled")[0],
+                api_call("POST", "/api/v1/enrolled", {"action": "enroll", "ip": "192.0.2.7", "label": "x"})[0]]
+    created = gk.ENROLLED_DB.exists()
+    gk.ENROLLED_DB.write_bytes(b"junk")
+    statuses.append(api_call("GET", "/api/v1/enrolled")[0])
+    gk.ENROLLED_DB.unlink()
+    return statuses, created
+
+
+attempt("the API fails closed on a missing or corrupt enrolled database and never creates one", missing_db,
+        ([500, 500, 500], False))
+
+
+def round_trip():
+    db = sqlite3.connect(str(gk.ENROLLED_DB))
+    db.execute("CREATE TABLE enrolled_devices (id INTEGER PRIMARY KEY, ip TEXT NOT NULL UNIQUE, label TEXT NOT NULL,"
+               " enabled INTEGER NOT NULL, source TEXT, created_at TEXT, updated_at TEXT)")
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    db.close()
+    codes = [api_call("POST", "/api/v1/enrolled", {"action": a, "ip": "192.0.2.7", "label": "made-up"})[0]
+             for a in ("enroll", "disable", "enable", "revoke", "revoke")]
+    listing = api_call("GET", "/api/v1/enrolled")[1]
+    backups = list(api_dir.glob("enrolled.db.bak-*"))
+    return codes, listing.get("devices", listing.get("enrolled")), len(backups)
+
+
+attempt("enroll, disable, enable and revoke round-trip through the API, each change backed up", round_trip,
+        ([200, 200, 200, 200, 404], [], 4))
+
+
+def throttled():
+    codes = [api_call("GET", "/api/v1/enrolled", auth="Bearer wrong")[0] for _ in range(11)]
+    then = api_call("GET", "/api/v1/enrolled")[0]
+    gk._clear_auth_failures("127.0.0.1")
+    conn = http.client.HTTPConnection("127.0.0.1", enrolled_server.server_address[1], timeout=30)
+    conn.putrequest("GET", "/api/v1/enrolled")
+    conn.putheader("Authorization", "Bearer \xff\xfe".encode("latin-1"))
+    conn.endheaders()
+    non_ascii = conn.getresponse().status
+    gk._clear_auth_failures("127.0.0.1")
+    return codes[:10] == [401] * 10, codes[10], then, non_ascii
+
+
+attempt("ten bad tokens throttle the source, even for the right one; a non-ASCII token is just 401", throttled,
+        (True, 429, 429, 401))
+attempt("a still-running helper result is 202, a lock refusal 409, a failure 502",
+        lambda: [gk.result_status(r) for r in ({"ok": False, "timed_out": True}, {"ok": False, "still_running": True},
+                                               {"ok": False, "already_running": True}, {"ok": False})],
+        [202, 202, 409, 502])
+enrolled_server.shutdown()
+
+
 def example():
     values = json.loads((root / "bridge" / "local_config.example.json").read_text())
+    # known_devices is a list of device objects: each of its strings is a placeholder too
+    plain = {k: v for k, v in values.items() if k != "known_devices"}
+    plain.update(("known_devices.%s" % k, v) for d in values.get("known_devices", [])
+                 for k, v in d.items() if not isinstance(v, bool))
     return (sorted(k for k in values if k.startswith("gatekeeper_")),
-            sorted(k for k, v in values.items() if v != [] and not re.fullmatch(r"<[a-z-]+>", str(v))))
+            sorted(k for k, v in plain.items() if v != [] and not re.fullmatch(r"<[a-z-]+>", str(v))))
 
 
 attempt("the example config holds placeholders only, the gatekeeper's included", example,
@@ -763,7 +873,7 @@ def clean_all():
     answers.update(AUTOREMOVE)
     calls.clear()
     rc, out = main("clean-all")
-    ran = [" ".join(c) for c in calls]
+    ran = [" ".join(c) for c in calls if c[:2] != ["systemctl", "is-active"]]
     return (rc, out["ok"], lost(), present(*TMP_REMOVABLE), len(present(*TMP_KEPT)), present(*LOGS),
             list(maint.USER_CACHE.iterdir()), present(maint.APT_DIR / "pkgcache.bin"),
             "apt-get clean" in ran, "journalctl --vacuum-size=50M" in ran, "apt-get -y autoremove" in ran,
@@ -800,10 +910,15 @@ def journal_floor():
 attempt("the journal keeps 50 MB: only the excess counts as reclaimable", journal_floor, [0, 30_000_000])
 
 
+def acted():
+    # The helper also asks whether an update unit is active (B-033 G1); not an action
+    return [c for c in calls if c[:2] != ["systemctl", "is-active"]]
+
+
 def scheduled(action):
     calls.clear()
     out = main(action)[1]
-    return out["ok"], [re.sub(r"--unit=(\S+)-\d+ ", r"--unit=\1-N ", " ".join(c)) for c in calls]
+    return out["ok"], [re.sub(r"--unit=(\S+)-\d+ ", r"--unit=\1-N ", " ".join(c)) for c in acted()]
 
 
 attempt("restarts and reboot are scheduled as transient units, and their dry runs run nothing",
@@ -822,7 +937,7 @@ def restarted_unlock():
     answers["systemctl is-active gatekeeper-unlock"] = (0, "active")
     calls.clear()
     out = main("restart-unlock")[1]
-    return out["ok"], out["listening_8443"], calls[0]
+    return out["ok"], out["listening_8443"], acted()[0]
 
 
 attempt("restarting the unlock site checks it is active and listening", restarted_unlock,
@@ -831,16 +946,18 @@ attempt("restarting the unlock site checks it is active and listening", restarte
 
 def update_start():
     answers.clear()
-    answers["systemctl is-active gatekeeper-update.service"] = (0, "active")
+    answers["systemctl is-active gatekeeper-update"] = (0, "active")
     calls.clear()
     busy = main("update-everything")[1]
     started_busy = [c for c in calls if c[0] == "systemd-run"]
     answers.clear()
     calls.clear()
     out = main("update-everything")[1]
+    started = acted()
+    calls.clear()
     dry = main("update-everything-dry")[1]
-    return (busy.get("already_running"), started_busy, out["ok"], calls[1], dry["ok"],
-            [c for c in calls[2:] if c[:2] not in (["apt-get", "-s"], ["systemctl", "is-active"])])
+    return (busy.get("already_running"), started_busy, out["ok"], started[0], dry["ok"],
+            [c for c in acted() if c[:2] != ["apt-get", "-s"]])
 
 
 attempt("Update Everything starts one run, refuses a second, and its dry run only simulates", update_start,
@@ -872,10 +989,11 @@ attempt("an update run records its steps, checks the EEPROM without applying it,
         update_run,
         (True, "done", [("apt-get update", True), ("apt-get full-upgrade", True), ("apt-get autoremove", True)],
          [("running", "apt-get full-upgrade")], [["rpi-eeprom-update"]], True, True, ["linux-image"], 0, [], True))
-attempt("a failed step ends the upgrade, is reported failed and still reboots nothing",
+attempt("a failed step ends the upgrade, is reported failed, counts nothing from old lists and reboots nothing",
         lambda: update_run(100),
         (True, "failed", [("apt-get update", True), ("apt-get full-upgrade", False)],
-         [("running", "apt-get full-upgrade")], [["rpi-eeprom-update"]], True, True, ["linux-image"], 0, [], True))
+         [("running", "apt-get full-upgrade")], [["rpi-eeprom-update"]], True, True, ["linux-image"], None, [],
+         True))
 
 
 def locked():
@@ -891,6 +1009,104 @@ def locked():
 
 attempt("while one action holds the lock, others that change the box are refused", locked,
         ([(1, True)] * 3, [], [0, 0]))
+
+
+# B-033: cleanup follows no symlink and crosses no mount; an update job is never reported better than it is
+def cache_symlink():
+    build()
+    maint.USER_CACHE = home / "cache-link"
+    try:
+        if not maint.USER_CACHE.is_symlink():
+            os.symlink(home / "unlock", maint.USER_CACHE)
+        answers.clear()
+        out = main("clean-user_cache")[1]
+    finally:
+        maint.USER_CACHE = home / ".cache"
+    return out["ok"], lost()
+
+
+attempt("a symlinked ~/.cache is refused, and its target (~/unlock) keeps every file", cache_symlink, (False, []))
+
+
+def cache_mount():
+    build()
+    inside = put(maint.USER_CACHE / "mounted" / "keep.bin")
+    real, maint._mountpoints = maint._mountpoints, lambda: {str(maint.USER_CACHE / "mounted")}
+    try:
+        answers.clear()
+        out = main("clean-user_cache")[1]
+    finally:
+        maint._mountpoints = real
+    return out["ok"], inside.exists()
+
+
+attempt("a mount inside ~/.cache is kept and reported", cache_mount, (False, True))
+
+
+def update_while_locked():
+    calls.clear()
+    with open(maint.LOCK_FILE, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        out = main("update-everything")[1]
+    return out["ok"], out.get("already_running"), [c for c in calls if c[0] == "systemd-run"]
+
+
+attempt("G1: an update is not started while another action holds the lock", update_while_locked, (False, True, []))
+
+
+def stale_job():
+    answers.clear()
+    answers["systemctl is-active gatekeeper-update"] = (3, "inactive")
+    maint.write_job({"state": "running", "started_at": time.time() - 600})
+    job = maint.read_job()
+    mode = oct(maint.JOB_FILE.stat().st_mode & 0o777)
+    maint.JOB_FILE.write_text("{")
+    return job["state"], mode, maint.read_job()["state"]
+
+
+attempt("G2: a job whose unit died, or a corrupt job file, is unknown; the job file is 0600", stale_job,
+        ("unknown", "0o600", "unknown"))
+attempt("G3: a failed EEPROM check is neither an update nor up to date",
+        lambda: [maint.parse_eeprom(*r)["update_available"] for r in
+                 ((1, "rpi-eeprom-update: not found"), (0, "BOOTLOADER: up to date"),
+                  (1, "BOOTLOADER: update available"))], [None, False, True])
+
+
+def failed_fetch():
+    answers.clear()
+    answers.update({"apt-get update": (0, "W: Failed to fetch http://deb.invalid/x  Could not resolve"),
+                    "rpi-eeprom-update": (0, "up to date"), "apt list --upgradable": (0, "Listing..."),
+                    "systemctl is-active": (0, "active")})
+    calls.clear()
+    job = main("update-run")[1]["job"]
+    return (job["state"], job["upgradable_after"],
+            [c for c in calls if c[:3] == ["apt-get", "-y", "full-upgrade"]])
+
+
+attempt("G4: an apt-get update that failed to fetch stops the run, with no count from old lists", failed_fetch,
+        ("failed", None, []))
+
+
+def failed_simulation():
+    answers.clear()
+    answers["apt-get -s autoremove"] = (100, "E: broken")
+    out = main("clean-autoremove-dry")[1]
+    return out["ok"], "unknown" in json.dumps(out)
+
+
+attempt("G5: a failed autoremove simulation is unknown, never no orphans", failed_simulation, (False, True))
+
+
+def nested_recent():
+    build()
+    put(box / "tmp" / "deep" / "a" / "b" / "new.txt")
+    for d in (box / "tmp" / "deep" / "a" / "b", box / "tmp" / "deep" / "a", box / "tmp" / "deep"):
+        os.utime(d, (time.time() - OLD,) * 2)
+    main("clean-tmp")
+    return (box / "tmp" / "deep" / "a" / "b" / "new.txt").exists()
+
+
+attempt("G6: a recent file at any depth keeps its whole temp item", nested_recent, True)
 print("done", "yes", "yes", sep="\t", flush=True)
 PY
     t_eq "the helper checks ran to the end" "$?" 0

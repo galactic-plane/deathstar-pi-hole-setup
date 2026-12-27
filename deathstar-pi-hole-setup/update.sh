@@ -625,6 +625,10 @@ update_fing_agent() {
         if [[ "${DS_FING_STALE}" == "true" ]]; then
             UPDATE_ATTENTION+=("A newer Fing agent image was pulled - recreate the ${DS_FING_CONTAINER} container to use it")
         fi
+        # shellcheck disable=SC2154  # DS_FING_REBUILD is defined in lib/security_stack.sh
+        if [[ "${DS_FING_REBUILD}" == "true" ]]; then
+            UPDATE_ATTENTION+=("The Fing base image moved - rebuild the local patched derivative (do not recreate ${DS_FING_CONTAINER} from latest)")
+        fi
     else
         UPDATE_ATTENTION+=("Could not pull the Fing agent image (${DS_FING_IMAGE})")
     fi

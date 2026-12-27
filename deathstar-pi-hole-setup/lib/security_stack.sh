@@ -165,6 +165,10 @@ DS_OVERRIDE_LAST_BACKUP=""
 # one the (manually started) Fing container runs. Read by update.sh.
 DS_FING_STALE=false
 
+# Set by ds_update_fing_agent: true when the container runs the local patched
+# derivative and fing/fing-agent has moved past the derivative's pinned base
+DS_FING_REBUILD=false
+
 #-------------------------------------------------------------------------------
 # Paths
 #-------------------------------------------------------------------------------
@@ -2257,11 +2261,14 @@ ds_update_pihole_gravity() {
 # Pulls the Fing agent image. The agent was started with docker run, outside
 # any compose project, so it is not recreated for you: this reports when the
 # container runs an older image than the one just pulled. Never prints the
-# container's settings (they include the API key).
+# container's settings (they include the API key). The local patched derivative
+# (stack/internet-monitoring/fing/, told apart by its local.* labels) is never
+# to be recreated from latest: only a moved base asks for a rebuild.
 #-------------------------------------------------------------------------------
 ds_update_fing_agent() {
-    local running latest
+    local running latest labels dockerfile base_digest
     DS_FING_STALE=false
+    DS_FING_REBUILD=false
     if ! _dsh_docker inspect --format '{{.Name}}' "${DS_FING_CONTAINER}" >/dev/null 2>&1; then
         _dsh_info "No ${DS_FING_CONTAINER} container found - skipping the Fing agent"
         return 0
@@ -2270,6 +2277,21 @@ ds_update_fing_agent() {
     if ! _dsh_docker pull --quiet "${DS_FING_IMAGE}" >/dev/null 2>&1; then
         _dsh_warn "Could not pull ${DS_FING_IMAGE} - keeping the image it has"
         return 1
+    fi
+    labels=$(_dsh_docker inspect --format '{{index .Config.Labels "local.candidate"}}|{{index .Config.Labels "local.base"}}' "${DS_FING_CONTAINER}" 2>/dev/null)
+    if [[ "${labels}" == fing-apt-patched*'|'?* ]]; then
+        dockerfile="$(ds_security_assets_dir)/fing/Dockerfile.fing-agent-patched"
+        base_digest=$(sed -n 's/^FROM [^@]*@\(sha256:[0-9a-f]\{64\}\).*/\1/p' "${dockerfile}" 2>/dev/null)
+        latest=$(_dsh_docker image inspect --format '{{join .RepoDigests " "}}' "${DS_FING_IMAGE}" 2>/dev/null)
+        if [[ -n "${base_digest}" && "${latest}" == *"@${base_digest}"* ]]; then
+            _dsh_ok "Fing agent runs the local patched derivative of the current ${DS_FING_IMAGE} (bundled OpenSSL 1.0.2l stays unpatched)"
+            return 0
+        fi
+        # shellcheck disable=SC2034  # read by update.sh
+        DS_FING_REBUILD=true
+        _dsh_warn "${DS_FING_IMAGE} is not the base of the local patched derivative ${DS_FING_CONTAINER} runs"
+        _dsh_fix "Do not recreate it from ${DS_FING_IMAGE}: that drops the patches. Update the FROM digest in ${dockerfile}, rebuild the derivative and recreate from that"
+        return 0
     fi
     running=$(_dsh_docker inspect --format '{{.Image}}' "${DS_FING_CONTAINER}" 2>/dev/null)
     latest=$(_dsh_docker image inspect --format '{{.Id}}' "${DS_FING_IMAGE}" 2>/dev/null)

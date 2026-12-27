@@ -1519,8 +1519,10 @@ ip_is_allowed() {
                 *) return 1 ;;
             esac
             ;;
-        # The tailnet range in the gatekeeper API's source check, not a machine's address
-        100.64.0.[0]) [[ "${file}" == gatekeeper/gatekeeper_api.py ]] ;;
+        # The tailnet range in the gatekeeper API's and the Bridge's address checks, not a machine's address
+        100.64.0.[0]) [[ "${file}" == gatekeeper/gatekeeper_api.py || "${file}" == bridge/gatekeeper_tab.py ]] ;;
+        # The example placeholder in the Command tab's enroll form
+        192.168.0.[5]0) [[ "${file}" == bridge/index.html ]] ;;
         *) return 1 ;;
     esac
 }

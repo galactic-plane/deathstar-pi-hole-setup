@@ -1548,6 +1548,100 @@ run check_bridge_gatekeeper
 t_has "the tab without its module warns" "${OUT}" "[WARN] The Bridge's page has the Gatekeeper tab, but gatekeeper_tab.py is missing"
 
 #===============================================================================
+t_section "the Command tab, the orphan watchdog and the unlock allowlist"
+#===============================================================================
+command_bridge() {
+    reset
+    BRIDGE_DIR="${HOME}/network-dashboard"
+    UNLOCK_DIR="${HOME}/unlock"
+    put "${BRIDGE_DIR}/index.html" '<button data-tab="command">C</button>'
+    put "${BRIDGE_DIR}/command_tab.py" "# tab"
+    put "${BRIDGE_DIR}/app.py" 'elif self.path == "/api/command":'
+}
+
+command_bridge
+run check_bridge_command
+t_has "the Command tab with its module and route passes" "${OUT}" "[PASS] The Bridge has the Command tab (command_tab.py)"
+counts "the Command tab" 1 0 0
+put "${BRIDGE_DIR}/app.py" "# an older app.py"
+run check_bridge_command
+t_has "a module app.py does not serve warns" "${OUT}" "[WARN] command_tab.py is present, but app.py does not serve /api/command"
+
+# watchdog <state JSON> [crontab line]
+watchdog() {
+    command_bridge
+    put "${BRIDGE_DIR}/orphan_watchdog.py" "# watchdog"
+    state crontab "${2-*/5 * * * * /usr/bin/python3 ${BRIDGE_DIR}/orphan_watchdog.py}"
+    [[ -z "$1" ]] || put "${BRIDGE_DIR}/orphan_watchdog_state.json" "$1"
+    run check_orphan_watchdog
+}
+
+NOW="$(date +%s)"
+watchdog "{\"last_run\": ${NOW}, \"candidates\": {}}"
+t_has "a fresh state with its cron job passes" "${OUT}" "[PASS] The orphan watchdog ran"
+counts "a healthy watchdog" 2 0 0
+watchdog ""
+t_has "a missing state is unknown, never fine" "${OUT}" "[WARN] The orphan watchdog's state is unknown"
+watchdog "{nonsense"
+t_has "so is an unreadable one" "${OUT}" "[WARN] The orphan watchdog's state is unknown"
+watchdog "{\"last_run\": $((NOW + 3600)), \"candidates\": {}}"
+t_has "and one from the future" "${OUT}" "[WARN] The orphan watchdog's state is unknown"
+watchdog "{\"last_run\": $((NOW - 1200)), \"candidates\": {}}"
+t_has "a 20-minute-old state warns" "${OUT}" "[WARN] The orphan watchdog last ran 20 minutes ago"
+watchdog "{\"last_run\": ${NOW}, \"candidates\": {\"1:2\": {\"comm\": \"x\", \"cmdline\": \"secret-arg\"}}}"
+t_has "a candidate warns" "${OUT}" "[WARN] The orphan watchdog tracks 1 busy-loop candidate(s)"
+t_lacks "without its command line" "${OUT}" "secret-arg"
+watchdog "{\"last_run\": ${NOW}, \"candidates\": {}}" "# */5 * * * * /usr/bin/python3 /x/orphan_watchdog.py"
+t_has "a commented-out cron job warns" "${OUT}" "[WARN] No orphan watchdog cron job"
+command_bridge
+run check_orphan_watchdog
+t_has "the Command tab without the watchdog warns" "${OUT}" "[WARN] The Bridge has the Command tab, but orphan_watchdog.py is missing"
+
+# allowlist <user_version> <SQL columns> [rows]: an appliance's unlock folder
+allowlist() {
+    command_bridge
+    put "${UNLOCK_DIR}/unlock_server.py" "# server"
+    python3 - "${UNLOCK_DIR}/enrolled.db" "$1" "$2" "${3:-}" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE enrolled_devices (%s)" % sys.argv[3])
+for ip in sys.argv[4].split():
+    db.execute("INSERT INTO enrolled_devices (ip, label, enabled) VALUES (?, 'secret-label', 1)", (ip,))
+db.execute("PRAGMA user_version = %d" % int(sys.argv[2]))
+db.commit()
+PY
+    chmod 600 "${UNLOCK_DIR}/enrolled.db"
+    run check_unlock_allowlist
+}
+COLUMNS_OK="id INTEGER PRIMARY KEY, ip TEXT, label TEXT, enabled INTEGER, source TEXT, created_at TEXT, updated_at TEXT"
+
+if command -v python3 >/dev/null 2>&1; then
+    allowlist 1 "${COLUMNS_OK}" "192.0.2.50 192.0.2.51"
+    t_has "a readable allowlist passes with counts" "${OUT}" "[PASS] The enrolled-devices table is readable: 2 device(s), 2 enabled"
+    t_lacks "and no address" "${OUT}" "192.0.2"
+    t_lacks "or label" "${OUT}" "secret-label"
+    allowlist 1 "${COLUMNS_OK}"
+    t_has "an empty one warns" "${OUT}" "[WARN] The enrolled-devices table has no enabled device"
+    allowlist 2 "${COLUMNS_OK}"
+    t_has "a wrong version warns that the page refuses everyone" "${OUT}" "[WARN] The enrolled-devices database has the wrong version"
+    allowlist 1 "name TEXT"
+    t_has "so does a wrong schema" "${OUT}" "[WARN] The enrolled-devices database has the wrong schema"
+    allowlist 1 "${COLUMNS_OK}" "192.0.2.50"
+    printf 'junk' >"${UNLOCK_DIR}/enrolled.db"
+    run check_unlock_allowlist
+    t_has "an unreadable one is unknown" "${OUT}" "[WARN] The enrolled-devices database could not be read, so its state is unknown"
+    rm -f "${UNLOCK_DIR}/enrolled.db"
+    run check_unlock_allowlist
+    t_has "a missing one warns, and is not created" "${OUT}" "[WARN] No enrolled-devices database"
+    t_not "nothing created it" test -e "${UNLOCK_DIR}/enrolled.db"
+else
+    t_skip "the unlock allowlist checks" "python3 is missing"
+fi
+command_bridge
+run check_unlock_allowlist
+t_eq "a machine without the unlock page says nothing about it" "${OUT}" ""
+
+#===============================================================================
 t_section "gravity and rule ages are compared to the second: exactly the limit passes, over it warns"
 #===============================================================================
 NOW_HELD=1800000000

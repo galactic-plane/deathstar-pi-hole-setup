@@ -437,14 +437,15 @@ def fing_row(tagged_layers):
             return json.dumps(images.get(cmd[3], []))
         return ""
     v._run = run
+    v._run_rc = lambda cmd, timeout=20: (0, run(cmd, timeout), "")
     return v._containers()[0][0]["update"]["state"]
 
 
-real_run = v._run
+real_run, real_run_rc = v._run, v._run_rc
 check("the Versions tab compares the tagged image's digest", (fing_row(["l1"]), asked[-1:]),
       ("current", [registry]))
 check("different layers are unknown", fing_row(["l2"]), "unknown")
-v._run = real_run
+v._run, v._run_rc = real_run, real_run_rc
 
 # A: a Fing container created from the current latest is the tagged image itself, so there is no second
 # "reference" image; its own RepoDigest is what Docker Hub is compared with
@@ -841,9 +842,9 @@ attempt("speedtest values and their run time stay between the hourly runs",
 attempt("a speedtest value older than the window is not shown", lambda: speedtest_after(3 * HOUR),
         (None, None, None, False))
 
-# The page: nine tabs that fit their counts, the footer's HTTPS address and the Cast placeholder
-TABS = ["overview", "fing", "cast", "traffic", "security", "versions", "gatekeeper", "reactor", "eye"]
-attempt("nine tabs, each with its panel, an icon and a label of its own",
+# The page: ten tabs that fit their counts, the footer's HTTPS address and the Cast placeholder
+TABS = ["overview", "command", "fing", "cast", "traffic", "security", "versions", "gatekeeper", "reactor", "eye"]
+attempt("ten tabs, Command second, each with its panel, an icon and a label of its own",
         lambda: [tab for tab, inner in re.findall(r'<button class="tab-btn[^>]*data-tab="(\w+)".*?>(.*?)</button>', page)
                  if 'id="tab-%s"' % tab in page and inner.startswith("<svg") and '<span class="tab-label">' in inner],
         TABS)
