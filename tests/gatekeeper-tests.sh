@@ -40,9 +40,11 @@ import http.client
 import json
 import pathlib
 import re
+import socket
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 
 api_dir, tab_dir, root = (pathlib.Path(p) for p in sys.argv[1:4])
@@ -612,6 +614,83 @@ attempt("a still-running helper result is 202, a lock refusal 409, a failure 502
                                                {"ok": False, "already_running": True}, {"ok": False})],
         [202, 202, 409, 502])
 enrolled_server.shutdown()
+
+
+# B-046: partial requests cannot pile up threads or hold one for ever
+def started(cls, handler):
+    s = cls(("127.0.0.1", 0), handler)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def capped():
+    s = started(gk.BoundedThreadingHTTPServer, gk.Handler)
+    held = [socket.create_connection(s.server_address, timeout=5) for _ in range(16)]
+    try:
+        with socket.create_connection(s.server_address, timeout=5) as extra:
+            refused = extra.recv(64).split(b"\r\n")[0]
+    finally:
+        for c in held:
+            c.close()
+    for _ in range(50):
+        conn = http.client.HTTPConnection("127.0.0.1", s.server_address[1], timeout=5)
+        try:
+            conn.request("GET", "/health")
+            status = conn.getresponse().status
+        except OSError:
+            status = 503
+        if status != 503:
+            break
+        time.sleep(0.1)
+    s.shutdown()
+    s.server_close()
+    return refused, status != 503
+
+
+attempt("a seventeenth open connection gets 503 at once, and the slots free up again", capped,
+        (b"HTTP/1.1 503 Service Unavailable", True))
+
+
+def read_deadline():
+    # One second in place of the shipped value; with no deadline at all there is nothing to shorten
+    class Quick(gk.Handler):
+        timeout = 1 if gk.Handler.timeout else None
+
+    s = started(gk.ThreadingHTTPServer, Quick)
+    with socket.create_connection(s.server_address, timeout=5) as conn:
+        conn.sendall(b"GET /health HTTP/1.1\r\n")
+        try:
+            return conn.recv(64)
+        except socket.timeout:
+            return "still open"
+        finally:
+            s.shutdown()
+            s.server_close()
+
+
+attempt("a request that never finishes is dropped", read_deadline, b"")
+
+
+def served_by():
+    import runpy
+    import socketserver
+    seen = []
+    serve, bind = socketserver.BaseServer.serve_forever, socketserver.TCPServer.server_bind
+
+    def loopback(self):
+        self.server_address = ("127.0.0.1", 0)
+        bind(self)
+
+    socketserver.BaseServer.serve_forever = lambda self, poll_interval=0.5: seen.append(type(self).__name__)
+    socketserver.TCPServer.server_bind = loopback
+    try:
+        runpy.run_path(str(api_dir / "gatekeeper_api.py"), run_name="__main__")
+    finally:
+        socketserver.BaseServer.serve_forever, socketserver.TCPServer.server_bind = serve, bind
+    return seen
+
+
+attempt("the service itself runs the bounded server", served_by, ["BoundedThreadingHTTPServer"])
 
 
 def example():

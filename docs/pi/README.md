@@ -606,7 +606,7 @@ The Overview card clears the categories below, each after confirmation (or **CLE
 | `journal` | Vacuum to 50 MB, delete rotated `/var/log` archives | yes |
 | `pihole_logs` | Empties log files; **query history kept** | no |
 | `apt_cache` | Package cache | yes |
-| `tmp` | `/tmp` items over 6 h (sockets, ssh, tmux kept) | yes |
+| `tmp` | `/tmp` items over 6 h. Kept: ssh, tmux, and anything holding a socket at any depth or that cannot be read through | yes |
 | `user_cache` | `~/.cache` | no |
 | `bridge_backups` | `.bak-*` except the newest per file | no |
 | `bridge_cache` | Bridge logs, temp audio, `__pycache__` (scan and version reports kept) | no |
@@ -639,7 +639,7 @@ The second tab (`GET /api/command`, cached about 30 s). **Family Status** takes 
 | Backup | Green only from a `backup_proof.json` marker (`{"ok": true, "last_success": "YYYY-MM-DD"}`, at most 8 days old, else yellow). A date in `backup_record.json` (`{"last_known": "YYYY-MM-DD"}`) reads yellow, recorded but not live. Neither, a future date or an unreadable file: unknown. Both files stay on the Pi |
 | Updates | Green only when the Pi, the gatekeeper and the containers are proven current; known local builds are counted apart |
 | Clients | Fing devices, named from `known_devices` or make and model; no IP or MAC is sent |
-| Security | Totals only from a complete scan at most 48 h old. KEV is red. The queue lists KEV first, then firing alerts, then the rest, each with a How to fix. "Fixable" means a patched package exists, not that upstream has published a patched image |
+| Security | Totals only from a complete scan at most 48 h old. KEV is red; a fixable critical or high, a firing alert or a flagged release, repush or drift is yellow. The queue lists KEV first, then firing alerts, then the rest, each with a How to fix (update, check, replace or wait). "Fixable" means a patched package exists, not that upstream has published a patched image |
 | Dependencies | Containers (matched by whole name: `pihole-exporter` is not Pi-hole), systemd, Prometheus targets and the links between them |
 | Power | Thermal apart from the UPS (none monitored, so yellow at best); red when throttling now or at 85 °C; the [watchdog](#orphan-busy-loop-watchdog) |
 | Diagnostics | Copyable text without addresses or tokens |
@@ -736,11 +736,11 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - Power: an unreadable CPU temperature with a working throttle check reads thermal green.
 - Updates: an unreadable Pi EEPROM check does not stop green; after a failed Versions refresh the old cache is used until it is 48 h old.
 - A cleanup size read that times out logs FAILED, and a partly unknown cleanup total is not marked.
-- Cleanup can report success when a deletion step fails (journal, APT, caches), and the Docker size may leave out build cache. If Docker inspect fails, the Suricata logs are rotated as if it were stopped. An old `/tmp` folder of another user is deleted even if it holds a socket the Bridge cannot see.
+- Cleanup can report success when a deletion step fails (journal, APT, caches), and the Docker size may leave out build cache. If Docker inspect fails, the Suricata logs are rotated as if it were stopped.
 - The Security tab's CVE cards refresh when the Versions data is loaded, not on the tab's own 5 s poll.
 - A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
-- Command tab: the Security card reads green while a security-flagged release is pending, if the image scan counts nothing and no alert fires (the headline badge stays yellow through Updates), and the release's "Fix" text says it is already the newest image. A Fing device listed in `ignored_device_ips` is not recognised.
+- Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
 
 ---
 
@@ -772,7 +772,7 @@ The SD card is **not encrypted** so the appliance boots unattended. It holds no 
 
 ### The status API
 
-`gatekeeper_api.py`, port 8787. **Source check:** loopback, `192.168.0.0/24` (edit for another LAN) and the tailnet ranges. **Then** `Authorization: Bearer <token>` against the `token` file beside it (a missing file refuses all). **Plain HTTP: on the LAN the token is unencrypted**; a tailnet `gatekeeper_url` is encrypted by Tailscale. **Unlike the unlock page it has no connection limit or read timeout**, so any host the firewall admits can tie up its threads without a token (open; fix on the appliance, then re-import).
+`gatekeeper_api.py`, port 8787. **Source check:** loopback, `192.168.0.0/24` (edit for another LAN) and the tailnet ranges. **Then** `Authorization: Bearer <token>` against the `token` file beside it (a missing file refuses all). **Plain HTTP: on the LAN the token is unencrypted**; a tailnet `gatekeeper_url` is encrypted by Tailscale. It serves 16 connections at once (more get 503) and drops one that goes silent for 15 s. That limit is per read: a host the firewall admits can still hold every slot by sending a byte at a time, without a token.
 
 | Route | What |
 |-------|------|

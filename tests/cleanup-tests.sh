@@ -375,6 +375,31 @@ out = result("tmp")
 check("temp items that cannot be removed are a failure and free nothing",
       "%s %s" % (out["ok"], out["freed_bytes"]), "False 0")
 agent.close()
+
+# Cleanup removes with sudo, so a folder it cannot fully look into is never proven safe
+for rel in ("deep/a/b", "private/locked", "plain/sub"):
+    (tmp / rel).mkdir(parents=True)
+(tmp / "plain/sub/file").write_text("x")
+os.chdir(tmp / "deep/a/b")
+nested = socket.socket(socket.AF_UNIX)
+nested.bind("nested.sock")
+os.chdir(here.parent)
+for name in ("deep", "private", "plain"):
+    os.utime(tmp / name, (1, 1))
+real_iterdir = real_path.iterdir
+
+
+def iterdir(self):
+    if self.name == "locked":
+        raise PermissionError(13, "Permission denied")
+    return real_iterdir(self)
+
+
+real_path.iterdir = iterdir
+check("a socket at any depth or an unreadable folder keeps the /tmp item; a plain nested one goes",
+      "|".join(sorted(p.name for p in cleanup._tmp_items())), "plain|stale-dir|stale-file")
+real_path.iterdir = real_iterdir
+nested.close()
 cleanup.Path = real_path
 
 phlog = pathlib.Path(sys.argv[1]).parent / "pihole"

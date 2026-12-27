@@ -312,6 +312,20 @@ attempt("the Fing action names the derivative only for the derivative, and the O
         fing_actions, [(True, True, True), (False, False, True)])
 
 
+def item(kind, priority="high"):
+    return [{"name": "x", "kind": kind, "priority": priority}]
+
+
+attempt("a proven release, repush or drift item is never green, even beside zero CVE totals",
+        lambda: [security_with(items=item(k, p))["state"] for k, p in
+                 (("release", "high"), ("repushed", "high"), ("upstream-drift", "high"), ("upstream-drift", "medium"))],
+        ["yellow"] * 4)
+attempt("How to fix fits the kind: update a release or repush, check drift and the rest, wait only for a CVE",
+        lambda: [security_with(items=item(k))["queue"][0]["action"].split(":")[0]
+                 for k in ("release", "repushed", "upstream-drift", "grype-db", "cve")],
+        ["UPDATE", "UPDATE", "CHECK", "CHECK", "WAIT"])
+
+
 def updates_with(**changes):
     healthy()
     W["versions"].update(changes)
