@@ -89,6 +89,13 @@ for log in "$@"; do
             break
         fi
     done
+    # Two rotations in one second would pick the same name, and gzip -f would replace the first archive
+    base="$suffix"
+    n=1
+    while [ -e "$log.$suffix" ] || [ -e "$log.$suffix.gz" ]; do
+        suffix="$base-$n"
+        n=$((n + 1))
+    done
     if mv "$log" "$log.$suffix"; then
         moved="$moved $log.$suffix"
     else

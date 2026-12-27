@@ -741,6 +741,8 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - A failed Mozilla check drops Firefox from the Security queue; a failed Debian base check still reads ntopng current; the image monitor counts stopped containers as running.
 - A `docker inspect` that answers for only some containers is accepted, so the others drop out until the next refresh.
 - A `POST /api/cleanup` whose `category` is not a string closes the connection instead of answering.
+- Cleanup judges a `/tmp` folder by its own age, so one with recently written files inside is deleted; it follows a `~/.cache` that is a symlink and clears the target.
+- Watchdog: earlier busy checks still count after a gap in its runs.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 - Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
 

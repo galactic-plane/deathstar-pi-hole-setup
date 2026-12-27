@@ -687,6 +687,18 @@ for round in first second third fourth; do
     sleep 1
 done
 
+# Two rotations in one second must not take the same name: gzip -f would replace the first archive
+rotate_env
+rm -f "${ROT_DIR}"/log/*.gz
+export ROT_PRELUDE='date() { case "$1" in +%Y%m%d) echo 20200101 ;; *) echo 20200101-120000 ;; esac; }'
+for round in first second third fourth; do
+    echo "${round}" >"${ROT_DIR}/log/eve.json"
+    rotate
+done
+t_eq "four rotations within one second keep four archives" \
+    "$(for f in "${ROT_DIR}"/log/eve.json.20200101*.gz; do gzip -dc "${f}"; done | sort | tr '\n' ' ')" \
+    "first fourth second third "
+
 rotate_env
 export ROT_PRELUDE='gzip() { case "$*" in *eve.json*) return 1 ;; esac; command gzip "$@"; }'
 rotate
