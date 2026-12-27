@@ -618,24 +618,36 @@ TMP_KEEP_PREFIXES = ("systemd-private-", ".X11-unix", ".ICE-unix", ".XIM-unix",
 
 
 def _tmp_is_live_socket_dir(p):
-    """ssh-agent/tmux/etc keep live sockets in /tmp dirs whose mtime
-    can be old; deleting one kills the agent/session. Any socket
-    inside (or the item itself being a socket) means keep."""
+    """True means keep: any socket at any depth, or contents that
+    cannot be fully inspected. Cleanup runs sudo rm -rf, so an
+    other-user/unreadable /tmp directory is unknown, never proof
+    that it contains no live socket/session state."""
+    import stat as _stat
     try:
-        import stat as _stat
-        if _stat.S_ISSOCK(p.lstat().st_mode):
-            return True
-        if p.is_dir() and not p.is_symlink():
-            for child in p.iterdir():
-                try:
-                    if _stat.S_ISSOCK(child.lstat().st_mode):
-                        return True
-                except OSError:
-                    pass
+        mode = p.lstat().st_mode
     except OSError:
-        pass
+        return True
+    if _stat.S_ISSOCK(mode):
+        return True
+    if p.is_symlink() or not _stat.S_ISDIR(mode):
+        return False
+    stack = [p]
+    while stack:
+        cur = stack.pop()
+        try:
+            children = list(cur.iterdir())
+        except OSError:
+            return True
+        for child in children:
+            try:
+                child_mode = child.lstat().st_mode
+            except OSError:
+                return True
+            if _stat.S_ISSOCK(child_mode):
+                return True
+            if _stat.S_ISDIR(child_mode) and not child.is_symlink():
+                stack.append(child)
     return False
-
 
 def _tmp_items():
     items = []

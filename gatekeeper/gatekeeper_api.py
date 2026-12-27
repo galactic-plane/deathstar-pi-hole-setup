@@ -531,7 +531,50 @@ def enrolled_mutate(action, ip, label):
                "created_at": existing["created_at"]})
     return 200, {"ok": True, "action": action, "device": device}
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Threading server with a hard worker cap (slowloris guard).
+
+    ThreadingHTTPServer alone spawns one unbounded thread per
+    connection and BaseHTTPRequestHandler has no read deadline, so
+    partial requests could pin the unlock appliance forever. Excess
+    connections get an immediate 503; accepted sockets time out via
+    Handler.timeout."""
+    daemon_threads = True
+    request_queue_size = 32
+    max_workers = 16
+
+    def __init__(self, *args, **kwargs):
+        self._worker_slots = threading.BoundedSemaphore(self.max_workers)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._worker_slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\n"
+                                b"Connection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
+    # Socket read/write deadline: a partial/slow request cannot pin
+    # a worker indefinitely. Normal Bridge calls complete in <1s;
+    # long maintenance work happens after the request is read.
+    timeout = 15
     def log_message(self, *a): pass
     def _send(self, code, obj):
         body = json.dumps(obj).encode()
@@ -632,4 +675,4 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(result_status(result), result)
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    BoundedThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

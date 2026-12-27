@@ -551,6 +551,15 @@ def _security(versions, scan):
         if kind.startswith("stale"):
             return ("DECISION: replace or remove stale image",
                     "The pinned/stale image is not made current by pulling the same digest; replace, rebuild, or remove it.")
+        if kind in ("release", "repushed"):
+            return ("UPDATE: pull and deploy the fixed release",
+                    "A newer upstream release/repush is already published and flagged as a security item. Update the pin/digest through the normal tested deploy path, restart the service, and rescan; do not wait for another rebuild.")
+        if kind == "upstream-drift":
+            return ("CHECK: review upstream drift and update",
+                    "The local image is behind upstream. Review what changed, update/rebuild through the normal tested deploy path if appropriate, and rescan.")
+        if kind not in ("cve", ""):
+            return ("CHECK: review this security item",
+                    "This is not a CVE-total item with a proven upstream-wait state. Open Versions/Security, review the evidence, and update, rebuild, replace, or document the decision.")
         return ("WAIT: upstream rebuild",
                 "Already on the newest upstream image. Fixable means Grype knows a patched package version, not that upstream has published a patched image; pull the next upstream rebuild and rescan.")
     items.sort(key=lambda s: (-(_int(s.get("kev")) or 0),
@@ -613,11 +622,14 @@ def _security(versions, scan):
            if blocked is not None else None}
     unknown_items = [s for s in items
                      if str(s.get("priority") or "").lower() == "unknown"]
+    proven_items = [s for s in items
+                    if str(s.get("priority") or "").lower()
+                    in ("critical", "high", "medium", "low")]
     if totals["kev"]:
         out["state"] = "red"
     elif totals["critical"] is None or stale:
         out["state"] = "unknown"
-    elif totals["critical"] or totals["high"] or alerts:
+    elif totals["critical"] or totals["high"] or alerts or proven_items:
         out["state"] = "yellow"
     elif alerts is None or unknown_items:
         # A zero total beside an unknown security item (unscanned,
