@@ -380,7 +380,7 @@ docker compose build ntopng && docker compose up -d ntopng     # to undo, restor
 
 ### Suricata
 
-Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules unless a running Suricata already has them. Refresh by hand:
+Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules unless a running Suricata already has them. If that download fails, `suricata-update` can still succeed with only Suricata's bundled rules; the 04:00 job or the command below fetches ET Open later. Refresh by hand:
 
 ```bash
 cd ~/internet-monitoring
