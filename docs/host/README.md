@@ -207,8 +207,8 @@ says nothing about a real Pi or appliance**.
 | `remove` | `remove.sh`: restores, exit status, cron cleanup, encryption untouched |
 | `setup` | `setup.sh`: state and resume, prompts, reboots, hardening, `DRY_RUN=1` |
 | `status` | `status.sh` container names, inventory path and verdicts |
-| `suricata` | Cron jobs and log rotation |
-| `swap` | The checked Unbound move, rollback and playbook guard |
+| `suricata` | Cron jobs, log rotation and the first rule load |
+| `swap` | The checked Unbound move, rollback, playbook guard, ntopng rebuilds and package pins |
 | `system` | Journal, SSH X11, Docker log defaults, ModemManager, tools, image scan cron |
 | `unlock` | Boot-file guard on an encrypted root; pinned Ansible and PADD |
 
