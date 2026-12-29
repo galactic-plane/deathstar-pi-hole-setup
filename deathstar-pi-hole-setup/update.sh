@@ -696,9 +696,13 @@ cleanup_docker() {
     # are kept - including the locally built ntopng image. That image is in no
     # registry, so it cannot be pulled back, but it can be rebuilt from its
     # Dockerfile (docker compose build ntopng in ~/internet-monitoring, which
-    # the monitoring update above does on every run). The rollback images are
-    # kept as well (ds_prune_unused_images): the one the last checked Unbound
-    # move replaced, any other retired Unbound image (with DNS down the Pi could
+    # the monitoring update above does on every run). The other known local
+    # builds are kept even when no container uses them at the time
+    # (ds_local_build_images): deathstar/speedtest-exporter and its candidate,
+    # and deathstar/nmap, which only the nightly scan's "docker run --rm"
+    # uses, so it looks unused all day and cannot be pulled back either. The
+    # rollback images are kept as well (ds_prune_unused_images): the one the
+    # last checked Unbound move replaced, any other retired Unbound image (with DNS down the Pi could
     # not pull it again) and any image tagged rollback. (docker system prune
     # would also delete any stopped containers and unused networks, including
     # ones you stopped on purpose.)
@@ -1377,6 +1381,7 @@ main() {
             echo -e "  • Internet monitoring exporters (pinned, ports contained, log limits)"
             echo -e "  • Unbound, Suricata, Alertmanager and ntfy (pinned Docker images)"
             echo -e "  • ntopng (built locally, rebuilt only when its inputs changed - never pulled)"
+            echo -e "  • speedtest (pinned upstream image, or the local deathstar/speedtest-exporter build when present - that one is kept, never pulled)"
         fi
         if [[ "${SHELLY_INSTALLED}" == "true" ]]; then
             echo -e "  • Shelly Plug monitoring"

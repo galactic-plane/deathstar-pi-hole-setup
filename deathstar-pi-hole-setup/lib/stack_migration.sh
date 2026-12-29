@@ -67,7 +67,11 @@
 #                * ntopng is built locally and never pulled (stack_versions.sh
 #                  names it, not its build: section), so its image is never
 #                  judged or repinned; it is "of ours", so the log-limit rule
-#                  does edit its block when the limits are missing.
+#                  does edit its block when the limits are missing. The
+#                  speedtest exporter's known local build
+#                  (deathstar/speedtest-exporter:*, DS_LOCAL_SERVICE_IMAGES)
+#                  is current the same way and is never repinned to the
+#                  pinned upstream image, which a fresh install still gets.
 #                * Backup first, validate with `docker compose config -q`,
 #                  restore on rejection: _dsh_compose_commit in
 #                  stack_hardening.sh, the same path as every other rewrite.

@@ -255,6 +255,20 @@ ds_monitoring_buildable_services() {
     '
 }
 
+# Every service and the image Compose resolves for it, one "<service><TAB><image>"
+# line each, from a single "docker compose config" (the per-service form below
+# would run Compose once per service)
+ds_monitoring_service_images() {
+    local dir
+    dir="$(ds_monitoring_dir)"
+    (cd "${dir}" && _dsh_docker compose config 2>/dev/null) | awk '
+        /^services:/ { in_services = 1; next }
+        /^[^ ]/      { in_services = 0 }
+        in_services && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); next }
+        in_services && svc != "" && /^    image:/ { img = $0; sub(/^    image:[[:space:]]*/, "", img); printf "%s\t%s\n", svc, img }
+    '
+}
+
 # The image: of a service as Compose resolves it (base file plus override);
 # nothing when the service is not defined
 ds_monitoring_service_image() {
@@ -1877,20 +1891,39 @@ ds_rollback_images() {
 }
 
 #-------------------------------------------------------------------------------
+# Function: ds_local_build_images
+# Prints the known local-build images (DS_LOCAL_BUILD_IMAGE_GLOBS in
+# stack_versions.sh) that are present, each once: the speedtest exporter and
+# its candidate, the nightly scan's nmap and ntopng. None of them exists in a
+# registry, so a cleanup that removed one could not pull it back - and nmap,
+# used only by a "docker run --rm" once a night, looks unused the rest of the
+# time.
+#-------------------------------------------------------------------------------
+ds_local_build_images() {
+    local ref
+    while IFS= read -r ref; do
+        if ds_is_local_build_image "${ref}"; then
+            printf '%s\n' "${ref}"
+        fi
+    done < <(_dsh_docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
+    return 0
+}
+
+#-------------------------------------------------------------------------------
 # Function: ds_prune_unused_images
 # Removes unused Docker images like "docker image prune --all -f" does - those no
-# container, running or not, uses - except the images ds_rollback_images lists.
-# Without such an image it is that command.
+# container, running or not, uses - except the images ds_rollback_images and
+# ds_local_build_images list. Without such an image it is that command.
 #-------------------------------------------------------------------------------
 ds_prune_unused_images() {
     local id ref status=0
     local -a keep=() containers=() protected=() failed=()
-    mapfile -t keep < <(ds_rollback_images)
+    mapfile -t keep < <(ds_rollback_images; ds_local_build_images)
     if [[ ${#keep[@]} -eq 0 ]]; then
         _dsh_docker image prune --all -f
         return
     fi
-    _dsh_info "Keeping the rollback image(s): ${keep[*]}"
+    _dsh_info "Keeping the rollback and local-build image(s): ${keep[*]}"
     # Image ids a container uses, and the ids of the rollback images
     mapfile -t containers < <(_dsh_docker ps -aq 2>/dev/null)
     if [[ ${#containers[@]} -gt 0 ]]; then
@@ -1999,15 +2032,25 @@ ds_security_deploy() {
 #===============================================================================
 
 # The services whose image is never pulled, one per line: ntopng by name
-# (DS_LOCAL_BUILD_SERVICES) and any service with a build: section - they are
-# built on the Pi - and a service the migration holds back, whose definition
-# cannot take a newer image yet. ds_update_monitoring_stack leaves exactly these
-# out of its pulls; _dss_up_services starts them under --pull never.
+# (DS_LOCAL_BUILD_SERVICES), any service running a known local-build image
+# (DS_LOCAL_BUILD_IMAGE_GLOBS - the live Pi's deathstar/speedtest-exporter;
+# judged by the image the compose files declare, so the same service on its
+# pinned registry image is still pulled) and any service with a build:
+# section - they are built on the Pi - and a service the migration holds back,
+# whose definition cannot take a newer image yet. ds_update_monitoring_stack
+# leaves exactly these out of its pulls; _dss_up_services starts them under
+# --pull never, so a start cannot try to download an image that is in no
+# registry either.
 _dss_never_pulled_services() {
-    local svc
+    local svc image
     for svc in "${DS_LOCAL_BUILD_SERVICES[@]}"; do
         printf '%s\n' "${svc}"
     done
+    while IFS=$'\t' read -r svc image; do
+        if ds_is_local_build_image "${image}"; then
+            printf '%s\n' "${svc}"
+        fi
+    done < <(ds_monitoring_service_images)
     ds_monitoring_buildable_services
     ds_migration_held_services "$(ds_monitoring_dir)"
 }
@@ -2105,7 +2148,12 @@ _dss_up_services() {
 # the checked move in ds_unbound_migrate (pulled and checked before anything
 # stops, verified after, rolled back on a failure). ntopng is built locally (only
 # when its inputs changed: ds_ntopng_build_if_changed) and never pulled - by name
-# (DS_LOCAL_BUILD_SERVICES), and so is any other service with a build: section;
+# (DS_LOCAL_BUILD_SERVICES); a service running a known local-build image (the
+# live Pi's deathstar/speedtest-exporter) is never pulled either - it is rebuilt
+# from its local Dockerfile when its inputs change, and otherwise kept as it is,
+# unless its definition carries a build: section, in which case the build below
+# rebuilds it like any other buildable service; and so is any other service with
+# a build: section;
 # a service the migration holds back (its definition cannot take the newer image
 # yet) is not pulled either, and is started under --pull never so the start
 # cannot fetch it (_dss_up_services). The others are pulled one at a time. A
@@ -2115,8 +2163,9 @@ _dss_up_services() {
 # checked. Fills DS_SECURITY_PROBLEMS; returns 1 if there were any.
 #-------------------------------------------------------------------------------
 ds_update_monitoring_stack() {
-    local dir svc out rc skip_unbound=false check_unbound=true unbound_before unbound_after
+    local dir svc image out rc skip_unbound=false check_unbound=true unbound_before unbound_after
     local -a services=() buildable=() held=() to_pull=() to_start=()
+    local -A declared_image=()
     dir="$(ds_monitoring_dir)"
     DS_SECURITY_PROBLEMS=()
     DS_UNBOUND_RECREATED=false
@@ -2144,6 +2193,9 @@ ds_update_monitoring_stack() {
     ds_security_ensure_override || DS_SECURITY_PROBLEMS+=("compose override")
 
     mapfile -t services < <(ds_monitoring_services)
+    while IFS=$'\t' read -r svc image; do
+        [[ -n "${svc}" ]] && declared_image["${svc}"]="${image}"
+    done < <(ds_monitoring_service_images)
     mapfile -t buildable < <(ds_monitoring_buildable_services)
     mapfile -t held < <(ds_migration_held_services "${dir}")
     if [[ ${#services[@]} -eq 0 ]]; then
@@ -2179,6 +2231,18 @@ ds_update_monitoring_stack() {
             # Named, not guessed from a build: section: a definition without one is neither built nor pulled
             printf '%s\n' "${buildable[@]}" | grep -qx "${svc}" \
                 || _dsh_warn "${svc} has no build: section in the compose files, so it is neither built nor pulled - its image is left as it is"
+            continue
+        fi
+        if ds_is_local_build_image "${declared_image[${svc}]:-}"; then
+            # A known local build (deathstar/speedtest-exporter on the live Pi): it is in no
+            # registry, so pulling it can only fail. With a build: section it was rebuilt
+            # above; without one the image it has is kept, to be rebuilt by hand from its
+            # local Dockerfile when its inputs change.
+            if printf '%s\n' "${buildable[@]}" | grep -qx "${svc}"; then
+                _dsh_info "Not pulling ${svc}: ${declared_image[${svc}]} is built locally (rebuilt above, never pulled)"
+            else
+                _dsh_info "Not pulling ${svc}: ${declared_image[${svc}]} is a local build, kept as it is (rebuild it from its local Dockerfile when its inputs change)"
+            fi
             continue
         fi
         printf '%s\n' "${buildable[@]}" | grep -qx "${svc}" || to_pull+=("${svc}")

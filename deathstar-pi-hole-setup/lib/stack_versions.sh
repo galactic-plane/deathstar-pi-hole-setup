@@ -50,7 +50,12 @@
 # from ./ntopng and must never be pulled. The speedtest exporter is abandoned
 # upstream and stays for now, pinned by digest so that it cannot change under
 # us: its maintained replacement renames the metrics, which would break the
-# Grafana panels, and swapping it is a separate decision.
+# Grafana panels, and swapping it is a separate decision. The live Pi instead
+# runs its own local rebuild of that exporter (deathstar/speedtest-exporter,
+# built from ~/internet-monitoring/speedtest-exporter/): that image is a
+# known local build (DS_LOCAL_SERVICE_IMAGES below), recognised as current
+# and never pulled, while a fresh install still gets the pinned upstream
+# image above until somebody replaces it the same way.
 DS_STACK_IMAGES=(
     "pihole=pihole/pihole:2026.12.0"
     "pihole-exporter=ekofr/pihole-exporter:v1.4.0"
@@ -91,6 +96,33 @@ DS_FING_IMAGE="${DS_FING_IMAGE:-fing/fing-agent:latest}"
 # pull of ntopng-arm64 fails, and a "build:" section is not the only way a file
 # can describe it).
 DS_LOCAL_BUILD_SERVICES=(ntopng)
+
+# A service whose pinned image above is a registry image, but which may instead
+# run a known local build of it: <compose service>=<shell glob matched against
+# the whole image>. Such an image is current (ds_image_state), is never pulled
+# and is kept by the Docker cleanup, exactly like ntopng's; the pinned registry
+# image stays current too, so a fresh install is still pulled and pinned as
+# before. Any other image of the service is still somebody's own choice and is
+# reported and left alone. The tag is the local build's own version, so it is
+# matched by glob: rebuilding it (2.1.2-local3 -> -local4) needs no edit here.
+DS_LOCAL_SERVICE_IMAGES=(
+    "speedtest=deathstar/speedtest-exporter:*"
+)
+
+# Images built on the Pi that exist in no registry, as shell globs matched
+# against the whole image reference: they are never pulled, and the Docker
+# cleanup keeps them even when no container uses them at the time (the nmap
+# image is only used by the nightly scan's "docker run --rm", so between scans
+# it looks unused - and a pull of deathstar/nmap cannot bring it back). The
+# speedtest candidate tag is the same build before it is promoted, kept for
+# the same reason. ntopng is named here as well as by service above, so its
+# image survives a cleanup while its container is gone.
+DS_LOCAL_BUILD_IMAGE_GLOBS=(
+    "deathstar/speedtest-exporter:*"
+    "deathstar/speedtest-exporter-candidate:*"
+    "deathstar/nmap:*"
+    "ntopng-arm64:*"
+)
 
 #-------------------------------------------------------------------------------
 # Tools installed outside the compose stacks, pinned here the same way
@@ -221,6 +253,32 @@ ds_is_local_build() {
     return 1
 }
 
+# True when an image reference is a known local build (DS_LOCAL_BUILD_IMAGE_GLOBS):
+# it exists in no registry, so it must never be pulled and never be pruned away
+ds_is_local_build_image() {
+    local glob
+    for glob in "${DS_LOCAL_BUILD_IMAGE_GLOBS[@]}"; do
+        # Unquoted on purpose: the right-hand side is a glob
+        # shellcheck disable=SC2053
+        [[ "$1" == ${glob} ]] && return 0
+    done
+    return 1
+}
+
+# True when <service> running <image> is that service's known local build
+# (DS_LOCAL_SERVICE_IMAGES), as opposed to its pinned registry image
+ds_is_local_service_image() {
+    local entry
+    for entry in "${DS_LOCAL_SERVICE_IMAGES[@]}"; do
+        # Unquoted on purpose: the right-hand side is a glob
+        # shellcheck disable=SC2053
+        if [[ "${entry%%=*}" == "$1" && "$2" == ${entry#*=} ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # The tag of an image, empty when it has none: "grafana/grafana:13.4.0" -> "13.4.0"
 ds_image_tag() {
     local image="${1%%@*}"
@@ -249,7 +307,8 @@ ds_stack_markdown_table() {
 #-------------------------------------------------------------------------------
 # Function: ds_image_state <service> <image>
 # Says what an image: string found in a compose file means for a service:
-#   current  exactly the pinned image
+#   current  exactly the pinned image, or that service's known local build
+#            (DS_LOCAL_SERVICE_IMAGES - the live Pi's speedtest exporter)
 #   old      a floating tag of that same image (":latest", or no tag and no
 #            digest), or an image in DS_RETIRED_IMAGES: safe to replace
 #   custom   anything else: somebody's own choice, never rewritten
@@ -261,6 +320,10 @@ ds_image_state() {
         return 0
     fi
     if [[ "${image}" == "${pinned}" ]]; then
+        echo "current"
+        return 0
+    fi
+    if ds_is_local_service_image "${service}" "${image}"; then
         echo "current"
         return 0
     fi

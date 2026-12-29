@@ -203,12 +203,12 @@ says nothing about a real Pi or appliance**.
 | `gatekeeper-unlock` | Enrolled devices only, enroll.py, fail-closed database, rate limit, passphrase handling, terminal and outcomes, core status, stalled TLS clients, the page |
 | `integrity` | `integrity-check.sh` itself: exit status, summary, secret rules |
 | `login` | The console autologin guard |
-| `migration` | Compose migration on sample files and the fresh-install render |
+| `migration` | Compose migration on sample files, known local builds and the fresh-install render |
 | `remove` | `remove.sh`: restores, exit status, cron cleanup, encryption untouched |
 | `setup` | `setup.sh`: state and resume, prompts, reboots, hardening, `DRY_RUN=1` |
 | `status` | `status.sh` container names, inventory path and verdicts |
 | `suricata` | Cron jobs, log rotation and the first rule load |
-| `swap` | The checked Unbound move, rollback, playbook guard, ntopng rebuilds and package pins |
+| `swap` | The checked Unbound move, rollback, playbook guard, ntopng rebuilds and package pins, local builds never pulled or pruned |
 | `system` | Journal, SSH X11, Docker log defaults, ModemManager, tools, image scan cron |
 | `unlock` | Boot-file guard on an encrypted root; the Ansible version floor and pinned PADD |
 

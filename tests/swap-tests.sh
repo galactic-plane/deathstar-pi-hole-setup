@@ -1474,7 +1474,7 @@ ds_prune_unused_images >"${WORK}/s14c.prune" 2>&1
 t_not "the replaced image is not removed" logged '^docker rmi (klutchell/unbound:latest|sha-old)'
 t_ok "an unused image that is nothing to do with Unbound is" logged '^docker rmi pihole/pihole:2024.01.0'
 t_not "there is no blanket prune" logged 'image prune'
-t_ok "and the owner is told which image is kept" grep -q 'Keeping the rollback image(s): klutchell/unbound:latest' "${WORK}/s14c.prune"
+t_ok "and the owner is told which image is kept" grep -q 'Keeping the rollback and local-build image(s): klutchell/unbound:latest' "${WORK}/s14c.prune"
 DS_UNBOUND_REPLACED_IMAGE=""
 : >"${LOG}"
 ds_prune_unused_images >"${WORK}/s14c.prune2" 2>&1
@@ -1516,6 +1516,66 @@ ds_prune_unused_images >"${WORK}/s14f.prune" 2>&1
 t_not "rollback tags are not removed" logged '^docker rmi (jasonish|ntopng-arm64|sha-r|sha-n)'
 t_ok "an unused image without one still is" logged '^docker rmi pihole/pihole:2024.01.0'
 t_not "and there is no blanket prune, which would remove them" logged 'image prune'
+
+#===============================================================================
+t_section "pruning keeps the known local builds, which no registry can give back"
+#===============================================================================
+NMAP_IMG="deathstar/nmap:7.993-alpine3.25.1-patched"
+# Between the nightly scans no container uses the nmap image, and there may be no rollback image at all
+setup_home monitoring-current.yml "${NEW_IMG}" lb0
+printf '%s\n' "sha-b ${NEW_IMG}" "sha-m ${NMAP_IMG}" "sha-c pihole/pihole:2024.01.0" >"${ST}/images"
+printf '%s\n' "c1 sha-b" >"${ST}/cimg"
+ds_prune_unused_images >"${WORK}/lb0.out" 2>&1
+t_not "the unused nmap image is kept" logged '^docker rmi (deathstar/nmap|sha-m)'
+t_not "there is no blanket prune, which would remove it" logged 'image prune'
+t_ok "an unrelated unused image is still removed" logged '^docker rmi pihole/pihole:2024.01.0'
+
+setup_home monitoring-current.yml "${NEW_IMG}" lb1
+printf '%s\n' "sha-s deathstar/speedtest-exporter:2.1.2-local3" "sha-k deathstar/speedtest-exporter-candidate:2.1.2-local4" \
+    "sha-t ntopng-arm64:7.1" "sha-o deathstar/other:1" "sha-x example/deathstar/nmap:1" >"${ST}/images"
+: >"${ST}/cimg"
+t_eq "the local builds present are listed" "$(ds_local_build_images 2>/dev/null | tr '\n' ' ')" \
+    "deathstar/speedtest-exporter:2.1.2-local3 deathstar/speedtest-exporter-candidate:2.1.2-local4 ntopng-arm64:7.1 "
+ds_prune_unused_images >"${WORK}/lb1.out" 2>&1
+t_not "speedtest, its candidate and ntopng are kept" logged '^docker rmi (deathstar/speedtest-exporter|ntopng-arm64|sha-s|sha-k|sha-t)'
+t_ok "another deathstar image is removed" logged '^docker rmi deathstar/other:1'
+t_ok "so is somebody else's nmap" logged '^docker rmi example/deathstar/nmap:1'
+
+#===============================================================================
+t_section "a local speedtest build is kept by the update, never pulled; the pinned one still is"
+#===============================================================================
+LOCAL_ST="deathstar/speedtest-exporter:2.1.2-local3"
+local_speedtest() { sed -i "s|image: $(ds_stack_image speedtest)|image: ${LOCAL_ST}|" "${DIR}/docker-compose.yml"; }
+never_pulled() { _dss_never_pulled_services | sort -u | tr '\n' ' '; }
+
+setup_home monitoring-current.yml "${NEW_IMG}" lb2
+install_current_config
+local_speedtest
+t_eq "speedtest is sealed with ntopng" "$(never_pulled)" "ntopng speedtest "
+run_update lb2
+t_not "the local speedtest is not pulled" logged 'compose pull.* speedtest'
+t_ok "the other services still are" logged 'compose pull --quiet grafana'
+t_ok "it is started under --pull never" up_never_pulls speedtest
+t_eq "and no problem is recorded" "$(ds_security_problems_text)" ""
+t_ok "the owner is told it is kept" grep -qF "Not pulling speedtest: ${LOCAL_ST} is a local build, kept as it is" "${WORK}/lb2.out"
+
+setup_home monitoring-current.yml "${NEW_IMG}" lb3
+install_current_config
+local_speedtest
+image_absent speedtest
+run_update lb3
+t_not "a missing local build is not downloaded by the start" logged '^IMPLICIT-PULL speedtest'
+t_has "it is a failed start instead" "${DS_SECURITY_START_FAILED[*]}" "speedtest"
+
+setup_home monitoring-current.yml "${NEW_IMG}" lb4
+install_current_config
+image_absent speedtest
+t_eq "on the pinned upstream image only ntopng is sealed" "$(never_pulled)" "ntopng "
+run_update lb4
+t_ok "the pinned upstream speedtest is pulled, as on a fresh install" logged 'compose pull --quiet speedtest'
+t_ok "and may arrive with its start" up_may_pull speedtest
+t_not "ntopng is still never pulled" logged 'compose pull.* ntopng'
+t_ok "and started under --pull never" up_never_pulls ntopng
 
 #===============================================================================
 t_section "a rollback that failed leaves Unbound out of the rest of the run"

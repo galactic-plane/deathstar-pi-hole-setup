@@ -1260,7 +1260,7 @@ t_has "another unused image is" "${calls}" "docker rmi pihole/pihole:2024.01.0"
 for step in "container prune -f" "network prune -f" "volume prune -f" "builder prune -af"; do
     t_has "the rest is cleaned: ${step}" "${calls}" "docker ${step}"
 done
-t_has "and it is said" "$(<"${T_TMP}/removal.out")" "Keeping the rollback image(s): jasonish/suricata:8.0.9-rollback"
+t_has "and it is said" "$(<"${T_TMP}/removal.out")" "Keeping the rollback and local-build image(s): jasonish/suricata:8.0.9-rollback"
 
 pi_layout plain
 RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=false full_removal
