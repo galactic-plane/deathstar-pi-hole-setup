@@ -7,7 +7,8 @@
 #              every 6 hours), the rotation script shipped in the repo, and the rule
 #              that an existing setup of the user's wins (the live Pi keeps its
 #              scripts in ~/netscan) and only gets stats.log added to its
-#              rotation list.
+#              rotation list. Also the first rule load in lib/security_stack.sh,
+#              against a stand-in for the image's entrypoint.
 #
 #              The crontab is the fake of tests/fixtures/fake-commands.sh and the
 #              system's files are a tree under DS_SYS_ROOT, so nothing outside a
@@ -102,7 +103,7 @@ ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
 t_eq "it succeeds" "$?" 0
 t_eq "and records no problem" "${#DS_SYS_PROBLEMS[@]}" 0
 t_ok "the rules job runs at 04:00" grep -qE \
-    "^0 4 \* \* \* cd '${MON}' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules" \
+    "^0 4 \* \* \* cd '${MON}' && docker compose exec -T suricata suricata-update --fail --quiet && docker compose exec -T suricata suricatasc -c reload-rules" \
     "${FAKE_STATE}/crontab"
 t_ok "the rotation job runs every 6 hours" grep -qxF "30 */6 * * * '${MON}/suricata/rotate-suricata-logs.sh' >/dev/null" "${FAKE_STATE}/crontab"
 t_ok "the rotation script is installed" test -f "${MON}/suricata/rotate-suricata-logs.sh"
@@ -806,5 +807,72 @@ ds_sys_suricata_upkeep >"${T_TMP}/out" 2>&1
 t_eq "a crontab that cannot be written: needs attention" "$?" 1
 t_ok "and says how to move the job by hand" grep -qF "'30 */6 * * *'" "${T_TMP}/out"
 DS_ROTATION_SUPERSEDED=("${shipped_before[@]}")
+
+#===============================================================================
+t_section "first rule load (security_stack.sh): no sh -c script goes through the image"
+#===============================================================================
+# shellcheck disable=SC1091
+source "${T_PI}/lib/security_stack.sh"
+
+# The image's entrypoint runs the command it is given with an unquoted "exec $@"; the compose stub does the same
+# with whatever follows the service name. suricata-update here only writes the rules file, and like the real one
+# exits 0 with only the bundled rules when the download fails, unless it is given --fail.
+mkdir -p "${T_TMP}/image"
+printf '%s\n' '#!/bin/bash' 'exec $@' >"${T_TMP}/image/entrypoint.sh"
+printf '%s\n' '#!/bin/bash' \
+    'if [[ "${UPDATE_RC}" -ne 0 ]]; then' \
+    '    echo "download failed"' \
+    '    [[ " $* " != *" --fail "* ]] || exit "${UPDATE_RC}"' \
+    'fi' \
+    'echo "alert" >"${RULES}"' >"${T_TMP}/image/suricata-update"
+chmod +x "${T_TMP}/image/suricata-update"
+export RULES UPDATE_RC
+
+ds_monitoring_has_service() { [[ "$1" == suricata ]]; }
+_dss_compose() {
+    { printf '<%s>' "$@"; echo; } >>"${T_TMP}/compose.log"
+    case "$1" in
+        ps) [[ -z "${CID}" ]] || echo "${CID}" ;;
+        run)
+            while [[ "$1" != suricata ]]; do shift; done
+            shift
+            PATH="${T_TMP}/image:${PATH}" bash "${T_TMP}/image/entrypoint.sh" "$@"
+            ;;
+        *) return 1 ;;
+    esac
+}
+_dsh_docker() {
+    case "$1" in
+        exec) [[ -s "${RULES}" ]] ;;
+        *) return 0 ;;
+    esac
+}
+# load_rules <container id or empty> <suricata-update exit status>
+load_rules() {
+    CID="$1" UPDATE_RC="$2"
+    : >"${T_TMP}/compose.log"
+    ds_suricata_ensure_rules >"${T_TMP}/out" 2>&1
+}
+compose_runs() { grep '^<run>' "${T_TMP}/compose.log" || true; }
+
+new_env
+RULES="${MON}/suricata.rules"
+load_rules "" 0
+t_eq "a fresh install: it succeeds" "$?" 0
+t_ok "and the rules are there" test -s "${RULES}"
+t_eq "suricata-update is the compose command itself" "$(compose_runs)" \
+    "<run><--rm><--no-deps><-T><suricata><suricata-update><--fail>"
+
+echo "alert" >"${RULES}"
+load_rules abc123 0
+t_eq "a running container with rules: it succeeds" "$?" 0
+t_eq "without another update" "$(compose_runs)" ""
+
+new_env
+load_rules "" 1
+t_eq "a failed update: needs attention" "$?" 1
+t_not "and no bundled-only rules are left as if loaded" test -e "${RULES}"
+t_ok "with what suricata-update said" grep -qF 'download failed' "${T_TMP}/out"
+t_ok "and the fix line" grep -qF "cd ${MON} && docker compose run --rm --no-deps suricata suricata-update --fail" "${T_TMP}/out"
 
 t_finish

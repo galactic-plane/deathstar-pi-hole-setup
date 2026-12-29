@@ -96,9 +96,9 @@ DS_SECURITY_ASSETS=(
 # repository, so a pinned version can disappear: see ds_ntopng_fetch_debs.
 # The image name (DS_NTOPNG_IMAGE) and the other pinned images: stack_versions.sh
 DS_NTOP_APT_BASE="${DS_NTOP_APT_BASE:-https://packages.ntop.org/apt/trixie_pi}"
-DS_NTOPNG_DEB_VERSION="${DS_NTOPNG_DEB_VERSION:-7.1.261204-30306}"
-DS_NDPI_DEB_VERSION="${DS_NDPI_DEB_VERSION:-6.1.0-6222}"
-DS_NTOPNG_DATA_DEB_VERSION="${DS_NTOPNG_DATA_DEB_VERSION:-7.1.261204}"
+DS_NTOPNG_DEB_VERSION="${DS_NTOPNG_DEB_VERSION:-7.1.261223-30841}"
+DS_NDPI_DEB_VERSION="${DS_NDPI_DEB_VERSION:-6.1.0-6278}"
+DS_NTOPNG_DATA_DEB_VERSION="${DS_NTOPNG_DATA_DEB_VERSION:-7.1.261223}"
 
 DS_FING_CONTAINER="${DS_FING_CONTAINER:-FingAgent}"
 
@@ -1002,7 +1002,14 @@ ds_suricata_ensure_rules() {
     fi
 
     _dsh_info "Loading the Suricata rule set (Emerging Threats Open) - needs internet access..."
-    if out=$(_dss_compose run --rm --no-deps -T suricata sh -c 'test -s /var/lib/suricata/rules/suricata.rules || suricata-update' 2>&1); then
+    # Run suricata-update directly, never via sh -c: the image entrypoint
+    # ends in unquoted exec $@, which word-splits a sh -c script so only its
+    # first word runs (bare test, exit 1, no rules, no error). The direct
+    # form also lets the entrypoint create a fresh /etc/suricata first.
+    # --fail is load-bearing too: without it an unreachable ET Open
+    # download still exits 0 with only the bundled rules, and setup
+    # would report the real rule set as loaded (B-049).
+    if out=$(_dss_compose run --rm --no-deps -T suricata suricata-update --fail 2>&1); then
         _dsh_ok "Suricata rules are loaded"
         # A container that was already running only reads rules at start
         if [[ -n "${cid}" ]]; then
@@ -1012,7 +1019,7 @@ ds_suricata_ensure_rules() {
     fi
     printf '%s\n' "${out}" | tail -n 3 | while IFS= read -r line; do _dsh_warn "   ${line}"; done
     _dsh_warn "Could not load the Suricata rules - Suricata runs without detections until they are loaded"
-    _dsh_fix "cd $(ds_monitoring_dir) && docker compose run --rm --no-deps suricata suricata-update"
+    _dsh_fix "cd $(ds_monitoring_dir) && docker compose run --rm --no-deps suricata suricata-update --fail"
     return 1
 }
 

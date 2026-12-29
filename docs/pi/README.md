@@ -364,8 +364,8 @@ After recreating Unbound, run `docker restart pihole` (the checked move does it 
 
 ### ntopng
 
-- Built as `ntopng-arm64` from `~/internet-monitoring/ntopng/` with pinned trixie arm64 `.deb` files from `https://packages.ntop.org/apt/trixie_pi` (`DS_NTOP*` variables in `lib/security_stack.sh`). A `.deb` in that folder or committed under `stack/internet-monitoring/ntopng/` is used first. A failed download skips the build; the running ntopng keeps running.
-- `./integrity-check.sh --urls` checks the URLs. If ntop drops a version, copy the packages from the Pi (`scp <user>@<pi>:internet-monitoring/ntopng/*.deb deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/`), commit and push.
+- Built as `ntopng-arm64` from `~/internet-monitoring/ntopng/` with pinned trixie arm64 `.deb` files from `https://packages.ntop.org/apt/trixie_pi` (`DS_*_DEB_VERSION` in `lib/security_stack.sh`). A `.deb` in that folder or committed under `stack/internet-monitoring/ntopng/` is used first. A failed download skips the build; the running ntopng keeps running.
+- `./integrity-check.sh --urls` checks the URLs. If ntop drops a version, bump those pins, or copy the packages from a working Pi (`scp <user>@<pi>:internet-monitoring/ntopng/*.deb deathstar-pi-hole-setup/stack/internet-monitoring/ntopng/`), commit and push.
 - Rebuild inputs are recorded in `~/internet-monitoring/ntopng.build-inputs` (delete to force). A non-standard `build:` definition is rebuilt every update.
 - Use `ssh -L 3000:127.0.0.1:3000 <user>@<pi>`, open `http://127.0.0.1:3000`, set the admin password at first login. It sees only traffic reaching the Pi (no port mirroring).
 - Settings and password live in a Redis in the container (port 6379, `/var/lib/ntopng/dump.rdb`). Keep the port, path and `--dont-change-user`, or everything resets.
@@ -380,14 +380,14 @@ docker compose build ntopng && docker compose up -d ntopng     # to undo, restor
 
 ### Suricata
 
-Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules once if there are none. Refresh by hand:
+Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules unless a running Suricata already has them. Keep `--fail`: it makes a failed download an error and leaves the rules on disk alone; without it, `suricata-update` succeeds with only bundled or cached rules. Refresh by hand:
 
 ```bash
 cd ~/internet-monitoring
-docker compose exec -T suricata suricata-update     # downloads and reloads
+docker compose exec -T suricata suricata-update --fail     # downloads and reloads
 ```
 
-If it is not running: `docker compose run --rm --no-deps suricata suricata-update && docker compose restart suricata`.
+If it is not running: `docker compose run --rm --no-deps suricata suricata-update --fail && docker compose restart suricata`. Do not wrap it in `sh -c`: the image's entrypoint splits the script into words.
 
 ### Suricata upkeep
 
@@ -395,11 +395,11 @@ If it is not running: `docker compose run --rm --no-deps suricata suricata-updat
 
 | Job | Cron line |
 |-----|-----------|
-| Rules, 04:00 | `0 4 * * * cd '<dir>' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null` |
+| Rules, 04:00 | `0 4 * * * cd '<dir>' && docker compose exec -T suricata suricata-update --fail --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null` |
 | Rotation, every 6 h | `30 */6 * * * '<dir>/suricata/rotate-suricata-logs.sh' >/dev/null` |
 
 - The script rotates the four logs, has Suricata reopen them, and only then gzips; if the reopen is not confirmed it puts the names back. It keeps 28 archives per log (`DS_SURICATA_KEEP`). Run it by hand to rotate now.
-- **Your own job wins.** A rule update or rotation found in your crontab (and scripts it runs), `/etc/crontab`, `/etc/cron.*` or logrotate means nothing is added. Your rotation script only gets `stats.log` added if missing (backup first, undone if `bash -n` fails) and the executable bit. Other forms are reported.
+- **Your own job wins.** A rule update or rotation found in your crontab (and scripts it runs), `/etc/crontab`, `/etc/cron.*` or logrotate means nothing is added. Your rotation script only gets `stats.log` added if missing (backup first, undone if `bash -n` fails) and the executable bit. Other forms are reported. A rules job from an earlier setup is kept too: add `--fail` to it with `crontab -e`.
 - Setup's old daily job is moved to every 6 hours, only if the script is the unedited current one.
 - Nothing is installed if `crontab` is missing (`sudo apt install cron`) or the path contains `%`.
 - Undo: `crontab -e` and delete the lines.

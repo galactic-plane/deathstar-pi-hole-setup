@@ -1238,6 +1238,15 @@ t_ok "the held service is still started, as it was" logged '^docker compose up -
 t_ok "the owner is told it was not pulled" grep -q 'Not pulling prometheus' "${WORK}/s13b.out"
 t_ok "the file still says what the owner wrote" grep -q 'image: prom/prometheus:latest' "${DIR}/docker-compose.yml"
 
+t_section "ntopng pins: what a fresh install asks ntop's repository for"
+# Bumped together with the pins in lib/security_stack.sh: a nightly that rotated out of ntop's repository is a 404
+urls=$(env -u DS_NTOP_APT_BASE -u DS_NTOPNG_DEB_VERSION -u DS_NDPI_DEB_VERSION -u DS_NTOPNG_DATA_DEB_VERSION \
+    bash -c 'source "$1"; ds_ntopng_deb_list | while IFS="|" read -r _ file folder; do
+        ds_ntopng_deb_urls "${file}" "${folder}" | sed -n 1p; done' _ "${T_PI}/lib/security_stack.sh")
+t_eq "the three package URLs" "${urls}" "https://packages.ntop.org/apt/trixie_pi/arm64/ntopng_7.1.261223-30841_arm64.deb
+https://packages.ntop.org/apt/trixie_pi/arm64/ndpi_6.1.0-6278_arm64.deb
+https://packages.ntop.org/apt/trixie_pi/all/ntopng-data_7.1.261223_all.deb"
+
 t_section "ntopng is excluded from pulls by name, not by having a build: section"
 setup_home monitoring-current.yml "${NEW_IMG}" s13c
 install_current_config

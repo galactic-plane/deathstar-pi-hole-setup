@@ -1417,7 +1417,7 @@ _dsy_overwrite() {
 _dsy_suricata_cron_rules() {
     local dir="$1"
     printf '%s\n' "# deathstar-pi-hole-setup: Suricata rule update and reload (lib/system_hardening.sh)"
-    printf '%s\n' "0 4 * * * cd '${dir}' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null"
+    printf '%s\n' "0 4 * * * cd '${dir}' && docker compose exec -T suricata suricata-update --fail --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null"
 }
 
 _dsy_suricata_cron_rotation() {
