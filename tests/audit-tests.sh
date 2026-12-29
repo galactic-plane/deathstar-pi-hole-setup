@@ -1695,6 +1695,12 @@ rules_age $((7 * 86400))
 t_has "rules exactly at 7 days pass" "${OUT}" "[PASS] Suricata's rules were updated 7 days ago"
 rules_age $((7 * 86400 + 1))
 t_has "a second over warns" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 0 hours old"
+t_has "its fix fails when the download does" "${OUT}" "docker compose exec -T suricata suricata-update --fail (reloads them too)"
+reset
+CONTAINER_TABLE="internet-monitoring-suricata-1|internet-monitoring|suricata|running|Up 2 hours"
+state docker.exec.sh "0"
+run check_suricata
+t_has "no rules: the fix fails when the download does" "${OUT}" "docker compose run --rm --no-deps suricata suricata-update --fail, then"
 rules_age $((8 * 86400 - 3600))
 t_has "7 days 23 hours is over a 7-day limit" "${OUT}" "[WARN] Suricata's rules are over the 7-day limit: 7 days and 23 hours old"
 

@@ -1006,7 +1006,10 @@ ds_suricata_ensure_rules() {
     # ends in unquoted exec $@, which word-splits a sh -c script so only its
     # first word runs (bare test, exit 1, no rules, no error). The direct
     # form also lets the entrypoint create a fresh /etc/suricata first.
-    if out=$(_dss_compose run --rm --no-deps -T suricata suricata-update 2>&1); then
+    # --fail is load-bearing too: without it an unreachable ET Open
+    # download still exits 0 with only the bundled rules, and setup
+    # would report the real rule set as loaded (B-049).
+    if out=$(_dss_compose run --rm --no-deps -T suricata suricata-update --fail 2>&1); then
         _dsh_ok "Suricata rules are loaded"
         # A container that was already running only reads rules at start
         if [[ -n "${cid}" ]]; then
@@ -1016,7 +1019,7 @@ ds_suricata_ensure_rules() {
     fi
     printf '%s\n' "${out}" | tail -n 3 | while IFS= read -r line; do _dsh_warn "   ${line}"; done
     _dsh_warn "Could not load the Suricata rules - Suricata runs without detections until they are loaded"
-    _dsh_fix "cd $(ds_monitoring_dir) && docker compose run --rm --no-deps suricata suricata-update"
+    _dsh_fix "cd $(ds_monitoring_dir) && docker compose run --rm --no-deps suricata suricata-update --fail"
     return 1
 }
 

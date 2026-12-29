@@ -22,7 +22,7 @@ This is the house DNS server, so read this first.
 |---|---|
 | The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-25): 74 passed, 15 warnings (open image findings among them), 0 failed. That was the Pi's own audit copy, not the newer one here |
 | Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. No run of the scripts' update and removal guard on the Pi is recorded; its restore path has only run against fakes |
-| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands, **not on the Pi**. Exception: the ntopng pins and the direct `suricata-update` first load were tried by hand on the Pi (2026-12-27) and patched into its copy |
+| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands, **not on the Pi**. Exception: the ntopng pins, the direct first rule load (2026-12-27) and `suricata-update --fail` (2026-12-28) were patched into the Pi's copy by hand |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
 | Gatekeeper actions | "Update Everything" was run live once (EEPROM update reported available: checked only, not staged; no reboot needed). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |

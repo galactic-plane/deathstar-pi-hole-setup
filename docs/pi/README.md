@@ -380,14 +380,14 @@ docker compose build ntopng && docker compose up -d ntopng     # to undo, restor
 
 ### Suricata
 
-Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules unless a running Suricata already has them. If that download fails, `suricata-update` can still succeed with only Suricata's bundled rules; the 04:00 job or the command below fetches ET Open later. Refresh by hand:
+Detection only, never inline. State is in bind mounts `suricata/etc`, `lib` (rules) and `log`, so recreating the container keeps it. Setup loads the Emerging Threats Open rules unless a running Suricata already has them. Keep `--fail`: it makes a failed download an error and leaves the rules on disk alone; without it, `suricata-update` succeeds with only bundled or cached rules. Refresh by hand:
 
 ```bash
 cd ~/internet-monitoring
-docker compose exec -T suricata suricata-update     # downloads and reloads
+docker compose exec -T suricata suricata-update --fail     # downloads and reloads
 ```
 
-If it is not running: `docker compose run --rm --no-deps suricata suricata-update && docker compose restart suricata`. Do not wrap it in `sh -c`: the image's entrypoint splits the script into words.
+If it is not running: `docker compose run --rm --no-deps suricata suricata-update --fail && docker compose restart suricata`. Do not wrap it in `sh -c`: the image's entrypoint splits the script into words.
 
 ### Suricata upkeep
 
@@ -395,11 +395,11 @@ If it is not running: `docker compose run --rm --no-deps suricata suricata-updat
 
 | Job | Cron line |
 |-----|-----------|
-| Rules, 04:00 | `0 4 * * * cd '<dir>' && docker compose exec -T suricata suricata-update --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null` |
+| Rules, 04:00 | `0 4 * * * cd '<dir>' && docker compose exec -T suricata suricata-update --fail --quiet && docker compose exec -T suricata suricatasc -c reload-rules >/dev/null` |
 | Rotation, every 6 h | `30 */6 * * * '<dir>/suricata/rotate-suricata-logs.sh' >/dev/null` |
 
 - The script rotates the four logs, has Suricata reopen them, and only then gzips; if the reopen is not confirmed it puts the names back. It keeps 28 archives per log (`DS_SURICATA_KEEP`). Run it by hand to rotate now.
-- **Your own job wins.** A rule update or rotation found in your crontab (and scripts it runs), `/etc/crontab`, `/etc/cron.*` or logrotate means nothing is added. Your rotation script only gets `stats.log` added if missing (backup first, undone if `bash -n` fails) and the executable bit. Other forms are reported.
+- **Your own job wins.** A rule update or rotation found in your crontab (and scripts it runs), `/etc/crontab`, `/etc/cron.*` or logrotate means nothing is added. Your rotation script only gets `stats.log` added if missing (backup first, undone if `bash -n` fails) and the executable bit. Other forms are reported. A rules job from an earlier setup is kept too: add `--fail` to it with `crontab -e`.
 - Setup's old daily job is moved to every 6 hours, only if the script is the unedited current one.
 - Nothing is installed if `crontab` is missing (`sudo apt install cron`) or the path contains `%`.
 - Undo: `crontab -e` and delete the lines.

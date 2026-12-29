@@ -1660,12 +1660,12 @@ check_suricata() {
             else
                 warn "Suricata's rules are over the ${SURICATA_RULES_MAX_DAYS}-day limit: $((age / 86400)) days and $((age % 86400 / 3600)) hours old"
                 note "Nothing updates them unless suricata-update runs from cron"
-                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
+                fix "cd ~/internet-monitoring && docker compose exec -T suricata suricata-update --fail (reloads them too); schedule it daily: docs/pi/README.md, Suricata upkeep"
             fi
         fi
     else
         warn "Suricata has no rules loaded - it runs without detections"
-        fix "cd ~/internet-monitoring && docker compose run --rm --no-deps suricata suricata-update, then docker compose restart suricata"
+        fix "cd ~/internet-monitoring && docker compose run --rm --no-deps suricata suricata-update --fail, then docker compose restart suricata"
     fi
 
     check_suricata_log_sizes "${C_NAME}"
