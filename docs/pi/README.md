@@ -8,8 +8,8 @@ How to operate the Death Star Pi (scripts, services, security stack) and the gat
 
 **Tested status** (more in the [main README](../../README.md#tested-status)):
 
-- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-25, the Pi's [own copy](#notes)) reported 74 passed, 15 warnings, 0 failed.
-- **Merged is not deployed.** Changes after the 2026-12-23 deploy are not on the Pi. They go there only after the stormtrooper replica passes a full-script test.
+- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-29) reported 91 passed, 13 warnings, 0 failed.
+- **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) was patched on the Pi first and has not had a replica run.
 - `setup.sh` from blank media has not been rehearsed end to end.
 - The encrypted root has booted and been unlocked for real, but no run of the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi is recorded; its boot-file restore has only run against fakes.
 - `bridge/` and `gatekeeper/` were imported byte for byte from the live devices, where they were built and run. Nothing was deployed from this repository, and tests use stand-ins.
@@ -194,7 +194,7 @@ It needs `bash`, `curl` and Docker, and uses `dig`, `ss`, `openssl`, `python3`, 
 ### Notes
 
 - A fresh install warns that Pi-hole does not use Unbound yet; see [Switching Pi-hole to Unbound](#switching-pi-hole-to-unbound).
-- **Two audit copies exist.** The live Pi also runs its own `~/pi-audit.sh` from cron. Nothing syncs them: `push_to_pi.sh` never touches it and `status.sh` never calls it. The repository's copy is ahead (Command tab, watchdog, unlock allowlist, Cleanup, Gatekeeper tab, unscanned and orphaned scan rows are checked only here), so their results can differ; the Pi's copy is not imported.
+- **Two audit copies exist.** The live Pi also runs its own `~/pi-audit.sh` from cron. Nothing syncs them: `push_to_pi.sh` never touches it and `status.sh` never calls it. Copy it over by hand after a change (they matched on 2026-12-29), or their results can differ.
 - **Expected-offline devices:** `TAILNET_EXPECTED_OFFLINE` in the script (default `stormtrooper`), or `DS_AUDIT_TAILNET_IGNORE=name,name` for one run (empty shows all). Offline `tag:initramfs` is expected on an encrypted root.
 - **The exit-node failure is the live Pi's expectation.** If you declined it at setup, run the printed `sudo tailscale set --advertise-exit-node` and approve it, or ignore that line.
 - Thresholds are variables at the top of the script (`FTL_CLOSED_WARN`, `FTL_CLOSED_FAIL`, `RESTART_WARN`, `GRAVITY_MAX_DAYS`, `SURICATA_RULES_MAX_DAYS`, `NETSCAN_MAX_AGE_DAYS`, `IMAGE_SCAN_MAX_AGE_HOURS`, `PROM_FIRST_SCRAPE_GRACE`, `CERT_WARN_DAYS`). `DS_AUDIT_*` overrides paths and ports, mainly for tests.
@@ -228,7 +228,7 @@ Both methods first apply the hardening that asks nothing: journal, X11 off, Mode
 2. Pi-hole is pulled and restarted; gravity (`pihole -g`) once DNS answers.
 3. The [monitoring stack](#how-the-monitoring-stack-is-updated).
 4. Optional Shelly, Starlink and AirGradient folders: `pull`, `up -d --no-deps`, check. **Not pinned**; a failure only warns.
-5. Unused images removed, but never the replaced Unbound image, any `mvance/unbound-rpi` image or any `rollback` tag.
+5. Unused images removed, but never the replaced Unbound image, any `mvance/unbound-rpi` image, any `rollback` tag or a [known local build](#known-local-builds).
 6. The Fing image is pulled after the cleanup (so it survives). The container is never touched; you are told to recreate it, or for the [local patched derivative](#fing-agent) to rebuild it when the base moved.
 7. PADD reinstalled (pinned, SHA-256 checked).
 
@@ -259,9 +259,9 @@ One failing service never skips the others.
 1. Missing security config files are installed; existing ones kept.
 2. An old Unbound is moved first ([checked move](#the-unbound-move)), and only then is the override written.
 3. **ntopng is built, never pulled**, and only when its files, `build:` definition or base image changed ([details](#ntopng)).
-4. Every other service is pulled on its own; a failure keeps the current image. Held services are not pulled.
+4. Every other service is pulled on its own; a failure keeps the current image. Held services and [known local builds](#known-local-builds) are not pulled.
 5. Unbound's edited settings are validated first; invalid or uncheckable means **no restart**. A valid edit recreates it.
-6. Start with `up -d --no-build`. ntopng, held services and services with `build:` start under `--pull never --no-deps` (a missing image fails instead of downloading).
+6. Start with `up -d --no-build`. ntopng, known local builds, held services and services with `build:` start under `--pull never --no-deps` (a missing image fails instead of downloading).
 7. Prometheus is connected to Alertmanager if needed.
 
 ---
@@ -286,7 +286,7 @@ No options. Anything but the exact phrase cancels. The plan is deleted afterward
 | `services` | `internet_monitoring` | **The whole stack including all five security services**, volumes, `~/internet-monitoring` (your Unbound edits too) and the Suricata and image-scan cron jobs |
 | `services` | `shelly_monitoring`, `starlink_monitoring`, `airgradient_monitoring` | Each optional stack |
 | `infrastructure` | `internet_pi_repo` | `~/Repo/internet-pi` |
-| `infrastructure` | `docker` > `cleanup_resources` | Unused Docker resources; keeps the Fing agent and rollback images |
+| `infrastructure` | `docker` > `cleanup_resources` | Unused Docker resources; keeps the Fing agent and rollback images. **With no rollback image and no stopped Fing agent it also deletes [local builds](#known-local-builds) that no container uses**, which no registry can give back |
 | `infrastructure` | `docker` > `remove_completely` | **Danger:** Docker, every container (Fing included), every image (rollbacks too), volumes, `/etc/docker`. Not included by enabling the whole category |
 | `infrastructure` | `ansible` | Ansible venv, `/usr/local/bin` links, collections, config, system packages |
 | `system_modifications` | `hostname` | Original name (`raspberrypi`) |
@@ -454,7 +454,7 @@ A stock install runs `fing/fing-agent:latest`: `update.sh` pulls a newer image a
 
 ## Pinned Images and the Migration
 
-The twelve services of the stack are pinned once, in `lib/stack_versions.sh` (`DS_STACK_IMAGES`); the [Pinned images](../../README.md#pinned-images) table is generated from it. An update never changes a version under you. **Not pinned:** the Fing agent, the optional Shelly and Starlink exporters (whatever their folder's compose file names; internet-pi publishes `9924` and `9451` on every interface), Docker, Tailscale, the ntopng base image, Fastfetch and Rich. The speedtest exporter (abandoned upstream) is pinned by digest.
+The twelve services of the stack are pinned once, in `lib/stack_versions.sh` (`DS_STACK_IMAGES`); the [Pinned images](../../README.md#pinned-images) table is generated from it. An update never changes a version under you. **Not pinned:** the Fing agent, the optional Shelly and Starlink exporters (whatever their folder's compose file names; internet-pi publishes `9924` and `9451` on every interface), Docker, Tailscale, the ntopng base image, Fastfetch and Rich. The speedtest exporter (abandoned upstream) is pinned by digest; a [local build](#known-local-builds) of it counts as current.
 
 **Changing a version:**
 
@@ -479,7 +479,7 @@ The twelve services of the stack are pinned once, in `lib/stack_versions.sh` (`D
 | No log limits | 3 × 10 MB (`x-logging` anchor) |
 | Grafana datasource `basicAuthPassword: foobar` | Removed |
 
-Rules: volumes are never renamed or removed; Prometheus 9090, Grafana 3030 and Pi-hole 53/80/443 are never touched; unknown services are ignored; Unbound is edited only inside its move (a custom or pinned one with faults is only reported; add `logging: *logging` yourself, then recreate and restart Pi-hole). Every rewrite makes `<file>.bak.<timestamp>`, runs `docker compose config -q` and restores on rejection. A current file is left byte-identical. Held services and ntopng are not downloaded by the start either.
+Rules: volumes are never renamed or removed; Prometheus 9090, Grafana 3030 and Pi-hole 53/80/443 are never touched; unknown services are ignored; a [known local build](#known-local-builds) counts as current (never repinned or reported); Unbound is edited only inside its move (a custom or pinned one with faults is only reported; add `logging: *logging` yourself, then recreate and restart Pi-hole). Every rewrite makes `<file>.bak.<timestamp>`, runs `docker compose config -q` and restores on rejection. A current file is left byte-identical. Held services and ntopng are not downloaded by the start either.
 
 ### The Unbound Move
 
@@ -711,7 +711,15 @@ A run of `image_monitor.py daily` rescans and clears stale unknowns.
 
 #### Known local builds
 
-The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2 on a current Python) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image, and `update.sh` leaves a custom one alone. The monitor and Versions read these two and the [Fing derivative](#fing-agent) as **local** (no registry to compare; rebuild when their inputs change), and a `fing-agent-rollback` image as a local rollback. Another image with a registry digest is checked as usual, and a deleted or private repository reads unknown.
+The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2 on a current Python) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image.
+
+`lib/stack_versions.sh` lists them, with `ntopng-arm64`, by name with any tag (`DS_LOCAL_SERVICE_IMAGES`, `DS_LOCAL_BUILD_IMAGE_GLOBS`):
+
+- The `speedtest` service on `deathstar/speedtest-exporter:*` is current: never pulled or repinned. `update.sh` keeps the image and does not rebuild it, so rebuild it by hand after changing its build files. (A `build:` section would make every update rebuild it.)
+- The update's cleanup keeps all of them, and `deathstar/speedtest-exporter-candidate`, even when no container uses them. `remove.sh` does not always ([removal plan](#the-removal-plan)).
+- Any other image of your own, including this build under a registry prefix or on another service, is still reported as before.
+
+The monitor and Versions read these two and the [Fing derivative](#fing-agent) as **local** (no registry to compare; rebuild when their inputs change), and a `fing-agent-rollback` image as a local rollback. Another image with a registry digest is checked as usual, and a deleted or private repository reads unknown.
 
 ### Local AI
 

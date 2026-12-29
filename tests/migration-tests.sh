@@ -1279,6 +1279,44 @@ state alertmanager "prom/alertmanager" old
 state nodeexp "registry.example.net:5000/prom/node-exporter:latest" custom
 state not-a-listed-service "anything/at-all:latest" custom
 
+#===============================================================================
+t_section "known local builds: current on their own service only, whatever the tag of the rebuild"
+#===============================================================================
+state speedtest "deathstar/speedtest-exporter:2.1.2-local3" current
+state speedtest "deathstar/speedtest-exporter:2.1.2-local4" current
+state speedtest "deathstar/speedtest-exporter-candidate:2.1.2-local3" custom
+state speedtest "registry.example.net/deathstar/speedtest-exporter:2.1.2-local3" custom
+state speedtest "registry.example.net/mirror/speedtest-exporter:1.2.3" custom
+state nodeexp "deathstar/speedtest-exporter:2.1.2-local3" custom
+
+# local_glob <image> <status>: 0 it is a known local build, 1 it is not (anything else: the check did not run)
+local_glob() {
+    t_eq "local-build check of ${1}" "$(ds_is_local_build_image "$1" >/dev/null 2>&1; echo $?)" "$2"
+}
+local_glob "deathstar/speedtest-exporter:2.1.2-local3" 0
+local_glob "deathstar/speedtest-exporter-candidate:2.1.2-local4" 0
+local_glob "deathstar/nmap:7.993-alpine3.25.1-patched" 0
+local_glob "ntopng-arm64:7.1" 0
+local_glob "$(ds_stack_image grafana)" 1
+local_glob "$(ds_stack_image speedtest)" 1
+local_glob "deathstar/other:1" 1
+local_glob "example/deathstar/nmap:1" 1
+
+new_home
+place monitoring-current.yml
+sed -i "s|image: $(ds_stack_image speedtest)|image: deathstar/speedtest-exporter:2.1.2-local3|" "${MON}/docker-compose.yml"
+cp "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
+t_has "(the fixture runs the local speedtest)" "$(svc_block "${MON}/docker-compose.yml" speedtest)" "image: deathstar/speedtest-exporter:2.1.2-local3"
+run_mon --unbound --check
+t_eq "the local speedtest is not left alone as unknown" "${DSM_LEFT_ALONE}" 0
+t_lacks "and is not reported" "${OUTTEXT}" "is not a tag this repo knows"
+run_mon --unbound
+t_ok "it is never repinned: the file is byte for byte the same" cmp "${MON}/docker-compose.yml" "${T_TMP}/orig.yml"
+sed -i "s|image: deathstar/speedtest-exporter:2.1.2-local3|image: ghcr.io/example/speedtest:1|" "${MON}/docker-compose.yml"
+run_mon --unbound --check
+t_eq "another image of the owner's own is still left alone" "${DSM_LEFT_ALONE}" 1
+t_has "and named" "${OUTTEXT}" "speedtest: image ghcr.io/example/speedtest:1 is not a tag this repo knows"
+
 new_home
 write_base <<'YAML'
 services:

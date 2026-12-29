@@ -543,6 +543,24 @@ t_has "a missing README fails" "${IN_OUT}" "FAILS=1"
 t_has "and the message says so" "${IN_OUT}" "README.md not found"
 
 #-------------------------------------------------------------------------------
+t_section "A floating speedtest tag fails; only the digest-pinned form is excused"
+#-------------------------------------------------------------------------------
+
+# floating_check <image>: check_no_floating_tags over one compose line, with this repository's version list
+floating_check() {
+    printf '    image: %s\n' "$1" >"${T_TMP}/floating.yml"
+    IN_DIR="${T_ROOT}"
+    in_script "SHIPPED_FILES=('${T_TMP}/floating.yml'); check_no_floating_tags; echo \"FAILS=\${FAILED_CHECKS}\""
+    IN_DIR="${T_TMP}"
+}
+floating_check "miguelndecarvalho/speedtest-exporter:latest"
+t_has "speedtest:latest fails" "${IN_OUT}" "FAILS=1"
+floating_check "miguelndecarvalho/speedtest-exporter"
+t_has "an untagged speedtest fails" "${IN_OUT}" "FAILS=1"
+floating_check "miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed"
+t_has "the digest-pinned form passes" "${IN_OUT}" "FAILS=0"
+
+#-------------------------------------------------------------------------------
 t_section "Ansible may only be installed with a version named, PADD at its pin"
 #-------------------------------------------------------------------------------
 
