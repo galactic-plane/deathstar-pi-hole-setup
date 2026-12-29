@@ -543,7 +543,7 @@ t_has "a missing README fails" "${IN_OUT}" "FAILS=1"
 t_has "and the message says so" "${IN_OUT}" "README.md not found"
 
 #-------------------------------------------------------------------------------
-t_section "Ansible and PADD may only be installed at their pinned versions"
+t_section "Ansible may only be installed with a version named, PADD at its pin"
 #-------------------------------------------------------------------------------
 
 # check_tools_in <dir>: check_pinned_tools over the scratch repository (or this one)
@@ -570,8 +570,11 @@ for line in 'curl -sSL https://raw.githubusercontent.com/pi-hole/PADD/master/pad
     tools_repo "tools-${n}" "${line}"
     t_has "fails: ${line}" "${IN_OUT}" "FAILS=1"
 done
-tools_repo tools-pinned '"${venv}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" "ansible==${DS_ANSIBLE_VERSION}"'
-t_has "the pinned install passes" "${IN_OUT}" "FAILS=0"
+for target in DS_ANSIBLE_VERSION target_version target_ansible_version; do
+    line="\"\${venv}/bin/pip\" install \"resolvelib>=0.5.3,<1.1.0\" \"ansible==\${${target}}\""
+    tools_repo "tools-${target}" "${line}"
+    t_has "passes: ${line}" "${IN_OUT}" "FAILS=0"
+done
 tools_repo tools-comment '# pip install ansible (how it was before the pin)'
 t_has "a comment does not count" "${IN_OUT}" "FAILS=0"
 

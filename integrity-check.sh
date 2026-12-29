@@ -1926,10 +1926,10 @@ check_template_log_limits() {
 #-------------------------------------------------------------------------------
 # The tools pinned outside the compose stacks
 #-------------------------------------------------------------------------------
-# Ansible and PADD come at the versions of lib/stack_versions.sh: a script that installs them any other way would
-# move past the pin without anyone changing the list
+# lib/stack_versions.sh holds Ansible's floor and PADD's pin. Ansible is only installed with a version named (the
+# floor, or a newer one already there) and PADD at its pin: any other install would float past the list
 check_pinned_tools() {
-    local name="Ansible and PADD are installed at the pinned versions"
+    local name="Ansible installs name a version and PADD is the pinned release"
     local file found="" hits pins
     local float_re='pi-hole/PADD/(master|development)|ansible-galaxy[^|;&]*--upgrade'
     float_re+='|pip[^|;&]*[[:space:]]install[[:space:]]+([^|;&]*[[:space:]])?"?ansible(["[:space:]]|$)'
