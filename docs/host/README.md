@@ -68,9 +68,9 @@ Debian 13 replica (on stormtrooper). No script enforces this.
 4. Only then, against the live Pi: `./push_to_pi.sh --check-drift`, then `./push_to_pi.sh`.
 5. On the Pi, run `./pi-audit.sh`.
 
-`setup.sh` and `update.sh` can reboot. On an encrypted root a rebooted Pi waits for its passphrase, and the
-deliberate test reboot unlocked from the gatekeeper's page **is still pending**. Read about
-[remote unlock](../pi/README.md) first.
+`setup.sh` and `update.sh` can reboot. On an encrypted root a rebooted Pi waits for its passphrase. The
+gatekeeper's page has unlocked it after one deliberate restart (2026-12-29); keep SSH to the initramfs working
+as the fallback. Read about [remote unlock](../pi/README.md#encrypted-root-and-remote-unlock) first.
 
 **Not in the deploy set:** `bridge/` and `gatekeeper/`. Their source is imported byte for byte from the live
 devices: fix on the device first, then re-import. See [bridge](../../bridge/README.md) and

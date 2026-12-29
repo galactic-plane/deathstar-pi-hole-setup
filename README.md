@@ -12,7 +12,7 @@ Scripts and source for a home-network server on a Raspberry Pi 5: Pi-hole ad-blo
 
 No script here installs the extras. `setup.sh` and `update.sh` only schedule the image scan once you have deployed it, and `remove.sh` can remove those cron jobs.
 
-![Home lab overview: LAN clients, router, internet and Tailscale; the admin devices (phone, PC, stormtrooper); deathstar.core with Pi-hole and Unbound, the Bridge, the Docker monitoring stack, local AI, Tor and its encrypted root; the gatekeeper appliance with its unlock page and status and control API; and the change process, with the unlock test reboot still pending.](docs/images/home-lab-diagram.png)
+![Home lab overview: LAN clients, router, internet and Tailscale; the admin devices (phone, PC, stormtrooper); deathstar.core with Pi-hole and Unbound, the Bridge, the Docker monitoring stack, local AI, Tor and its encrypted root; the gatekeeper appliance with its unlock page and status and control API; and the change process, noting that the gatekeeper unlock was proven end to end on 2026-12-29.](docs/images/home-lab-diagram.png)
 
 ## Tested status
 
@@ -20,19 +20,19 @@ This is the house DNS server, so read this first.
 
 | What | Status |
 |---|---|
-| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-29): 91 passed, 13 warnings (open image findings among them), 0 failed |
-| Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. No run of the scripts' update and removal guard on the Pi is recorded; its restore path has only run against fakes |
-| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The scripts at `8125e33` were copied to the Pi on 2026-12-29, then the local-build handling was patched into that copy by hand. No `setup.sh` or `remove.sh` run from them is recorded there |
+| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-29, after a restart): 92 passed, 12 warnings (open image findings among them), 0 failed |
+| Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. `update.sh` passed the scripts' boot-file guard on the Pi on 2026-12-29. No `remove.sh` run is recorded there, and the guard's restore path has only run against fakes |
+| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The Pi's copies were verified byte-identical to `d3ef8f2` on 2026-12-29. No `setup.sh` or `remove.sh` run from them is recorded there |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
 | Gatekeeper actions | "Update Everything" was run live once (EEPROM update reported available: checked only, not staged; no reboot needed). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
-| Unlocking from the gatekeeper page | **Not proven.** The test reboot on 2026-12-26 failed: SSH gave `cryptroot-unlock` no terminal. Fixed on the appliance (`ssh -tt`), not yet re-tested. **The deliberate test reboot is still pending**; unlocking by hand over SSH is the proven way |
+| Unlocking from the gatekeeper page | **Proven once, 2026-12-29:** the owner restarted the Pi, the page unlocked its encrypted root and the Pi was verified healthy. A 2026-12-26 attempt had failed until `ssh -tt` gave `cryptroot-unlock` a terminal. One restart does not prove every reboot, power cut or enrolled device: keep SSH to the initramfs working as the fallback |
 | `./setup.sh` on blank media | Not rehearsed end to end |
-| `./update.sh` on a real older install | One Docker-method run on the production Pi (2026-12-29) exited 0 and found local-build faults, since fixed; **not re-run since**. Otherwise unit tests and fixtures |
+| `./update.sh` on a real older install | One Docker-method run on the production Pi (2026-12-29) exited 0 and found local-build faults. They are fixed, but `update.sh` has **not** been re-run there since. Otherwise unit tests, fixtures and the replica |
 | Host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh`) | No unit suite |
 | Other Pi models and OS releases | Untested |
 
-**Merged is not deployed.** Code goes to the Pi only after a throwaway Debian 13 replica (on stormtrooper) passes a full run of setup, remove, status, update and audit. The last run (2026-12-29, `8125e33`, rootless on amd64) passed, except that the arm64 ntopng image cannot build there. The local-build handling was patched on the Pi first and has not had a replica run.
+**Merged is not deployed.** Code goes to the Pi only after a throwaway Debian 13 replica (on stormtrooper) passes a full run of setup, remove, status, update and audit. The last run (2026-12-29, `d3ef8f2`, rootless on amd64), local-build handling included, passed apart from what such a container cannot do: the arm64 ntopng image does not build (the one audit failure, beside 40 passes and 2 warnings), and `remove.sh` could not undo the container's own mounts and hostname.
 
 ## Quick start
 
@@ -104,7 +104,7 @@ While it is off, rebooting or mid-update, devices that only know the Pi cannot r
 - There is no automatic unlock, on purpose. **After every reboot or power cut the Pi waits, and DNS is down, until you unlock it** (SSH to its initramfs and run `cryptroot-unlock`, or use the gatekeeper's unlock page).
 - `setup.sh`, `update.sh` and `remove.sh` check the boot files around their own package operations. `unattended-upgrades` and anything you install by hand are **outside that guard**: run `./pi-audit.sh` after such a change and before a planned reboot.
 - Do not reboot while the audit's disk encryption section fails.
-- **The deliberate test reboot unlocked from the gatekeeper page is still pending.** Do not rely on the page as your only way in: keep SSH to the initramfs working.
+- The gatekeeper page unlocked the Pi after one deliberate restart (2026-12-29). **Do not rely on the page as your only way in:** keep SSH to the initramfs working.
 - The gatekeeper's SD card is not encrypted. It holds the SSH unlock key, so someone who takes or swaps the card could serve a look-alike page that captures the passphrase.
 
 ### Passkeys and secrets
@@ -144,7 +144,7 @@ It is meant to hold no secrets, but it does hold some of the owner's details:
 - `bridge/` names local host names (`*.empire`, `deathstar.core`, `gatekeeper`, `stormtrooper`), the user (`r2-d2`), the printer model, the default speaker's room and the owner's first name.
 - `gatekeeper/` names its user (`gate-keeper`), the Bridge address and the LAN range its API accepts. The docs name `unlock.empire` and `gatekeeper.gate`.
 - The Fing derivative's definition and docs say the owner's Fing agent still carries an end-of-life OpenSSL.
-- The diagram also shows the router's host name, device names and operating systems, that the internet connection is behind carrier-grade NAT, the weekly backup, and the pending test.
+- The diagram also shows the router's host name, device names and operating systems, that the internet connection is behind carrier-grade NAT, the weekly backup, and the date the gatekeeper unlock was proven.
 
 Do not add your own addresses: keep them in `.env` or on the device.
 

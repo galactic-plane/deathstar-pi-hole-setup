@@ -6,7 +6,7 @@ The gatekeeper is a **second Pi**, not the Death Star Pi. It serves the unlock p
 - This folder is a byte-for-byte copy of the live appliance. Never edit it here: fix on the appliance first, then re-import.
 - The appliance was built by hand. **No script in this repository installs or deploys it**, `push_to_pi.sh` skips this folder, and `setup.sh`, `update.sh` and `remove.sh` refuse to run on it.
 - Never commit the API `token`, or the unlock page's `local_config.json`, `enrolled.db` (or its backups), `cert.pem`, `key.pem`, SSH unlock key or `initramfs_known_hosts`.
-- The deliberate test reboot unlocked from the page is **still pending**.
+- The page unlocked the Death Star Pi after one deliberate restart (2026-12-29). That does not prove every reboot, power cut or device: keep SSH to the initramfs working.
 
 | File | Installed as |
 |------|--------------|

@@ -8,13 +8,13 @@ How to operate the Death Star Pi (scripts, services, security stack) and the gat
 
 **Tested status** (more in the [main README](../../README.md#tested-status)):
 
-- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-29) reported 91 passed, 13 warnings, 0 failed.
-- **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) was patched on the Pi first and has not had a replica run.
+- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-29, after a restart) reported 92 passed, 12 warnings, 0 failed.
+- **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) passed that test and is on the Pi, but `update.sh` has not been re-run there since.
 - `setup.sh` from blank media has not been rehearsed end to end.
-- The encrypted root has booted and been unlocked for real, but no run of the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi is recorded; its boot-file restore has only run against fakes.
+- The encrypted root has booted and been unlocked for real, and `update.sh` passed the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi on 2026-12-29. The guard's boot-file restore has only run against fakes.
 - `bridge/` and `gatekeeper/` were imported byte for byte from the live devices, where they were built and run. Nothing was deployed from this repository, and tests use stand-ins.
 - The gatekeeper's "Update Everything" was run live once (an EEPROM update was reported available: check only, not staged; no reboot needed). Its "CLEAN EVERYTHING" has **not** been run live.
-- **The deliberate unlock test reboot (the unlock page unlocking the core after a reboot) is still pending**; the 2026-12-26 attempt failed and was [fixed](#tested-status-and-known-gaps).
+- **The unlock page is proven once:** on 2026-12-29 it unlocked the core after a deliberate restart ([details](#tested-status-and-known-gaps)). Keep SSH to the initramfs working as the fallback.
 
 ## Script Overview
 
@@ -649,7 +649,7 @@ The second tab (`GET /api/command`, cached about 30 s). **Family Status** takes 
 | Card | Says |
 |------|------|
 | Exit node | Tailscale advertises it, forwarding and health |
-| Unlock | Gatekeeper services and the enrolled devices, with Enroll, Enable, Disable and Revoke (LAN or tailnet addresses; each asks first). Yellow at best until the test reboot. A stale or unreachable gatekeeper is down, its list unknown |
+| Unlock | Gatekeeper services and the enrolled devices, with Enroll, Enable, Disable and Revoke (LAN or tailnet addresses; each asks first). Yellow at best: the live code [still calls the test reboot pending](#bridge-known-gaps). A stale or unreachable gatekeeper is down, its list unknown |
 | Backup | Green only from a `backup_proof.json` marker (`{"ok": true, "last_success": "YYYY-MM-DD"}`, at most 8 days old, else yellow). A date in `backup_record.json` (`{"last_known": "YYYY-MM-DD"}`) reads yellow, recorded but not live. Neither, a future date or an unreadable file: unknown. Both files stay on the Pi |
 | Updates | Green only when the Pi, the gatekeeper and the containers are proven current; known local builds are counted apart |
 | Clients | Fing devices, named from `known_devices` or make and model; no IP or MAC is sent |
@@ -767,6 +767,7 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - Watchdog: earlier busy checks still count after a gap in its runs.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 - Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
+- Command tab: the Unlock card and its copyable diagnostics still report the unlock test reboot as pending, although it was [proven](#tested-status-and-known-gaps) on 2026-12-29.
 
 ---
 
@@ -859,7 +860,7 @@ Never commit `token`, `local_config.json`, `enrolled.db` or its backups, certifi
 
 ### Tested status and known gaps
 
-The page and API were built and run on the live appliance. **The end-to-end proof, a deliberate reboot of the Death Star Pi unlocked from this page, is still pending.** The 2026-12-26 attempt failed (no terminal for `cryptroot-unlock`); the fix is on the appliance and unit-tested here, and SSH by hand is the proven way. The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
+The page and API were built and run on the live appliance. **End to end is proven once:** on 2026-12-29 the owner restarted the Death Star Pi, this page unlocked it, and the Pi was verified healthy. The 2026-12-26 attempt had failed (no terminal for `cryptroot-unlock`, fixed with `ssh -tt`). One restart does not prove every reboot, power cut or enrolled device, so keep SSH to the initramfs working. The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
 
 Minor, accepted for now: with two silently unreachable routes the status probes can push an attempt past the page's 180 s (it then reports not verified up). Only a whole echo of the passphrase is removed from the SSH output, so if the far end echoed it in pieces, a passphrase containing a verdict phrase (such as `bad password`) could be misread; `cryptroot-unlock` reads with echo off.
 
