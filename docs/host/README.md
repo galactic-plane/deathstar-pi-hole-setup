@@ -169,7 +169,7 @@ including a failed remote command or running as root.
 | Syntax and structure | `bash -n`, Python compile, and structure checks on the scripts listed in `config.json` |
 | ShellCheck | All checks, style severity. Errors fail; milder findings warn |
 | Security Stack | Unbound settings and `unbound-checkconf`, the security compose file, ntopng built and never pulled, no secrets or key files, no personal email or real network address, no sudoers automation, no port 3000 firewall rule |
-| Container Versions | Compose template and the main README's image table against `lib/stack_versions.sh`, no stray or floating tags, log limits, the Unbound healthcheck, pinned Ansible and PADD |
+| Container Versions | Compose template and the main README's image table against `lib/stack_versions.sh`, no stray or floating tags, log limits, the Unbound healthcheck, no Ansible install without a version, no floating PADD |
 | Deploy Set | `config.json` lists against the real deploy set; self-test of the drift logic |
 | Unit Tests | Every `tests/*-tests.sh`, in parallel, 600 s limit each |
 | `--urls`, `--drift` | Package URLs (headers only); Pi drift over key-only SSH |
@@ -210,7 +210,7 @@ says nothing about a real Pi or appliance**.
 | `suricata` | Cron jobs, log rotation and the first rule load |
 | `swap` | The checked Unbound move, rollback, playbook guard, ntopng rebuilds and package pins |
 | `system` | Journal, SSH X11, Docker log defaults, ModemManager, tools, image scan cron |
-| `unlock` | Boot-file guard on an encrypted root; pinned Ansible and PADD |
+| `unlock` | Boot-file guard on an encrypted root; the Ansible version floor and pinned PADD |
 
 - A suite names what it skips when a tool is missing, such as `jq`, `node`, `openssl`, `python3`, `visudo` or
   Docker Compose.

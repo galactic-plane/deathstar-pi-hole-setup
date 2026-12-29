@@ -313,7 +313,7 @@ update_fastfetch() {
 # An OS upgrade (e.g. Debian bookworm -> trixie) changes the Python version
 # the venv was built with, which leaves it broken until it is recreated.
 update_ansible_venv() {
-    local log_file
+    local log_file installed decision target_version
     if [[ ! -d "${ANSIBLE_VENV}" ]]; then
         if command -v ansible >/dev/null 2>&1; then
             print_warning "⚠️ Ansible found outside ${ANSIBLE_VENV} - leaving it to apt/pip"
@@ -328,19 +328,34 @@ update_ansible_venv() {
     # upgrade the venv's python may still start but point at a newer Python
     # whose site-packages folder is empty.
     if ! "${ANSIBLE_VENV}/bin/python" -c "import pip, ansible" >/dev/null 2>&1; then
+        # B-050: DS_ANSIBLE_VERSION is a floor. Preserve a newer installed
+        # version across a rebuild; never let a stale floor downgrade it.
+        installed=$(ds_ansible_installed_version "${ANSIBLE_VENV}" || true)
+        decision=$(ds_ansible_floor_decision "${installed}")
+        # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
+        target_version="${DS_ANSIBLE_VERSION}"
+        if [[ "${decision}" == "newer" ]]; then
+            target_version="${installed}"
+            print_warning "⚠️ Ansible ${installed} is newer than the floor ${DS_ANSIBLE_VERSION} - rebuilding at ${installed}, not downgrading"
+            UPDATE_ATTENTION+=("Ansible ${installed} is newer than the floor ${DS_ANSIBLE_VERSION} in lib/stack_versions.sh - kept; bump the floor when ready")
+        elif [[ "${decision}" == "unknown" && -n "${installed}" ]]; then
+            print_warning "⚠️ Ansible version '${installed}' cannot be compared with the floor ${DS_ANSIBLE_VERSION} - leaving the broken venv untouched rather than risk a downgrade"
+            UPDATE_ATTENTION+=("Ansible venv is broken and its version '${installed}' cannot be compared with the floor ${DS_ANSIBLE_VERSION} - not rebuilt")
+            rm -f "${log_file}"
+            return 0
+        fi
         print_warning "⚠️ Ansible's virtual environment is broken (usually after an OS upgrade changed the Python version) - rebuilding it..."
         if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import venv" >/dev/null 2>&1; then
             sudo apt install -y python3-venv python3-full >/dev/null 2>&1 || true
         fi
         rm -rf "${ANSIBLE_VENV}"
-        # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
         if python3 -m venv "${ANSIBLE_VENV}" >>"${log_file}" 2>&1 && \
            "${ANSIBLE_VENV}/bin/pip" install --upgrade pip >>"${log_file}" 2>&1 && \
-           "${ANSIBLE_VENV}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" "ansible==${DS_ANSIBLE_VERSION}" >>"${log_file}" 2>&1; then
+           "${ANSIBLE_VENV}/bin/pip" install "resolvelib>=0.5.3,<1.1.0" "ansible==${target_version}" >>"${log_file}" 2>&1; then
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible" /usr/local/bin/ansible
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible-playbook" /usr/local/bin/ansible-playbook
             sudo ln -sf "${ANSIBLE_VENV}/bin/ansible-galaxy" /usr/local/bin/ansible-galaxy
-            print_success "✅ Ansible virtual environment rebuilt (Ansible ${DS_ANSIBLE_VERSION})"
+            print_success "✅ Ansible virtual environment rebuilt (Ansible ${target_version})"
         else
             print_warning "⚠️ Could not rebuild Ansible's virtual environment. Last output:"
             tail -n 15 "${log_file}"
@@ -349,10 +364,22 @@ update_ansible_venv() {
         return 0
     fi
 
-    local installed
-    installed=$("${ANSIBLE_VENV}/bin/python" -c 'import importlib.metadata as m; print(m.version("ansible"))' 2>/dev/null || true)
-    if [[ "${installed}" == "${DS_ANSIBLE_VERSION}" ]]; then
-        print_success "✅ Ansible is at the pinned version (${DS_ANSIBLE_VERSION})"
+    installed=$(ds_ansible_installed_version "${ANSIBLE_VENV}" || true)
+    decision=$(ds_ansible_floor_decision "${installed}")
+    if [[ "${decision}" == "equal" ]]; then
+        print_success "✅ Ansible is at the floor version (${DS_ANSIBLE_VERSION})"
+        rm -f "${log_file}"
+        return 0
+    fi
+    if [[ "${decision}" == "newer" ]]; then
+        print_warning "⚠️ Ansible ${installed} is newer than the floor ${DS_ANSIBLE_VERSION} - keeping it, not downgrading"
+        UPDATE_ATTENTION+=("Ansible ${installed} is newer than the floor ${DS_ANSIBLE_VERSION} in lib/stack_versions.sh - kept; bump the floor when ready")
+        rm -f "${log_file}"
+        return 0
+    fi
+    if [[ "${decision}" == "unknown" ]]; then
+        print_warning "⚠️ Ansible version '${installed:-unknown}' cannot be compared with the floor ${DS_ANSIBLE_VERSION} - leaving it untouched rather than risk a downgrade"
+        UPDATE_ATTENTION+=("Ansible version '${installed:-unknown}' cannot be compared with the floor ${DS_ANSIBLE_VERSION} - not changed")
         rm -f "${log_file}"
         return 0
     fi
@@ -1335,7 +1362,7 @@ main() {
     echo
     echo -e "${BLUE}📊 Updated Components:${NC}"
     echo -e "  • System packages (apt update/upgrade)"
-    echo -e "  • Ansible (${DS_ANSIBLE_VERSION}, the version pinned in lib/stack_versions.sh)"
+    echo -e "  • Ansible (floor ${DS_ANSIBLE_VERSION} in lib/stack_versions.sh; newer is kept, never downgraded)"
     echo -e "  • System hardening (persistent journal, SSH, UFW upkeep, Suricata cron jobs, Docker log defaults)"
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         echo -e "  • Raspberry Pi 5 optimizations verified"
@@ -1379,7 +1406,7 @@ main() {
     echo -e "  • Check the security services any time with ${BLUE}./status.sh${NC}"
     echo -e "  • Monitor logs for any issues: ${BLUE}docker logs <container_name>${NC}"
     echo -e "  • System packages have been updated to latest versions"
-    echo -e "  • Ansible is at its pinned version"
+    echo -e "  • Ansible is at or above its floor version (newer is kept)"
     if [[ "${PI5_DETECTED}" == "true" ]]; then
         echo -e "  • Use ${BLUE}padd${NC} command to view updated Pi-hole dashboard"
         echo -e "  • Monitor Pi 5 performance: ${BLUE}htop${NC} or ${BLUE}iotop${NC}"

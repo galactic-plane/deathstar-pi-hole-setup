@@ -22,13 +22,13 @@ This is the house DNS server, so read this first.
 |---|---|
 | The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-25): 74 passed, 15 warnings (open image findings among them), 0 failed. That was the Pi's own audit copy, not the newer one here |
 | Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. No run of the scripts' update and removal guard on the Pi is recorded; its restore path has only run against fakes |
-| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands, **not on the Pi**. Exception: the ntopng pins, the direct first rule load (2026-12-27) and `suricata-update --fail` (2026-12-28) were patched into the Pi's copy by hand |
+| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands, **not on the Pi**. Exception: the ntopng pins, the direct first rule load (2026-12-27), `suricata-update --fail` (2026-12-28) and the Ansible floor (2026-12-29, no full script run recorded) were patched into the Pi's copy by hand |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
 | Gatekeeper actions | "Update Everything" was run live once (EEPROM update reported available: checked only, not staged; no reboot needed). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
 | Unlocking from the gatekeeper page | **Not proven.** The test reboot on 2026-12-26 failed: SSH gave `cryptroot-unlock` no terminal. Fixed on the appliance (`ssh -tt`), not yet re-tested. **The deliberate test reboot is still pending**; unlocking by hand over SSH is the proven way |
 | `./setup.sh` on blank media | Not rehearsed end to end |
-| `./update.sh` on a real older install | No run recorded; covered by unit tests and fixtures |
+| `./update.sh` on a real older install | No completed run recorded (one on 2026-12-29 was stopped after it downgraded Ansible; since fixed, not re-run); covered by unit tests and fixtures |
 | Host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh`) | No unit suite |
 | Other Pi models and OS releases | Untested |
 
@@ -150,7 +150,7 @@ Do not add your own addresses: keep them in `.env` or on the device.
 
 ## Pinned images
 
-These versions are written once, in [`lib/stack_versions.sh`](deathstar-pi-hole-setup/lib/stack_versions.sh), which also pins Ansible and PADD. After a bump, run `source deathstar-pi-hole-setup/lib/stack_versions.sh && ds_stack_markdown_table` and paste the output between the markers; `./integrity-check.sh` fails if they disagree.
+These versions are written once, in [`lib/stack_versions.sh`](deathstar-pi-hole-setup/lib/stack_versions.sh), which also pins PADD exactly and sets the [Ansible floor](docs/pi/README.md#ansible-version) (15.1.0: a newer version is kept, not downgraded). After a bump, run `source deathstar-pi-hole-setup/lib/stack_versions.sh && ds_stack_markdown_table` and paste the output between the markers; `./integrity-check.sh` fails if they disagree.
 
 <!-- stack-versions:begin -->
 

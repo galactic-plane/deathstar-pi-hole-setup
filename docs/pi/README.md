@@ -67,7 +67,7 @@ The last completed state is on the first line of `~/.deathstar_setup_state` (plu
 | 2 | `CORE_PACKAGES` | `git curl wget dnsutils python3-pip net-tools vim unzip htop` (`iotop` on a Pi 5) |
 | 3 | `FASTFETCH_INSTALL` | Fastfetch |
 | 4-5 | `DOCKER_INSTALL`, `DOCKER_VERIFY` | get.docker.com; adds you to `docker`. A failed verification only warns. Then, on **every** run, the [Docker log defaults](#docker-log-defaults) |
-| 6-7 | `ANSIBLE_INSTALL`, `ANSIBLE_VERIFY` | Pinned Ansible in `~/.local/venv-ansible` |
+| 6-7 | `ANSIBLE_INSTALL`, `ANSIBLE_VERIFY` | Ansible in `~/.local/venv-ansible`, at the [version floor](#ansible-version) or newer |
 | 8 | `PI5_OPTIMIZATIONS` | Memory cgroups, `gpu_mem=16`, console boot target; boot files backed up first |
 | 9 | `RPI_CONNECT_CONSOLE` | [Off unless you opt in](#raspberry-pi-connect) |
 | 10 | `HOSTNAME_CHANGE` | Hostname from `lib/config.json` (`deathstar-core`) and `/etc/hosts` |
@@ -212,7 +212,7 @@ A second run is **not** a no-op: the migration finds nothing, but the full OS up
 ./update.sh
 ```
 
-**Before the menu:** on an encrypted root the [unlock guard](#encrypted-root-and-remote-unlock) checks and saves the boot files first. Then `apt update` and `full-upgrade -y` (failure only warns), Fastfetch, the pinned Ansible venv, Tailscale and its UFW rules, Docker (without Docker only non-Docker updates run; an unusable Docker exits 1), and stack detection.
+**Before the menu:** on an encrypted root the [unlock guard](#encrypted-root-and-remote-unlock) checks and saves the boot files first. Then `apt update` and `full-upgrade -y` (failure only warns), Fastfetch, the [Ansible venv](#ansible-version), Tailscale and its UFW rules, Docker (without Docker only non-Docker updates run; an unusable Docker exits 1), and stack detection.
 
 ```text
 1. Docker Compose method (faster, component-by-component)   <- recommended
@@ -237,6 +237,20 @@ Both methods first apply the hardening that asks nothing: journal, X11 off, Mode
 It ends with `Update Complete!` or `finished, but N item(s) need your attention:` and a list. **Read the list: the exit status is still `0`.** A failed Pi-hole or optional-stack pull, or Pi-hole not answering DNS, is only printed where it happens. A Pi 5 may offer a reboot.
 
 Exit codes: `0` finished, cancelled or declined; `1` root, gatekeeper, no `jq`/`lib/config.json`, missing library, unusable Docker, no stacks, playbook failure or unlock guard. Without Docker: `2` EEPROM update available, else `1` if a check fails.
+
+### Ansible version
+
+`DS_ANSIBLE_VERSION` in `lib/stack_versions.sh` (15.1.0) is a **floor**, not a pin (PADD is pinned exactly). `setup.sh` (when it runs steps 6-7) and `update.sh` treat `~/.local/venv-ansible` like this:
+
+| Ansible in the venv | `setup.sh` | `update.sh` |
+|---|---|---|
+| No venv | Installs the floor | Installs nothing |
+| Older | Installs the floor | Installs the floor |
+| The floor | Keeps it | Keeps it |
+| Newer | Keeps it and warns | Keeps it and lists it for attention |
+| Not plain dotted numbers, such as `15.2.0rc1` | Stops with exit 1; venv untouched, `/usr/local/bin` links already removed | Leaves it and lists it for attention |
+
+A broken venv (usual after an OS upgrade) is rebuilt at the floor, or at the installed version if that is newer; one whose version is in another form is treated as in the last row. **If rebuilding a newer venv fails** (for example, no network), its version is forgotten and the next run installs the floor. Before running either script again, run `~/.local/venv-ansible/bin/pip install "ansible==<that version>"`.
 
 ### How the Monitoring Stack Is Updated
 
@@ -909,7 +923,7 @@ Stack hardening also sets Pi-hole's listening mode to "all" (for Tailscale clien
 | `config_loader.sh` | Loads `config.json`; `ds_refuse_on_gatekeeper` |
 | `log_handler.sh` | Logging |
 | `rich_helper.py`, `rich_installer.sh` | Formatted output |
-| `stack_versions.sh` | Pinned images, Ansible and PADD versions |
+| `stack_versions.sh` | Pinned images and PADD, the [Ansible floor](#ansible-version) and its version checks |
 | `boot_unlock.sh` | Unlock checks and guard (also used by the audit) |
 | `stack_hardening.sh` | Passwords into `.env`, exporter containment, safe compose rewrites |
 | `stack_migration.sh` | [Known-old shape migration](#what-the-migration-changes) |

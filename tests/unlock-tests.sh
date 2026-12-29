@@ -5,7 +5,8 @@
 # Description: Tests of what protects the remote unlock of an encrypted root
 #              (lib/boot_unlock.sh) when update.sh, setup.sh and remove.sh run
 #              package operations, that an unencrypted machine behaves as
-#              before, and of the pinned Ansible and PADD of update.sh.
+#              before, of the Ansible version floor of update.sh and setup.sh
+#              and of the pinned PADD.
 #
 #              The scripts run main unconditionally, so they are never
 #              sourced: their functions are cut out with sed. sudo is a
@@ -981,32 +982,160 @@ bootstrap
 t_ok "unencrypted: as before" grep -q '^sudo apt install -y python3-pip' "${LOG}"
 
 #===============================================================================
-t_section "Ansible is installed at the pinned version only"
+t_section "Ansible: the version is a floor, never downgraded"
 #===============================================================================
-# venv <installed ansible version>: ~/.venv with a python that answers it and a pip that logs
-venv() {
-    rm -rf "${T_TMP}/venv"
-    mkdir -p "${T_TMP}/venv/bin"
-    printf '#!/bin/bash\n[[ "$*" != *importlib* ]] || echo "%s"\nexit 0\n' "$1" >"${T_TMP}/venv/bin/python"
-    printf '#!/bin/bash\necho "pip $*" >>"%s"\n' "${LOG}" >"${T_TMP}/venv/bin/pip"
-    chmod +x "${T_TMP}/venv/bin/python" "${T_TMP}/venv/bin/pip"
-    : >"${LOG}"
+# The floor of these cases, whatever lib/stack_versions.sh says when they run
+REAL_ANSIBLE_FLOOR="${DS_ANSIBLE_VERSION}"
+DS_ANSIBLE_VERSION="15.1.0"
+VENV="${T_TMP}/ansible-home/.local/venv-ansible"
+
+# fake_venv <version in the metadata, or ""> [broken]: a venv with a python that reports the version (a broken
+# one, as after an OS upgrade, fails at everything), a pip that logs and the three commands
+fake_venv() {
+    local name command_rc=0 site="${VENV}/lib/python3.11/site-packages"
+    rm -rf "${VENV}"
+    mkdir -p "${VENV}/bin" "${site}/ansible_core-2.22.1.dist-info"
+    printf 'Version: 2.22.1\n' >"${site}/ansible_core-2.22.1.dist-info/METADATA"
+    if [[ -n "$1" ]]; then
+        mkdir -p "${site}/ansible-$1.dist-info"
+        printf 'Metadata-Version: 2.1\nName: ansible\nVersion: %s\n' "$1" >"${site}/ansible-$1.dist-info/METADATA"
+    fi
+    if [[ "${2:-}" == "broken" ]]; then
+        command_rc=1 # the commands run on that python, so they fail with it
+        printf '#!/bin/bash\nexit 1\n' >"${VENV}/bin/python"
+    else
+        printf '#!/bin/bash\n[[ "$*" != *importlib* ]] || echo "%s"\n' "$1" >"${VENV}/bin/python"
+    fi
+    printf '#!/bin/bash\necho "pip $*" >>"%s"\n' "${LOG}" >"${VENV}/bin/pip"
+    for name in ansible ansible-playbook ansible-galaxy; do
+        printf '#!/bin/bash\nexit %s\n' "${command_rc}" >"${VENV}/bin/${name}"
+    done
+    chmod +x "${VENV}/bin/"*
+    : >"${VENV}/original" # gone once the venv is rebuilt
 }
+# "python3 -m venv <dir>" for the runners below: a new venv with nothing installed in it
+new_venv_python3() {
+    [[ "$1 $2" == "-m venv" ]] || return 0
+    fake_venv ""
+    rm "${VENV}/original"
+}
+
+#-------------------------------------------------------------------------------
+# the helpers of lib/stack_versions.sh
+for case in 14.7.0:older 15.0.9:older 15.1.0:equal 15.2.0:newer 16.0.0:newer :unknown junk:unknown 15.1.0rc1:unknown; do
+    t_eq "floor 15.1.0, installed '${case%:*}'" "$(ds_ansible_floor_decision "${case%:*}" 2>&1)" "${case#*:}"
+done
+fake_venv 15.2.0 broken
+t_eq "a venv whose python fails still reports its version" "$(ds_ansible_installed_version "${VENV}" 2>&1)" "15.2.0"
+fake_venv "" broken
+t_eq "no metadata: no version" "$(ds_ansible_installed_version "${VENV}" 2>/dev/null; echo "rc=$?")" "rc=1"
+
+#-------------------------------------------------------------------------------
+# update.sh
 run_ansible_update() {
+    : >"${LOG}"
+    # shellcheck disable=SC2329  # the mocks are called by the function cut out of update.sh
     (
-        ANSIBLE_VENV="${T_TMP}/venv"
+        ANSIBLE_VENV="${VENV}"
+        UPDATE_ATTENTION=()
+        sudo() { echo "sudo $*" >>"${LOG}"; }
+        python3() { new_venv_python3 "$@"; }
         # shellcheck disable=SC1090
         source <(sed -n '/^update_ansible_venv() {/,/^}/p' "${T_PI}/update.sh")
         update_ansible_venv
+        for item in ${UPDATE_ATTENTION[@]+"${UPDATE_ATTENTION[@]}"}; do
+            echo "ATTENTION: ${item}"
+        done
     ) >"${T_TMP}/ansible.out" 2>&1
 }
-venv "${DS_ANSIBLE_VERSION}"
+fake_venv 14.7.0
 run_ansible_update
-t_eq "at the pin: pip is not run" "$(<"${LOG}")" ""
-venv "12.0.0"
-run_ansible_update
-t_has "another version: the pinned one is installed" "$(<"${LOG}")" "install ansible==${DS_ANSIBLE_VERSION}"
+t_has "update, older: the floor is installed" "$(<"${LOG}")" "install ansible==15.1.0"
 t_lacks "not the newest" "$(<"${LOG}")" "--upgrade"
+fake_venv 15.1.0
+run_ansible_update
+t_eq "update, equal: pip is not run" "$(<"${LOG}")" ""
+t_lacks "and nothing needs attention" "$(<"${T_TMP}/ansible.out")" "ATTENTION:"
+for version in 15.2.0 16.0.0; do
+    fake_venv "${version}"
+    run_ansible_update
+    t_eq "update, newer ${version}: pip is not run" "$(<"${LOG}")" ""
+    t_has "${version}: it warns" "$(<"${T_TMP}/ansible.out")" "WARN: ⚠️ Ansible ${version} is newer than the floor 15.1.0"
+    t_has "${version}: and needs attention" "$(<"${T_TMP}/ansible.out")" "ATTENTION: Ansible ${version} is newer"
+done
+for version in "" 15.x; do
+    fake_venv "${version}"
+    run_ansible_update
+    t_eq "update, unknown '${version}': pip is not run" "$(<"${LOG}")" ""
+    t_ok "'${version}': the venv is left alone" test -e "${VENV}/original"
+    t_has "'${version}': it needs attention" "$(<"${T_TMP}/ansible.out")" "cannot be compared with the floor 15.1.0 - not changed"
+done
+fake_venv 15.2.0 broken
+run_ansible_update
+t_not "update, broken and newer: the venv is rebuilt" test -e "${VENV}/original"
+t_has "at the installed version" "$(<"${LOG}")" "ansible==15.2.0"
+t_lacks "not at the floor" "$(<"${LOG}")" "ansible==15.1.0"
+t_has "and it needs attention" "$(<"${T_TMP}/ansible.out")" "ATTENTION: Ansible 15.2.0 is newer"
+fake_venv 14.7.0 broken
+run_ansible_update
+t_has "update, broken and older: rebuilt at the floor" "$(<"${LOG}")" "ansible==15.1.0"
+fake_venv 15.2.0rc1 broken
+run_ansible_update
+t_ok "update, broken and unparseable: not rebuilt over" test -e "${VENV}/original"
+t_eq "and pip is not run" "$(<"${LOG}")" ""
+t_has "it needs attention" "$(<"${T_TMP}/ansible.out")" "ATTENTION: Ansible venv is broken"
+
+#-------------------------------------------------------------------------------
+# setup.sh, under its own set -e and pipefail
+run_ansible_install() {
+    : >"${LOG}"
+    # shellcheck disable=SC2329  # the mocks are called by the function cut out of setup.sh
+    (
+        set -e -o pipefail
+        HOME="${T_TMP}/ansible-home"
+        sudo() { echo "sudo $*" >>"${LOG}"; }
+        python3() { new_venv_python3 "$@"; }
+        dpkg() { :; }
+        package_installed() { return 0; }
+        is_state_complete() { return 1; }
+        set_state() { echo "STATE: $1"; }
+        print_step() { :; }
+        # shellcheck disable=SC1090
+        source <(sed -n '/^install_ansible() {/,/^}/p' "${T_PI}/setup.sh")
+        install_ansible
+    ) >"${T_TMP}/ansible.out" 2>&1
+    SETUP_RC=$?
+}
+for version in 15.1.0 15.2.0; do
+    fake_venv "${version}"
+    run_ansible_install
+    t_ok "setup, healthy ${version}: the venv is kept" test -e "${VENV}/original"
+    t_lacks "${version}: no pip install" "$(<"${LOG}")" "pip "
+    t_has "${version}: the links are refreshed" "$(<"${LOG}")" "sudo ln -sf ${VENV}/bin/ansible /usr/local/bin/ansible"
+    t_has "${version}: the step is marked done" "$(<"${T_TMP}/ansible.out")" "STATE: ANSIBLE_INSTALL"
+done
+t_has "setup, newer: it warns" "$(<"${T_TMP}/ansible.out")" "WARN: Ansible 15.2.0 is newer than the floor 15.1.0"
+fake_venv 15.2.0 broken
+run_ansible_install
+t_not "setup, newer but broken: the venv is rebuilt" test -e "${VENV}/original"
+t_has "at the installed version" "$(<"${LOG}")" "pip install ansible==15.2.0"
+t_lacks "not at the floor" "$(<"${LOG}")" "ansible==15.1.0"
+for state in healthy broken; do
+    fake_venv 15.2.0rc1 "${state}"
+    run_ansible_install
+    t_eq "setup, unparseable (${state}): refused" "${SETUP_RC}" 1
+    t_ok "${state}: the venv is kept" test -e "${VENV}/original"
+    t_lacks "${state}: no pip install" "$(<"${LOG}")" "pip "
+    t_lacks "${state}: the step is not marked done" "$(<"${T_TMP}/ansible.out")" "STATE:"
+done
+fake_venv 14.7.0
+run_ansible_install
+t_has "setup, older: the floor is installed" "$(<"${LOG}")" "pip install ansible==15.1.0"
+rm -rf "${VENV}"
+run_ansible_install
+t_eq "setup, no venv: it succeeds" "${SETUP_RC}" 0
+t_has "and installs the floor" "$(<"${LOG}")" "pip install ansible==15.1.0"
+DS_ANSIBLE_VERSION="${REAL_ANSIBLE_FLOOR}"
 
 #===============================================================================
 t_section "PADD comes from the pinned release and is checked before it is used"

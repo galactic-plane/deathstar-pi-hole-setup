@@ -979,6 +979,39 @@ install_ansible() {
     
     # Create a virtual environment for Ansible
     local venv_dir="${HOME}/.local/venv-ansible"
+    # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
+    local installed_ansible="" ansible_decision="" target_ansible_version="${DS_ANSIBLE_VERSION}"
+    installed_ansible=$(ds_ansible_installed_version "${venv_dir}" || true)
+    ansible_decision=$(ds_ansible_floor_decision "${installed_ansible}")
+    # B-050: DS_ANSIBLE_VERSION is a floor, not an exact pin. A healthy venv
+    # at or above it is kept; setup must not delete and downgrade a newer
+    # Ansible just because the floor has not been bumped yet.
+    if [[ "${ansible_decision}" == "equal" || "${ansible_decision}" == "newer" ]] && \
+       [[ -x "${venv_dir}/bin/ansible" && -x "${venv_dir}/bin/ansible-playbook" && -x "${venv_dir}/bin/ansible-galaxy" ]] && \
+       "${venv_dir}/bin/ansible" --version >/dev/null 2>&1; then
+        if [[ "${ansible_decision}" == "newer" ]]; then
+            print_warning "Ansible ${installed_ansible} is newer than the floor ${DS_ANSIBLE_VERSION} - keeping it, not downgrading"
+        else
+            print_status "Ansible ${installed_ansible} already meets the floor ${DS_ANSIBLE_VERSION} - keeping the existing virtual environment"
+        fi
+        sudo ln -sf "${venv_dir}/bin/ansible" /usr/local/bin/ansible
+        sudo ln -sf "${venv_dir}/bin/ansible-playbook" /usr/local/bin/ansible-playbook
+        sudo ln -sf "${venv_dir}/bin/ansible-galaxy" /usr/local/bin/ansible-galaxy
+        local kept_resolvelib_version
+        kept_resolvelib_version=$("${venv_dir}/bin/python" -c "import resolvelib; print(resolvelib.__version__)" 2>/dev/null || echo "unknown")
+        print_status "Virtual environment resolvelib version: ${kept_resolvelib_version}"
+        set_state "ANSIBLE_INSTALL"
+        print_success "Ansible installation completed (kept ${installed_ansible})"
+        return 0
+    fi
+    if [[ "${ansible_decision}" == "newer" ]]; then
+        # Newer but broken: rebuild at the installed version, not the floor.
+        target_ansible_version="${installed_ansible}"
+        print_warning "Ansible ${installed_ansible} is newer than the floor ${DS_ANSIBLE_VERSION} but its venv is not healthy - rebuilding at ${installed_ansible}, not downgrading"
+    elif [[ "${ansible_decision}" == "unknown" && -n "${installed_ansible}" ]]; then
+        print_error "Ansible version '${installed_ansible}' cannot be compared with the floor ${DS_ANSIBLE_VERSION} - refusing to replace it and risk a downgrade"
+        return 1
+    fi
     if [[ -d "${venv_dir}" ]]; then
         print_status "Removing existing virtual environment..."
         rm -rf "${venv_dir}"
@@ -991,8 +1024,7 @@ install_ansible() {
     print_status "Installing Ansible with compatible dependencies..."
     "${venv_dir}/bin/pip" install --upgrade pip
     "${venv_dir}/bin/pip" install "resolvelib>=0.5.3,<1.1.0"
-    # shellcheck disable=SC2154  # DS_ANSIBLE_VERSION is defined in lib/stack_versions.sh
-    "${venv_dir}/bin/pip" install "ansible==${DS_ANSIBLE_VERSION}"
+    "${venv_dir}/bin/pip" install "ansible==${target_ansible_version}"
     
     # Create symlinks to make ansible commands available
     print_status "Creating symlinks for Ansible commands..."

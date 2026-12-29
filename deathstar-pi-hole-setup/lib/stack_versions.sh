@@ -97,9 +97,12 @@ DS_LOCAL_BUILD_SERVICES=(ntopng)
 #-------------------------------------------------------------------------------
 # Ansible: the "ansible" package from PyPI, which brings the collections
 # internet-pi's requirements.yml lists, so nothing upgrades them separately.
-# setup.sh installs this version and update.sh keeps the venv at it.
+# DS_ANSIBLE_VERSION is a FLOOR, not an exact pin: setup.sh and update.sh
+# install it when the venv is missing or older, keep an equal version, and
+# keep (with a warning) a newer version. They must never downgrade Ansible
+# just because this floor has not been bumped yet (B-050: 15.1.0 -> 14.7.0).
 # shellcheck disable=SC2034  # read by setup.sh and update.sh
-DS_ANSIBLE_VERSION="14.7.0"
+DS_ANSIBLE_VERSION="15.1.0"
 # PADD (Pi-hole's text dashboard): a release tag of pi-hole/PADD and the
 # SHA-256 of its padd.sh, checked before the script replaces the installed one.
 # Change both together: curl -fsSL <url> | sha256sum (the url is in
@@ -108,6 +111,72 @@ DS_ANSIBLE_VERSION="14.7.0"
 DS_PADD_VERSION="v4.2.0"
 # shellcheck disable=SC2034
 DS_PADD_SHA256="5f62569868b9e081eba539c79c06e504cbb43a59cd0af052783e87b901ec2a24"
+
+#-------------------------------------------------------------------------------
+# Ansible floor helpers (B-050)
+#-------------------------------------------------------------------------------
+# Compare dotted numeric versions. Prints -1, 0 or 1; returns 2 for a version
+# that is not dotted numeric (callers treat that as unknown and do not install
+# over it, because an unparseable version could be newer than the floor).
+ds_version_compare() {
+    local left="${1#v}" right="${2#v}" i l r
+    local -a left_parts right_parts
+    [[ "${left}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 2
+    [[ "${right}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 2
+    IFS='.' read -r -a left_parts <<<"${left}"
+    IFS='.' read -r -a right_parts <<<"${right}"
+    local count=${#left_parts[@]}
+    (( ${#right_parts[@]} > count )) && count=${#right_parts[@]}
+    for ((i=0; i<count; i++)); do
+        l=$((10#${left_parts[i]:-0}))
+        r=$((10#${right_parts[i]:-0}))
+        if (( l < r )); then printf '%s\n' "-1"; return 0; fi
+        if (( l > r )); then printf '%s\n' "1"; return 0; fi
+    done
+    printf '%s\n' "0"
+}
+
+# Print older, equal, newer or unknown for an installed Ansible version
+# against the floor (second argument defaults to DS_ANSIBLE_VERSION).
+ds_ansible_floor_decision() {
+    local installed="${1:-}" floor="${2:-${DS_ANSIBLE_VERSION}}" comparison
+    [[ -n "${installed}" ]] || { printf '%s\n' "unknown"; return 0; }
+    comparison=$(ds_version_compare "${installed}" "${floor}") || {
+        printf '%s\n' "unknown"
+        return 0
+    }
+    case "${comparison}" in
+        -1) printf '%s\n' "older" ;;
+        0) printf '%s\n' "equal" ;;
+        1) printf '%s\n' "newer" ;;
+        *) printf '%s\n' "unknown" ;;
+    esac
+}
+
+# Print the ansible package version in a venv. Falls back to dist-info
+# METADATA so a venv broken by a Python upgrade still reports its version
+# before anything rebuilds (and potentially downgrades) it.
+ds_ansible_installed_version() {
+    local venv_dir="$1" version="" metadata
+    if [[ -x "${venv_dir}/bin/python" ]]; then
+        version=$("${venv_dir}/bin/python" -c \
+            'import importlib.metadata as m; print(m.version("ansible"))' \
+            2>/dev/null || true)
+        if [[ -n "${version}" ]]; then
+            printf '%s\n' "${version}"
+            return 0
+        fi
+    fi
+    for metadata in "${venv_dir}"/lib/python*/site-packages/ansible-*.dist-info/METADATA; do
+        [[ -f "${metadata}" ]] || continue
+        version=$(awk -F': ' '$1 == "Version" {print $2; exit}' "${metadata}" 2>/dev/null || true)
+        if [[ -n "${version}" ]]; then
+            printf '%s\n' "${version}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 #-------------------------------------------------------------------------------
 # Lookups
