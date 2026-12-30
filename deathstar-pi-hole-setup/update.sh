@@ -699,8 +699,9 @@ cleanup_docker() {
     # the monitoring update above does on every run). The other known local
     # builds are kept even when no container uses them at the time
     # (ds_local_build_images): deathstar/speedtest-exporter and its candidate,
-    # and deathstar/nmap, which only the nightly scan's "docker run --rm"
-    # uses, so it looks unused all day and cannot be pulled back either. The
+    # deathstar/nmap, which only the nightly scan's "docker run --rm"
+    # uses, so it looks unused all day and cannot be pulled back either, and
+    # the Fing agent's patched derivative (fing-agent-patched). The
     # rollback images are kept as well (ds_prune_unused_images): the one the
     # last checked Unbound move replaced, any other retired Unbound image (with DNS down the Pi could
     # not pull it again) and any image tagged rollback. (docker system prune

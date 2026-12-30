@@ -13,7 +13,10 @@
 #              the image CVE scan's state (~/image-scan) are not part of the
 #              stack and are always left in place; only the cron jobs setup
 #              added for the scan go with the monitoring stack. Docker cleanup
-#              keeps images tagged as rollback copies.
+#              keeps images tagged as rollback copies and the declared
+#              local-build images (DS_LOCAL_BUILD_IMAGE_GLOBS), which exist in
+#              no registry to pull back; only removing Docker completely -
+#              an explicit, separate plan item - deletes those.
 #
 #              REMOVE_ALL Flag: Set REMOVE_ALL=true at the top of this script
 #              to automatically enable ALL removal options and skip ALL
@@ -90,7 +93,8 @@ else
     echo "Error: lib/stack_hardening.sh is missing - re-run push_to_pi.sh" >&2
     exit 1
 fi
-# ds_rollback_images and ds_prune_unused_images: the Docker cleanup keeps the rollback images
+# ds_rollback_images, ds_local_build_images and ds_prune_unused_images: the Docker
+# cleanup keeps the rollback and declared local-build images
 if [[ -f "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh" ]]; then
     # shellcheck disable=SC1091
     source "$(dirname "${BASH_SOURCE[0]}")/lib/security_stack.sh"
@@ -502,7 +506,7 @@ generate_removal_config() {
           "children": {
             "cleanup_resources": {
               "enabled": false,
-              "description": "Clean up unused Docker images, containers, networks (the Fing agent and rollback images are left in place)"
+              "description": "Clean up unused Docker images, containers, networks (the Fing agent, rollback images and declared local-build images are left in place)"
             },
             "remove_completely": {
               "enabled": false,
@@ -911,10 +915,10 @@ show_enabled_removals() {
         echo -e "  ${RED}🐳 INFRASTRUCTURE:${NC}"
         if is_removal_enabled "${config_file}" ".infrastructure" ||
             is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.cleanup_resources"; then
-            echo "    • Docker cleanup (unused resources; the Fing agent and rollback images are left in place)"
+            echo "    • Docker cleanup (unused resources; the Fing agent, rollback images and declared local-build images are left in place)"
         fi
         if is_removal_enabled "${config_file}" ".infrastructure.children.docker.children.remove_completely"; then
-            echo "    • Docker complete removal (⚠️  DANGER - this also removes the Fing agent and every image, rollback copies included)"
+            echo "    • Docker complete removal (⚠️  DANGER - this also removes the Fing agent and every image, rollback and local-build copies included)"
         fi
         { is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.ansible"; } && echo "    • Ansible"
         { is_removal_enabled "${config_file}" ".infrastructure" || is_removal_enabled "${config_file}" ".infrastructure.children.internet_pi_repo"; } && echo "    • Internet-pi repository"
@@ -1772,11 +1776,15 @@ cleanup_docker() {
     # nothing below touches it. A stopped one would be pruned with the other
     # stopped containers, so then only images, volumes and build cache are
     # cleaned: the agent's container, image, volumes and networks all remain.
-    # Images tagged as rollback copies (and Unbound's) are kept: with one of them
-    # present the steps of "docker system prune -a" run one by one around it.
+    # Images tagged as rollback copies (and Unbound's) and the declared
+    # local-build images (speedtest, its candidate, nmap, ntopng, the Fing
+    # patched derivative) are kept: with any of them present the steps of
+    # "docker system prune -a" run one by one around them, because that
+    # blanket prune would delete a local build no registry can give back.
+    # Only with none of them present is the blanket prune used.
     local fing_running
-    local -a rollback=()
-    mapfile -t rollback < <(ds_rollback_images || true)
+    local -a keep=()
+    mapfile -t keep < <(ds_rollback_images || true; ds_local_build_images || true)
     if fing_running=$(docker inspect --format '{{.State.Running}}' "${FING_CONTAINER}" 2>/dev/null) && [[ "${fing_running}" != "true" ]]; then
         print_warning "⚠️ ${FING_CONTAINER} is stopped - leaving stopped containers and networks alone so it stays in place"
         if ds_prune_unused_images 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
@@ -1785,10 +1793,10 @@ cleanup_docker() {
             print_warning "⚠️ Some Docker cleanup operations may have failed"
             mark_incomplete infrastructure "Docker cleanup: a prune failed"
         fi
-    elif [[ ${#rollback[@]} -gt 0 ]]; then
+    elif [[ ${#keep[@]} -gt 0 ]]; then
         if docker container prune -f 2>/dev/null && docker network prune -f 2>/dev/null &&
             ds_prune_unused_images 2>/dev/null && docker volume prune -f 2>/dev/null && docker builder prune -af 2>/dev/null; then
-            print_success "✅ Cleaned up unused Docker resources; rollback images kept"
+            print_success "✅ Cleaned up unused Docker resources; rollback and local-build images kept"
         else
             print_warning "⚠️ Some Docker cleanup operations may have failed"
             mark_incomplete infrastructure "Docker cleanup: a prune failed"

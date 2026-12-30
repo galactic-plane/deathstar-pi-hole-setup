@@ -1298,6 +1298,9 @@ local_glob "deathstar/speedtest-exporter:2.1.2-local3" 0
 local_glob "deathstar/speedtest-exporter-candidate:2.1.2-local4" 0
 local_glob "deathstar/nmap:7.993-alpine3.25.1-patched" 0
 local_glob "ntopng-arm64:7.1" 0
+local_glob "fing-agent-patched:candidate-20261230-ndt7removed" 0
+local_glob "fing/fing-agent:latest" 1
+local_glob "example/fing-agent-patched:candidate" 1
 local_glob "$(ds_stack_image grafana)" 1
 local_glob "$(ds_stack_image speedtest)" 1
 local_glob "deathstar/other:1" 1

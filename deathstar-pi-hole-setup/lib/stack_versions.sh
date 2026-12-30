@@ -118,12 +118,16 @@ DS_LOCAL_SERVICE_IMAGES=(
 # it looks unused - and a pull of deathstar/nmap cannot bring it back). The
 # speedtest candidate tag is the same build before it is promoted, kept for
 # the same reason. ntopng is named here as well as by service above, so its
-# image survives a cleanup while its container is gone.
+# image survives a cleanup while its container is gone. The Fing agent's
+# patched derivative (stack/internet-monitoring/fing/) is a local build the
+# same way: the running container protects its own tag, but a previous
+# candidate tag looks unused and no registry can give it back.
 DS_LOCAL_BUILD_IMAGE_GLOBS=(
     "deathstar/speedtest-exporter:*"
     "deathstar/speedtest-exporter-candidate:*"
     "deathstar/nmap:*"
     "ntopng-arm64:*"
+    "fing-agent-patched:*"
 )
 
 #-------------------------------------------------------------------------------

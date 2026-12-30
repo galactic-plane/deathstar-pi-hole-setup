@@ -8,9 +8,9 @@ How to operate the Death Star Pi (scripts, services, security stack) and the gat
 
 **Tested status** (more in the [main README](../../README.md#tested-status)):
 
-- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-30) reported 92 passed, 12 warnings, 0 failed.
+- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-30) reported 91 passed, 12 warnings, 0 failed.
 - **Image findings remain (2026-12-30 rescan):** 1 critical and 178 high fixable CVEs, 0 known exploited, mostly Grafana, with no newer image tag. That is upstream lag, not an all-clear. Firefox 162.0.2 is not yet in the Pi's apt (candidate 162.0), so it is not installed.
-- **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) passed that test and is on the Pi, but `update.sh` has not been re-run there since.
+- **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) passed that test and is on the Pi, but `update.sh` has not been re-run there since. `remove.sh`'s matching cleanup rule was made on the Pi on 2026-12-30 and imported from it; as of that day it had run only against a fake `docker`.
 - `setup.sh` from blank media has not been rehearsed end to end.
 - The encrypted root has booted and been unlocked for real, and `update.sh` passed the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi on 2026-12-29. The guard's boot-file restore has only run against fakes.
 - `bridge/` and `gatekeeper/` were imported byte for byte from the live devices, where they were built and run. Nothing was deployed from this repository, and tests use stand-ins.
@@ -277,7 +277,7 @@ nano ~/deathstar_removal_config.json     # set "enabled": true for what to remov
 ./remove.sh                              # 2nd run: shows the plan, then type EXECUTE REMOVAL PLAN
 ```
 
-No options. Anything but the exact phrase cancels. The plan is deleted afterwards; a broken JSON plan exits 1 (delete it). On an encrypted root the second run is under the unlock guard. `REMOVE_ALL=true` in the script enables **every** item, including removing Docker and rebooting, and runs **without** the confirmation. Leave it `false`.
+No options. Anything but the exact phrase cancels. The plan is deleted afterwards; a broken JSON plan exits 1 (delete it). On an encrypted root the second run is under the unlock guard. `REMOVE_ALL=true` in the script enables **every** item, including removing Docker (every image, local builds too) and rebooting, and runs **without** the confirmation. Leave it `false`.
 
 ### The Removal Plan
 
@@ -287,8 +287,8 @@ No options. Anything but the exact phrase cancels. The plan is deleted afterward
 | `services` | `internet_monitoring` | **The whole stack including all five security services**, volumes, `~/internet-monitoring` (your Unbound edits too) and the Suricata and image-scan cron jobs |
 | `services` | `shelly_monitoring`, `starlink_monitoring`, `airgradient_monitoring` | Each optional stack |
 | `infrastructure` | `internet_pi_repo` | `~/Repo/internet-pi` |
-| `infrastructure` | `docker` > `cleanup_resources` | Unused Docker resources; keeps the Fing agent and rollback images. **With no rollback image and no stopped Fing agent it also deletes [local builds](#known-local-builds) that no container uses**, which no registry can give back |
-| `infrastructure` | `docker` > `remove_completely` | **Danger:** Docker, every container (Fing included), every image (rollbacks too), volumes, `/etc/docker`. Not included by enabling the whole category |
+| `infrastructure` | `docker` > `cleanup_resources` | Unused Docker resources and build cache (so the next rebuild of a local build starts cold). Keeps the Fing agent, rollback images and declared [local builds](#known-local-builds); other unused images go. With the Fing agent stopped, stopped containers and networks stay |
+| `infrastructure` | `docker` > `remove_completely` | **Danger:** Docker, every container (Fing included), every image (rollback and local-build copies too), volumes, `/etc/docker`. Not included by enabling the whole category |
 | `infrastructure` | `ansible` | Ansible venv, `/usr/local/bin` links, collections, config, system packages |
 | `system_modifications` | `hostname` | Original name (`raspberrypi`) |
 | `system_modifications` | `rpi_connect` | Restores what was there, only if setup swapped it (with no record, removes `rpi-connect-lite`) |
@@ -309,7 +309,8 @@ If Pi-hole uses Unbound and you remove monitoring, DNS stops. The script prints 
 
 - **Disk encryption:** LUKS, `/etc/crypttab`, hooks, Dropbear config, `pi-backup` user, EEPROM boot order. No `apt autoremove` on such a Pi.
 - **The Bridge** (files, cron lines including the Versions cache refresh, firewall rule), the **Fing agent** and `pi-audit.sh`.
-- `~/image-scan/`, its reports and rollback images.
+- **Rollback images and declared [local builds](#known-local-builds)**, even with Docker cleanup. Only `remove_completely` (or `REMOVE_ALL=true`) deletes them.
+- `~/image-scan/` and its reports.
 - **Local AI, Tor, netscan.** Removing `dnsutils`, the `docker` group or monitoring can still take away what they or the Bridge use.
 - **Hardening** and UFW rules (undo: [System Hardening](#system-hardening)), `~/.deathstar-backups/`, unused boot copies.
 - Tailscale, and Raspberry Pi Connect unless setup installed it.
@@ -719,11 +720,11 @@ A run of `image_monitor.py daily` rescans and clears stale unknowns.
 
 The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2; `2.1.2-local4` on `python:3.15.3-alpine` since 2026-12-30) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image.
 
-`lib/stack_versions.sh` lists them, with `ntopng-arm64`, by name with any tag (`DS_LOCAL_SERVICE_IMAGES`, `DS_LOCAL_BUILD_IMAGE_GLOBS`):
+`lib/stack_versions.sh` declares the local builds by name, with any tag (`DS_LOCAL_BUILD_IMAGE_GLOBS`): `deathstar/speedtest-exporter:*`, `deathstar/speedtest-exporter-candidate:*`, `deathstar/nmap:*`, `ntopng-arm64:*` and `fing-agent-patched:*`.
 
-- The `speedtest` service on `deathstar/speedtest-exporter:*` is current: never pulled or repinned. `update.sh` keeps the image and does not rebuild it, so rebuild it by hand after changing its build files. (A `build:` section would make every update rebuild it.)
-- The update's cleanup keeps all of them, and `deathstar/speedtest-exporter-candidate`, even when no container uses them. `remove.sh` does not always ([removal plan](#the-removal-plan)).
-- Any other image of your own, including this build under a registry prefix or on another service, is still reported as before.
+- The `speedtest` service on `deathstar/speedtest-exporter:*` is current (`DS_LOCAL_SERVICE_IMAGES`): never pulled or repinned. `update.sh` keeps the image and does not rebuild it, so rebuild it by hand after changing its build files. (A `build:` section would make every update rebuild it.)
+- The cleanups of `update.sh` and `remove.sh` keep all of them, even when no container uses them. Only [`remove_completely`](#the-removal-plan) deletes them.
+- Any other image of your own, including this build under a registry prefix or on another service, is still reported as before. **Cleanups delete it when no container uses it**, unless it is a rollback image.
 
 The monitor and Versions read these two and the [Fing derivative](#fing-agent) as **local** (no registry to compare; rebuild when their inputs change), and a `fing-agent-rollback` image as a local rollback. Another image with a registry digest is checked as usual, and a deleted or private repository reads unknown.
 

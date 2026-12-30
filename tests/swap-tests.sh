@@ -1541,6 +1541,25 @@ t_not "speedtest, its candidate and ntopng are kept" logged '^docker rmi (deaths
 t_ok "another deathstar image is removed" logged '^docker rmi deathstar/other:1'
 t_ok "so is somebody else's nmap" logged '^docker rmi example/deathstar/nmap:1'
 
+# The Fing derivative: a previous candidate looks unused once a newer one runs
+setup_home monitoring-current.yml "${NEW_IMG}" lb5
+printf '%s\n' "sha-b ${NEW_IMG}" "sha-s deathstar/speedtest-exporter:2.1.2-local3" \
+    "sha-k deathstar/speedtest-exporter-candidate:2.1.2-local4" "sha-m ${NMAP_IMG}" "sha-t ntopng-arm64:7.1" \
+    "sha-f1 fing-agent-patched:candidate-1" "sha-f2 fing-agent-patched:candidate-2" \
+    "sha-r fing-agent-rollback:20261226" "sha-u example/in-use:1" "sha-c pihole/pihole:2024.01.0" \
+    "sha-o deathstar/other:1" >"${ST}/images"
+printf '%s\n' "c1 sha-b" "c2 sha-f2" "c3 sha-u" >"${ST}/cimg"
+t_eq "both Fing candidates are listed with the other local builds" "$(ds_local_build_images 2>/dev/null | tr '\n' ' ')" \
+    "deathstar/speedtest-exporter:2.1.2-local3 deathstar/speedtest-exporter-candidate:2.1.2-local4 ${NMAP_IMG} ntopng-arm64:7.1 fing-agent-patched:candidate-1 fing-agent-patched:candidate-2 "
+ds_prune_unused_images >"${WORK}/lb5.out" 2>&1
+t_not "the previous Fing candidate and the running one are kept" logged '^docker rmi (fing-agent-patched|sha-f)'
+t_not "so are the other local builds and the rollback tag" \
+    logged '^docker rmi (deathstar/speedtest-exporter|deathstar/nmap|ntopng-arm64|fing-agent-rollback|sha-[skmtr])'
+t_not "and an image a container uses" logged '^docker rmi (example/in-use|sha-u)'
+t_ok "an ordinary unused image is removed by name" logged '^docker rmi pihole/pihole:2024.01.0'
+t_ok "so is an undeclared local one" logged '^docker rmi deathstar/other:1'
+t_not "with no blanket prune" logged 'image prune'
+
 #===============================================================================
 t_section "a local speedtest build is kept by the update, never pulled; the pinned one still is"
 #===============================================================================

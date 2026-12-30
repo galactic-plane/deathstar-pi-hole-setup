@@ -20,9 +20,9 @@ This is the house DNS server, so read this first.
 
 | What | Status |
 |---|---|
-| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-30): 92 passed, 12 warnings, 0 failed. **Not an all-clear:** that day's image rescan still found 1 critical and 178 high fixable CVEs (0 known exploited), mostly Grafana, with no newer image tag |
+| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-30): 91 passed, 12 warnings, 0 failed. **Not an all-clear:** that day's image rescan still found 1 critical and 178 high fixable CVEs (0 known exploited), mostly Grafana, with no newer image tag |
 | Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. `update.sh` passed the scripts' boot-file guard on the Pi on 2026-12-29. No `remove.sh` run is recorded there, and the guard's restore path has only run against fakes |
-| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The Pi's copies were verified byte-identical to `d3ef8f2` on 2026-12-29; on 2026-12-30 the image pins and Fing definition were updated there ahead of the merge. The new Versions-refresh scheduling has not run there (that cron job was added by hand). No `setup.sh` or `remove.sh` run from them is recorded there |
+| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The Pi's copies matched `7d32edf` on 2026-12-30; the `remove.sh` cleanup rule that keeps local builds was then changed there first and imported from it. The new Versions-refresh scheduling has not run there (that cron job was added by hand). No `setup.sh` or `remove.sh` run from them is recorded there |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
 | Gatekeeper actions | **UPDATE GATEKEEPER** run live 2026-12-30: nothing to upgrade, no reboot needed; it only *checks* the EEPROM. The pending EEPROM update (2 Dec 2026) was then applied by hand with a gatekeeper-only reboot, and rpcbind/NFS were [masked](docs/pi/README.md#setting-one-up-by-hand). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
@@ -32,7 +32,7 @@ This is the house DNS server, so read this first.
 | Host scripts (`push_to_pi.sh`, `connect_to_pi.sh`, `drift_check.sh`) | No unit suite |
 | Other Pi models and OS releases | Untested |
 
-**Merged is not deployed.** Code goes to the Pi only after a throwaway Debian 13 replica (on stormtrooper) passes a full run of setup, remove, status, update and audit. The last run (2026-12-29, `d3ef8f2`, rootless on amd64), local-build handling included, passed apart from what such a container cannot do: the arm64 ntopng image does not build (the one audit failure, beside 40 passes and 2 warnings), and `remove.sh` could not undo the container's own mounts and hostname.
+**Merged is not deployed.** Code goes to the Pi only after a throwaway Debian 13 replica (on stormtrooper) passes a full run of setup, remove, status, update and audit. The last run (2026-12-30, `7d32edf`, rootless on amd64) passed apart from what such a container cannot do: the arm64 ntopng image does not build (the one audit failure, beside 40 passes and 2 warnings), and `remove.sh` could not undo the container's own mounts and hostname. That run predates the change that makes `remove.sh`'s cleanup keep local builds.
 
 ## Quick start
 
@@ -88,7 +88,7 @@ sudo apt update && sudo apt install -y jq
 
 - `DRY_RUN=1 ./setup.sh` is **not a full dry run**: system updates, Docker, the playbook and containers really run.
 - `DS_ENABLE_RPI_CONNECT=yes` opts in to Raspberry Pi Connect; `DS_REMOVE_AUTOLOGIN=yes|no` answers the autologin question.
-- Setting `REMOVE_ALL=true` inside `remove.sh` selects everything, Docker included, and on the second run removes it **without** the confirmation phrase.
+- Setting `REMOVE_ALL=true` inside `remove.sh` selects everything, Docker and every image included (local builds too), and on the second run removes it **without** the confirmation phrase.
 
 What each script does, its exit codes and how to undo it: [docs/pi](docs/pi/README.md) and [docs/host](docs/host/README.md).
 
@@ -173,7 +173,7 @@ These versions are written once, in [`lib/stack_versions.sh`](deathstar-pi-hole-
 
 `ntopng` is built on the Pi. Docker Engine, Tailscale, the Fing agent and the optional Shelly, Starlink and AirGradient pieces are not pinned here.
 
-The table is what `setup.sh` installs. The production Pi runs its own [local builds](docs/pi/README.md#known-local-builds) of the speedtest exporter and `nmap`: `update.sh` never pulls or replaces them, and its image cleanup keeps them.
+The table is what `setup.sh` installs. The production Pi runs its own [local builds](docs/pi/README.md#known-local-builds) of the speedtest exporter and `nmap`, which `update.sh` never pulls or replaces. The cleanups of `update.sh` and `remove.sh` keep them and the patched Fing agent; only removing Docker completely deletes them.
 
 ## Point your router at the Pi
 

@@ -417,6 +417,13 @@ jq '.removal_tree.infrastructure.enabled = false
 mv "${PLAN}.tmp" "${PLAN}"
 REMOVAL_LIST="$(show_enabled_removals "${PLAN}")"
 t_has "a Docker parent with no selected child is explicit" "${REMOVAL_LIST}" "No action: enable a Docker child"
+jq '.removal_tree.infrastructure.children.docker.children.cleanup_resources.enabled = true
+    | .removal_tree.infrastructure.children.docker.children.remove_completely.enabled = true' "${PLAN}" >"${PLAN}.tmp"
+DOCKER_LIST="$(show_enabled_removals "${PLAN}.tmp")"
+t_has "cleanup says what it keeps" "${DOCKER_LIST}" \
+    "the Fing agent, rollback images and declared local-build images are left in place"
+t_has "complete removal says local-build copies go too" "${DOCKER_LIST}" \
+    "every image, rollback and local-build copies included"
 t_has "RPi Connect alone is explicit as a no-op" "${REMOVAL_LIST}" "RPi Connect alone does not trigger"
 t_not "the no-op is not presented as an action" grep -q "RPi Connect console configuration" <<<"${REMOVAL_LIST}"
 
@@ -462,7 +469,9 @@ pi_layout() {
 # LEFT_CONTAINERS_OF and LEFT_VOLUMES_OF name a compose project that keeps one; DOCKER_DOWN makes Docker
 # unreachable; DOCKER_FAIL is a pattern of docker commands that fail; CRON_UNREADABLE makes crontab -l fail;
 # KEEP_PATH is a pattern of paths rm cannot remove; NO_ANSIBLE and NO_MONITORING leave them out;
-# DPKG_EXTRA names one more installed package; STATE_IN_HOME puts setup's state file where cleanup removes it
+# DPKG_EXTRA names one more installed package; STATE_IN_HOME puts setup's state file where cleanup removes it.
+# ROLLBACK, LOCAL and UNUSED put a rollback image, the declared local builds and an ordinary unused registry image
+# in Docker (the first two bring the unused one along); FING_RUNNING=absent means there is no Fing container
 full_removal() {
     local home="${T_TMP}/rm-home"
     rm -rf "${home}"
@@ -502,7 +511,20 @@ full_removal() {
                 "$@"
             fi
         }
+        # "<id> <ref>" of each image
+        fake_images() {
+            [[ -z "${ROLLBACK:-}" ]] || echo "sha-r jasonish/suricata:8.0.9-rollback"
+            [[ -z "${LOCAL:-}" ]] || printf '%s\n' \
+                "sha-s deathstar/speedtest-exporter:2.1.2-local3" \
+                "sha-k deathstar/speedtest-exporter-candidate:2.1.2-local4" \
+                "sha-m deathstar/nmap:7.993-alpine3.25.1-patched" \
+                "sha-t ntopng-arm64:7.1" \
+                "sha-f fing-agent-patched:candidate-1" \
+                "sha-g fing-agent-patched:candidate-2"
+            [[ -z "${ROLLBACK:-}${LOCAL:-}${UNUSED:-}" ]] || echo "sha-p pihole/pihole:2024.01.0"
+        }
         docker() {
+            local ref
             echo "docker $*" >>"${CALLS}"
             if [[ -n "${DOCKER_DOWN:-}" && ( "$1" == "ps" || "$1" == "volume" ) ]]; then
                 return 1
@@ -514,12 +536,15 @@ full_removal() {
             case "$*" in
                 "ps -a --filter label=com.docker.compose.project=${LEFT_CONTAINERS_OF:-none} "*) echo "leftover-1" ;;
                 "volume ls -q --filter label=com.docker.compose.project=${LEFT_VOLUMES_OF:-none}") echo "leftover_data" ;;
-                "inspect --format {{.State.Running}} FingAgent") echo "${FING_RUNNING:-}" ;;
-                "images --format {{.Repository}}:{{.Tag}}")
-                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' jasonish/suricata:8.0.9-rollback pihole/pihole:2024.01.0 ;;
-                "images --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}")
-                    [[ -z "${ROLLBACK:-}" ]] || printf '%s\n' "sha-r jasonish/suricata:8.0.9-rollback" "sha-p pihole/pihole:2024.01.0" ;;
-                "image inspect --format {{.Id}} jasonish/suricata:8.0.9-rollback") echo sha-r ;;
+                "inspect --format {{.State.Running}} FingAgent")
+                    [[ "${FING_RUNNING:-}" != "absent" ]] || return 1
+                    echo "${FING_RUNNING:-}" ;;
+                "images --format {{.Repository}}:{{.Tag}}") fake_images | awk '{ print $2 }' ;;
+                "images --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}") fake_images ;;
+                "image inspect --format {{.Id}} "*)
+                    for ref in "${@:5}"; do
+                        fake_images | awk -v ref="${ref}" '$2 == ref { print $1 }'
+                    done ;;
                 *) ;;
             esac
         }
@@ -606,6 +631,9 @@ if command -v jq >/dev/null 2>&1; then
         "$(jq -c '.removal_tree' "${T_TMP}/plan.json" | grep -ciE 'luks|crypt|initramfs|dropbear|pi-backup|eeprom')" 0
     t_has "and the plan says it is never touched" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "Disk encryption is never touched"
     t_has "the plan explains the Docker parent exception" "$(jq -r '.instructions[]' "${T_TMP}/plan.json")" "infrastructure category includes Docker cleanup, but not Docker's complete removal"
+    t_has "the cleanup item says what it keeps" \
+        "$(jq -r '.. | .cleanup_resources? // empty | .description' "${T_TMP}/plan.json")" \
+        "the Fing agent, rollback images and declared local-build images are left in place"
 else
     t_skip "the jq plan assertions" "jq is missing"
 fi
@@ -1257,8 +1285,45 @@ t_eq "the Bridge's Versions job stays with the Bridge" "$(grep -c 'versions_tab'
 t_not "and the scan jobs still go" grep -q image_monitor "${CRON}"
 
 #===============================================================================
-t_section "Docker cleanup keeps the rollback images"
+t_section "Docker cleanup keeps the rollback images and the declared local builds"
 #===============================================================================
+LOCAL_BUILDS=(deathstar/speedtest-exporter:2.1.2-local3 deathstar/speedtest-exporter-candidate:2.1.2-local4
+    deathstar/nmap:7.993-alpine3.25.1-patched ntopng-arm64:7.1 fing-agent-patched:candidate-1
+    fing-agent-patched:candidate-2)
+
+# Local builds only, no rollback image: the blanket prune would delete what no registry can give back
+for fing in true absent false; do
+    pi_layout plain
+    RUN_MAIN=1 LOCAL=1 FING_RUNNING="${fing}" full_removal
+    calls="$(grep '^docker ' "${CALLS}")"
+    name="local builds only, Fing ${fing}"
+    t_lacks "${name}: no prune of everything" "${calls}" "docker system prune"
+    t_lacks "${name}: no blanket image prune" "${calls}" "docker image prune"
+    for ref in "${LOCAL_BUILDS[@]}"; do
+        t_lacks "${name}: ${ref} is kept" "${calls}" "docker rmi ${ref}"
+    done
+    t_has "${name}: an ordinary unused image is removed" "${calls}" "docker rmi pihole/pihole:2024.01.0"
+    t_has "${name}: volumes are pruned" "${calls}" "docker volume prune -f"
+    t_has "${name}: the build cache too" "${calls}" "docker builder prune -af"
+    for step in "container prune -f" "network prune -f"; do
+        if [[ "${fing}" == "false" ]]; then
+            t_lacks "${name}: left alone: ${step}" "${calls}" "docker ${step}"
+        else
+            t_has "${name}: ${step}" "${calls}" "docker ${step}"
+        fi
+    done
+done
+
+# Neither: ordinary unused registry images are pruned as before
+for fing in true absent; do
+    pi_layout plain
+    RUN_MAIN=1 UNUSED=1 FING_RUNNING="${fing}" full_removal
+    calls="$(grep '^docker ' "${CALLS}")"
+    t_has "nothing to keep, Fing ${fing}: the blanket prune" "${calls}" "docker system prune -af --volumes"
+    t_lacks "nothing to keep, Fing ${fing}: no removal by name" "${calls}" "docker rmi"
+    t_lacks "nothing to keep, Fing ${fing}: no stepwise prune" "${calls}" "docker container prune"
+done
+
 pi_layout plain
 RUN_MAIN=1 ROLLBACK=1 FING_RUNNING=true full_removal
 calls="$(grep '^docker ' "${CALLS}")"
