@@ -1600,4 +1600,232 @@ else
     t_skip "HTTPS with stalled clients" "openssl is missing"
 fi
 
+#===============================================================================
+t_section "B-056: the Versions cache refreshes without a page view"
+#===============================================================================
+mkdir -p "${T_TMP}/versions"
+cp "${T_ROOT}/bridge/versions_tab.py" "${T_ROOT}/bridge/model_idle.py" "${T_ROOT}/bridge/image_monitor.py" \
+    "${T_TMP}/versions/"
+HOME="${T_TMP}/home" PYTHONDONTWRITEBYTECODE=1 timeout 60 python3 - "${T_TMP}/versions" "${T_ROOT}" \
+    >"${T_TMP}/versions.results" <<'PY'
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+
+here = pathlib.Path(sys.argv[1]).resolve()
+root = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(here))
+real_run = subprocess.run
+subprocess.run = lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, "", "")
+import image_monitor as monitor
+import versions_tab as v
+
+HOUR = 3600
+
+
+def attempt(name, fn, want):
+    try:
+        got = fn()
+    except Exception as e:
+        got = "raised %s" % type(e).__name__
+    print(name, got, want, sep="\t", flush=True)
+
+
+def put_cache(age, marker="file"):
+    v.CACHE_FILE.write_text(json.dumps({"checked_at": time.time() - age, "marker": marker}))
+
+
+def monitor_files(**ages):
+    for path, key in ((v.MANIFEST_FILE, "manifest"), (v.SCAN_FILE, "scan")):
+        if key not in ages:
+            path.unlink(missing_ok=True)
+            continue
+        path.write_text("{}")
+        os.utime(path, (time.time() - ages[key],) * 2)
+
+
+def stale(age, **ages):
+    monitor_files(**ages)
+    return v._cache_stale({"checked_at": time.time() - age})
+
+
+attempt("no cache, or one with no trustworthy checked_at, is stale",
+        lambda: [v._cache_stale(None), v._cache_stale({}), v._cache_stale({"checked_at": "now"})],
+        [True, True, True])
+attempt("fresh inside 6 h, stale beyond it", lambda: [stale(5 * HOUR), stale(7 * HOUR)], [False, True])
+attempt("a manifest or a scan written after the check makes it stale",
+        lambda: [stale(2 * HOUR, manifest=HOUR), stale(2 * HOUR, scan=HOUR)], [True, True])
+attempt("one written before the check does not", lambda: stale(HOUR, manifest=2 * HOUR, scan=2 * HOUR), False)
+attempt("a monitor file dated in the future does not invalidate",
+        lambda: stale(HOUR, manifest=-24 * HOUR, scan=-24 * HOUR), False)
+
+
+def corrupt_mtime():
+    real = v._mtime
+    try:
+        out = []
+        for bad in (float("inf"), float("nan"), "later", None):
+            v._mtime = lambda path, bad=bad: bad
+            out.append(v._cache_stale({"checked_at": time.time() - HOUR}))
+        return out
+    finally:
+        v._mtime = real
+
+
+attempt("nor does a corrupt one", corrupt_mtime, [False] * 4)
+
+
+def collector():
+    collected = []
+    v._collect = lambda: collected.append(1) or {"checked_at": time.time(), "marker": "new"}
+    v._overlay_monitoring = lambda data: data
+    return collected
+
+
+real_collect, real_overlay = v._collect, v._overlay_monitoring
+real_start = v.start_refresh
+
+
+def cron_refresh(age):
+    monitor_files()
+    collected = collector()
+    put_cache(age)
+    # what this process holds is old either way: the cron path reads the file
+    v._STATE["data"] = {"checked_at": 1}
+    ran = v.refresh_if_stale()
+    return ran, len(collected), json.loads(v.CACHE_FILE.read_text())["marker"]
+
+
+attempt("--refresh-if-stale skips a fresh cache file", lambda: cron_refresh(HOUR), (False, 0, "file"))
+attempt("and recollects a stale one", lambda: cron_refresh(7 * HOUR), (True, 1, "new"))
+
+
+def cli(age):
+    # docker and the registries are stand-ins that answer nothing
+    monitor_files()
+    put_cache(age)
+    stand_in = ("import runpy, subprocess, sys, urllib.request\n"
+                "subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, '', '')\n"
+                "def no_network(*a, **kw): raise OSError('offline test')\n"
+                "urllib.request.urlopen = no_network\n"
+                "sys.argv = sys.argv[1:]\n"
+                "sys.path.insert(0, %r)\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n" % str(here))
+    out = real_run([sys.executable, "-c", stand_in, str(here / "versions_tab.py"), "--refresh-if-stale"],
+                   capture_output=True, text=True, timeout=30)
+    return out.returncode, out.stdout.strip()
+
+
+attempt("the CLI says a fresh cache was skipped", lambda: cli(HOUR), (0, "versions refresh: fresh, skipped"))
+attempt("and that a stale one was run", lambda: cli(7 * HOUR), (0, "versions refresh: ran"))
+
+
+def tmp_name():
+    seen = []
+    real = pathlib.Path.replace
+
+    def spy(self, target):
+        seen.append((self.name, self.parent == here, pathlib.Path(target) == v.CACHE_FILE))
+        return real(self, target)
+    collector()
+    pathlib.Path.replace = spy
+    try:
+        v._refresh_worker()
+    finally:
+        pathlib.Path.replace = real
+    return seen == [("versions_cache.tmp.%d" % os.getpid(), True, True)]
+
+
+attempt("each process writes through its own tmp file", tmp_name, True)
+
+
+def payload(mem_age, file_age):
+    monitor_files()
+    collector()
+    started = []
+    v.start_refresh = lambda: started.append(1) or True
+    put_cache(file_age)
+    v._STATE.update(data={"checked_at": time.time() - mem_age, "marker": "memory"}, checking=False, error=None)
+    try:
+        return v.versions_payload()["data"]["marker"], len(started)
+    finally:
+        v.start_refresh = real_start
+
+
+attempt("a fresher cache file from another process replaces the one in memory", lambda: payload(7 * HOUR, HOUR),
+        ("file", 0))
+attempt("an older file never replaces a fresher memory", lambda: payload(HOUR, 7 * HOUR), ("memory", 0))
+
+
+class Stop(BaseException):
+    pass
+
+
+def periodic(ages):
+    monitor_files()
+    slept, started = [], []
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) > len(ages):
+            raise Stop
+        put_cache(ages[len(slept) - 1])
+        v._STATE["data"] = None
+
+    def start():
+        started.append(len(slept))
+        if len(started) == 1:
+            raise RuntimeError("a failed start must not end the loop")
+
+    time.sleep, v.start_refresh = sleep, start
+    try:
+        v._periodic_refresher()
+    except Stop:
+        pass
+    finally:
+        time.sleep, v.start_refresh = real_sleep, real_start
+    return slept, started
+
+
+attempt("the periodic check runs 60 s after start, then every 15 min, refreshes only a stale cache and survives a failure",
+        lambda: periodic([7 * HOUR, HOUR, 7 * HOUR]), ([60, 900, 900, 900], [1, 3]))
+
+
+def starts_once():
+    runs, release = [], threading.Event()
+    real = v._periodic_refresher
+    v._periodic_refresher = lambda: runs.append(1) or release.wait(5)
+    try:
+        answers = [v.ensure_periodic_refresher(), v.ensure_periodic_refresher()]
+        release.set()
+        for t in threading.enumerate():
+            if t.name == "versions-refresher":
+                t.join(5)
+    finally:
+        v._periodic_refresher = real
+    return answers, len(runs)
+
+
+attempt("the periodic refresher starts once", starts_once, ([True, False], 1))
+attempt("app.py starts it when the Bridge runs",
+        lambda: "versions_tab.ensure_periodic_refresher()" in
+        (root / "bridge" / "app.py").read_text().split('\nif __name__ == "__main__":\n')[1], True)
+attempt("the Fing and speedtest source strings name the 2026-12-30 builds",
+        lambda: ["2026-12-30" in monitor.KNOWN["fing-agent-patched"]["source"],
+                 "candidate-20261226-ndt7removed (previous build)" in monitor.KNOWN["fing-agent-patched"]["source"],
+                 "python:3.15.3-alpine" in monitor.KNOWN["deathstar/speedtest-exporter"]["source"]],
+        [True, True, True])
+print("done", "yes", "yes", sep="\t")
+PY
+t_eq "the Versions cache checks ran to the end" "$?" 0
+t_has "every Versions cache check reported" "$(<"${T_TMP}/versions.results")" $'done\tyes\tyes'
+while IFS=$'\t' read -r name got want; do
+    t_eq "${name}" "${got}" "${want}"
+done <"${T_TMP}/versions.results"
+
 t_finish

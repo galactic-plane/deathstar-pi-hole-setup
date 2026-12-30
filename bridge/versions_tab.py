@@ -49,8 +49,18 @@ BROWSER_PACKAGES = {"firefox", "firefox-esr", "chromium",
                     "chromium-browser", "rpi-firefox-mods",
                     "rpi-chromium-mods"}
 CACHE_SECONDS = 6 * 3600
+# B-056 (2026-12-30): the cache only refreshed when somebody opened
+# the Versions/Security tab (or pressed refresh), so it sat stale
+# for 14h while the daily image monitor wrote a fresh manifest and
+# scan at 05:23 -- the overlay fixed CVE rows, but the base rows
+# (running image, registry latest) stayed old. A periodic thread
+# (started by app.py) plus a cron safety net now refresh it without
+# a page view, and a manifest/scan newer than the cache invalidates
+# it even inside the 6h window.
+REFRESH_CHECK_SECONDS = 15 * 60
 _LOCK = threading.Lock()
-_STATE = {"data": None, "checking": False, "error": None}
+_STATE = {"data": None, "checking": False, "error": None,
+          "refresher_started": False}
 
 
 def _run(cmd, timeout=20):
@@ -1038,7 +1048,7 @@ def _containers():
                 "not a proven local build" if _sel[3] else None),
         })
         if name == "FingAgent" and ref.startswith("fing-agent-patched"):
-            # Local derivative (2026-12-26): fing/fing-agent v1.2.0
+            # Local derivative (rebuilt 2026-12-30): fing/fing-agent v1.2.0
             # base + apt-get upgrade, ndt7-client removed. Identity
             # is the derivative repo name plus its local.* build
             # labels; without those labels it is unknown, never
@@ -1054,7 +1064,8 @@ def _containers():
                     "local derivative of %s (apt-patched, "
                     "ndt7-client removed, so the built-in M-Lab "
                     "speed test is lost; rollback "
-                    "fing-agent-rollback:20261226-prepatch). "
+                    "fing-agent-patched:candidate-20261226-ndt7removed, "
+                    "prepatch fing-agent-rollback:20261226-prepatch). "
                     "Residual: bundled OpenSSL 1.0.2l in "
                     "FingAgent/lib is EOL and outside the SBOM "
                     "scan -- 0 fixable is not \"fixed\""
@@ -2160,10 +2171,33 @@ def _load_cache():
         return None
 
 
+def _cache_stale(data, now=None):
+    """True when the cached payload must be recollected.
+
+    Stale means: no data, an untrusted checked_at, older than
+    CACHE_SECONDS, or the image monitor wrote a manifest/scan
+    after this cache was checked (its evidence is newer than the
+    base container/registry rows, so overlay alone is not enough).
+    A future/corrupt monitor mtime is untrusted and does not
+    invalidate -- it is already flagged by the overlay.
+    """
+    now = time.time() if now is None else now
+    checked = _trusted_timestamp((data or {}).get("checked_at"), now)
+    if not data or checked is None or now - checked > CACHE_SECONDS:
+        return True
+    for path in (MANIFEST_FILE, SCAN_FILE):
+        mtime = _trusted_timestamp(_mtime(path), now)
+        if mtime is not None and mtime > checked + 60:
+            return True
+    return False
+
+
 def _refresh_worker():
     try:
         data = _overlay_monitoring(_collect())
-        tmp = CACHE_FILE.with_suffix(".tmp")
+        # Unique per process: the Bridge thread and the cron safety
+        # net can collect at the same time without sharing a tmp.
+        tmp = CACHE_FILE.with_suffix(".tmp.%d" % os.getpid())
         tmp.write_text(json.dumps(data))
         tmp.replace(CACHE_FILE)
         with _LOCK:
@@ -2185,15 +2219,70 @@ def start_refresh():
     return True
 
 
+def refresh_if_stale():
+    """Synchronous refresh for the cron safety net.
+
+    Reads the cache file (not this process's memory): when the
+    Bridge already refreshed it, this is a no-op. Returns True
+    when a refresh ran.
+    """
+    if not _cache_stale(_load_cache()):
+        return False
+    with _LOCK:
+        if _STATE["checking"]:
+            return False
+        _STATE["checking"] = True
+    _refresh_worker()
+    return True
+
+
+def _periodic_refresher():
+    # First check soon after Bridge start (a stale cache heals
+    # without a page view), then on the check interval. A failed
+    # collect keeps serving the old cache and retries next cycle;
+    # start_refresh already de-duplicates concurrent refreshes.
+    delay = 60
+    while True:
+        time.sleep(delay)
+        delay = REFRESH_CHECK_SECONDS
+        try:
+            with _LOCK:
+                data = _STATE["data"]
+            if data is None:
+                data = _load_cache()
+            if _cache_stale(data):
+                start_refresh()
+        except Exception:
+            pass
+
+
+def ensure_periodic_refresher():
+    """Start the periodic refresher once (called by app.py)."""
+    with _LOCK:
+        if _STATE["refresher_started"]:
+            return False
+        _STATE["refresher_started"] = True
+    threading.Thread(target=_periodic_refresher, daemon=True,
+                     name="versions-refresher").start()
+    return True
+
+
 def versions_payload():
     with _LOCK:
         if _STATE["data"] is None:
             _STATE["data"] = _load_cache()
         data, checking, error = _STATE["data"], _STATE["checking"], _STATE["error"]
-    _checked = _trusted_timestamp((data or {}).get("checked_at"))
-    stale = (not data) or _checked is None or \
-        (time.time() - _checked > CACHE_SECONDS)
-    if stale and not checking:
+    # The cron safety net (another process) may have written a
+    # fresher cache file than this process holds in memory.
+    file_data = _load_cache()
+    file_checked = _trusted_timestamp((file_data or {}).get("checked_at"))
+    mem_checked = _trusted_timestamp((data or {}).get("checked_at"))
+    if file_checked is not None and (mem_checked is None
+                                     or file_checked > mem_checked):
+        data = file_data
+        with _LOCK:
+            _STATE["data"] = data
+    if _cache_stale(data) and not checking:
         checking = start_refresh() or checking
     if data:
         # Fresh manifest/scan overlay on a copy: the cached containers
@@ -2202,3 +2291,14 @@ def versions_payload():
         data = _overlay_monitoring(copy.deepcopy(data))
     return {"ok": True, "checking": checking, "error": error,
             "cache_seconds": CACHE_SECONDS, "data": data}
+
+
+if __name__ == "__main__":
+    # Cron safety net: `python3 versions_tab.py --refresh-if-stale`
+    # (flock in the crontab line). No-op when the cache is fresh.
+    import sys
+    if "--refresh-if-stale" in sys.argv:
+        ran = refresh_if_stale()
+        print("versions refresh: %s" % ("ran" if ran else "fresh, skipped"))
+    else:
+        print("usage: versions_tab.py --refresh-if-stale")

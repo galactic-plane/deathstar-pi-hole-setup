@@ -3,8 +3,8 @@
 # File: stack_versions.sh
 # Project: Death Star Pi-hole Setup
 # Description: The one list of container images the Pi runs. Every tag below was
-#              checked on the live Pi on 2026-12-19 (pihole, grafana and ntfy:
-#              2026-12-23): it resolves to the image that was already running
+#              checked on the live Pi on 2026-12-19 (pihole and grafana:
+#              2026-12-23; ntfy v2.41.0: 2026-12-30): it resolves to the image that was already running
 #              and it exists for arm64.
 #
 #              Who reads it:
@@ -64,7 +64,7 @@ DS_STACK_IMAGES=(
     "ping=prom/blackbox-exporter:v0.30.0"
     "nodeexp=prom/node-exporter:v1.13.1"
     "alertmanager=prom/alertmanager:v0.35.1"
-    "ntfy=binwiederhier/ntfy:v2.39.0"
+    "ntfy=binwiederhier/ntfy:v2.41.0"
     "unbound=klutchell/unbound:1.26.3"
     "suricata=jasonish/suricata:8.0.9"
     "speedtest=miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed"
@@ -84,6 +84,8 @@ DS_RETIRED_IMAGES=(
     "pihole=pihole/pihole:2026.11.0"
     "grafana=grafana/grafana:13.4.0"
     "ntfy=binwiederhier/ntfy:v2.38.4"
+    # Replaced 2026-12-30 by the v2.41.0 security release (via v2.40.0)
+    "ntfy=binwiederhier/ntfy:v2.39.0"
 )
 
 # The Fing agent is started by hand, outside Compose, and update.sh pulls its

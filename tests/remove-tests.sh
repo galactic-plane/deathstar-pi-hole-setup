@@ -1218,6 +1218,8 @@ echo '17 3 * * * /usr/bin/something' >"${CRON}"
 t_eq "setup's two jobs are there" "$(grep -c 'image_monitor' "${CRON}")" 2
 echo "0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest" >>"${CRON}"
 cp "${CRON}" "${T_TMP}/cron.before"
+# Setup's own backup has the same suffix: only removal's is compared below
+rm -f "${DS_BACKUP_DIR}"/crontab.*-image-scan
 scan_removal
 t_eq "only the user's own lines are left" "$(<"${CRON}")" \
     "17 3 * * * /usr/bin/something"$'\n'"0 1 * * * python3 ${IMG_HOME}/image-scan/image_monitor.py manifest"
@@ -1246,6 +1248,13 @@ RS_REMOVES=yes
     remove_monitoring_stack >/dev/null 2>&1
 )
 t_not "they go with the monitoring stack" grep -q image_monitor "${CRON}"
+
+cron_reset
+cp "${T_ROOT}/bridge/versions_tab.py" "${IMG_HOME}/network-dashboard/"
+(HOME="${IMG_HOME}" DS_CONFIG_DIR="${IMG_HOME}" ds_sys_image_monitor_upkeep >/dev/null 2>&1)
+scan_removal
+t_eq "the Bridge's Versions job stays with the Bridge" "$(grep -c 'versions_tab' "${CRON}")" 1
+t_not "and the scan jobs still go" grep -q image_monitor "${CRON}"
 
 #===============================================================================
 t_section "Docker cleanup keeps the rollback images"

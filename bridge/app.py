@@ -2949,6 +2949,8 @@ class BridgeHTTPSServer(BridgeHTTPServer):
 
 
 if __name__ == "__main__":
+    # B-056: keep the Versions cache fresh without a page view.
+    versions_tab.ensure_periodic_refresher()
     threading.Thread(target=refresher, daemon=True).start()
     if CAST_AVAILABLE:
         threading.Thread(target=_cast_prediscover, daemon=True).start()

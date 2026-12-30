@@ -737,6 +737,19 @@
   .gk-listening>span{display:block;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin-bottom:7px}
   .gk-listening>div{display:flex;flex-wrap:wrap;gap:6px}
   .gk-listening code{border:1px solid #333;border-radius:999px;padding:4px 8px;font-size:11.5px;color:#fff;background:#050505;overflow-wrap:anywhere}
+  .gk-update-hero{display:flex;gap:18px;align-items:center;border:2px solid #ff2e3f;border-radius:12px;
+    padding:16px;margin:4px 0 12px;background:linear-gradient(180deg,#2a050b,#12040a)}
+  .gk-update-hero .grow{flex:1;min-width:0}
+  .gk-update-status{font-size:20px;font-weight:800;color:#fff;line-height:1.25;overflow-wrap:anywhere}
+  .gk-update-detail{color:#d8d8d8;font-size:13px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere}
+  .gk-update-progress{color:#ffb3b8;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;
+    line-height:1.55;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+  .gk-update-progress:empty{display:none}
+  .gk-update-btn{flex:0 0 min(340px,42%);width:auto;margin:0;padding:18px 16px;font-size:19px;
+    letter-spacing:.06em;white-space:normal}
+  .gk-update-btn:disabled{cursor:not-allowed}
+  @media (max-width:760px){.gk-update-hero{flex-direction:column;align-items:stretch}
+    .gk-update-btn{flex:none;width:100%}}
   #tab-traffic .fing-table th:nth-child(n+3),#tab-traffic .fing-table td:nth-child(n+3){text-align:right;white-space:nowrap}
   #tab-traffic .fing-table td{vertical-align:top}
   #tab-security .grid{align-items:start}
@@ -1498,7 +1511,15 @@ return r;};})();
       <section class="card s12">
         <h2>Gatekeeper &mdash; unlock Pi <b id="gk-status">LOADING</b></h2>
         <div id="gk-head"><div class="kv"><span>contacting gatekeeper&hellip;</span><b>&mdash;</b></div></div>
-        <div class="fing-note">Live pull from gatekeeper&rsquo;s own API over the LAN, refreshed every 5 seconds while this tab is open. Cleanup, update and command buttons below ask first and run allowlisted actions on gatekeeper; the browser never holds gatekeeper&rsquo;s token.</div>
+        <div class="gk-update-hero">
+          <div class="grow">
+            <div class="gk-update-status" id="gk-update-status" aria-live="polite">Checking gatekeeper&hellip;</div>
+            <div class="gk-update-detail" id="gk-update-detail">Waiting count not known yet &mdash; the button enables only after a live pull from gatekeeper.</div>
+            <div class="gk-update-progress" id="gk-update-progress" aria-live="polite"></div>
+          </div>
+          <button class="cleanup-master gk-update-btn" id="gk-update-top" disabled>UPDATE GATEKEEPER</button>
+        </div>
+        <div class="fing-note">Live pull from gatekeeper&rsquo;s own API over the LAN, refreshed every 5 seconds while this tab is open (every 2 seconds while an update runs). UPDATE GATEKEEPER asks first, then runs the allowlisted update on gatekeeper under your existing Bridge passkey session &mdash; no extra passkey prompt per press, and the browser never holds gatekeeper&rsquo;s token.</div>
       </section>
       <section class="card s4">
         <h2>Vitals</h2>
@@ -1516,8 +1537,8 @@ return r;};})();
         <h2>Operating system updates <b id="gk-updates-count">&mdash;</b></h2>
         <div id="gk-updates"></div>
         <div id="gk-update-job"></div>
-        <button class="cleanup-master" id="gk-update-all">UPDATE EVERYTHING</button>
-        <div class="fing-note">List above is from the apt lists already on gatekeeper; opening this tab never runs apt update. UPDATE EVERYTHING asks first, then runs apt-get update + full-upgrade (existing configs kept) + autoremove on gatekeeper, checks the bootloader EEPROM without staging it, and never reboots on its own &mdash; if a reboot is needed it says so here and offers it separately.</div>
+        <button class="cleanup-master" id="gk-update-all" disabled>UPDATE GATEKEEPER</button>
+        <div class="fing-note">List above is from the apt lists already on gatekeeper; opening this tab never runs apt update. UPDATE GATEKEEPER (same action as the button at the top of this tab) asks first, then runs apt-get update + full-upgrade (existing configs kept) + autoremove on gatekeeper, checks the bootloader EEPROM without staging it, and never reboots on its own &mdash; if a reboot is needed it says so here and offers it separately.</div>
       </section>
       <section class="card s12" id="gk-cleanup">
         <h2>Gatekeeper cleanup &mdash; reclaim disk <b id="gk-cleanup-total">&mdash;</b></h2>
@@ -3603,13 +3624,145 @@ document.querySelectorAll("[data-rc-cmd]").forEach(b =>
 
 
 /* ---- Gatekeeper tab ---- */
+/* GK-UPDATE-STATE-BEGIN: pure view logic (unit-tested by extraction).
+   Honesty rules: the update buttons enable only after a live pull
+   proves gatekeeper reachable and no update/action is running; a
+   stale (last-good) pull disables them; elapsed time is computed
+   from gatekeeper's own started_at and no percentage is invented. */
+function gkElapsedStr(sec){
+  if(sec === null || sec === undefined || !isFinite(sec) || sec < 0) return "\u2014";
+  sec = Math.floor(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return (h ? h + "h " : "") + mm + "m " + String(x).padStart(2, "0") + "s";
+}
+function gkJobRunning(job){
+  return !!(job && (job.state === "running" || job.state === "starting"));
+}
+function gkLastResultText(job){
+  if(!job) return "";
+  if(job.state === "done" || job.state === "failed"){
+    const took = (job.started_at && job.finished_at)
+      ? " \u00b7 took " + gkElapsedStr(job.finished_at - job.started_at) : "";
+    const still = job.upgradable_after != null
+      ? " \u00b7 updates still waiting: " + job.upgradable_after
+      : " \u00b7 updates still waiting: unknown";
+    const reboot = " \u00b7 reboot required: " + (job.reboot_required ? "YES (offered separately, not done)" : "no");
+    return "Last update " + job.state + took + still + reboot + ".";
+  }
+  if(job.state === "unknown" || job.stale || job.error)
+    return "Last update outcome UNKNOWN \u2014 " +
+      (job.error || "job state is unknown; check gatekeeper before retrying") + ".";
+  return "";
+}
+function gkUpdateView(st, nowMs){
+  const job = st.job || null, running = gkJobRunning(job);
+  const view = {disabled: true, label: "UPDATE GATEKEEPER",
+                status: "", detail: "", progress: ""};
+  if(running){
+    const elapsed = job.started_at ? (nowMs / 1000 - job.started_at) : null;
+    const done = (job.steps || []).map(x => (x.ok ? "\u2713 " : "\u2717 ") + x.name).join(" \u00b7 ");
+    view.label = job.state === "starting" ? "UPDATE GATEKEEPER \u2014 STARTING\u2026"
+                                         : "UPDATE GATEKEEPER \u2014 RUNNING\u2026";
+    view.status = "Update " + job.state + " \u2014 " + (job.current_step || "starting");
+    view.detail = "Elapsed " + gkElapsedStr(elapsed) +
+      (job.started_at ? " \u00b7 started " + new Date(job.started_at * 1000).toLocaleTimeString("en-US") : "") +
+      ". Step is reported by gatekeeper; no percentage is invented. " +
+      "deathstar.core is not touched and no reboot happens on its own.";
+    view.progress = "Elapsed " + gkElapsedStr(elapsed) +
+      " \u00b7 current step: " + (job.current_step || "starting") +
+      " \u00b7 completed: " + (done || "none yet");
+    return view;
+  }
+  view.progress = gkLastResultText(job);
+  if(st.online === null || st.online === undefined){
+    view.status = "Checking gatekeeper\u2026";
+    view.detail = "Waiting count not known yet \u2014 the button enables only after a live pull from gatekeeper.";
+    return view;
+  }
+  if(st.online !== true){
+    view.status = st.configured === false
+      ? "Gatekeeper update unavailable \u2014 not configured"
+      : st.stale ? "Gatekeeper unreachable \u2014 showing last good data"
+      : "Gatekeeper offline \u2014 update unavailable";
+    const reason = st.offlineReason || "Bridge could not reach gatekeeper.";
+    view.detail = reason + (/[.!?]$/.test(reason) ? " " : ". ") +
+      "The update button stays disabled until a live pull succeeds.";
+    return view;
+  }
+  if(st.startingAt){
+    const elapsed = (nowMs - st.startingAt) / 1000;
+    view.label = "UPDATE GATEKEEPER \u2014 STARTING\u2026";
+    view.status = "Starting gatekeeper update\u2026";
+    view.detail = "Elapsed " + gkElapsedStr(elapsed) +
+      " \u00b7 waiting for gatekeeper to report the update job.";
+    view.progress = "Elapsed " + gkElapsedStr(elapsed) + " \u00b7 starting";
+    return view;
+  }
+  const age = st.aptAgeS != null ? " Apt lists are " + gkElapsedStr(st.aptAgeS) + " old." : "";
+  if(st.waiting === null || st.waiting === undefined){
+    view.status = "Waiting count unknown";
+    view.detail = "apt check failed on gatekeeper" +
+      (st.aptError ? " (" + st.aptError + ")" : "") + "." + age +
+      " UPDATE GATEKEEPER refreshes the apt lists first, then full-upgrade + autoremove. No automatic reboot.";
+  }else if(st.waiting > 0){
+    view.status = st.waiting + (st.waiting === 1 ? " update" : " updates") + " waiting";
+    view.detail = "Count is from the apt lists already on gatekeeper." + age +
+      " UPDATE GATEKEEPER refreshes the lists first, then full-upgrade + autoremove. No automatic reboot.";
+  }else{
+    view.status = "No updates waiting in current apt lists";
+    view.detail = "That count can be stale until the lists refresh." + age +
+      " UPDATE GATEKEEPER still runs apt-get update first, so anything new is picked up, then full-upgrade + autoremove. No automatic reboot.";
+  }
+  if(st.rebootRequired)
+    view.detail += " A reboot is already required on gatekeeper \u2014 offered separately below, never done by the update.";
+  if(st.busy){
+    view.detail = "Another gatekeeper action is running \u2014 update waits. " + view.detail;
+    return view;
+  }
+  view.disabled = false;
+  return view;
+}
+/* GK-UPDATE-STATE-END */
+let gkUpdateState = {online: null, configured: null, stale: false,
+  offlineReason: "", waiting: null, aptAgeS: null, aptError: null,
+  rebootRequired: false, job: null, busy: false, startingAt: null};
+let gkBusy = false, gkFetching = false, gkLastFetchAt = 0;
+function syncGkUpdateUI(){
+  gkUpdateState.busy = gkBusy;
+  const view = gkUpdateView(gkUpdateState, Date.now());
+  ["gk-update-top", "gk-update-all"].forEach(id => {
+    const b = $(id); if(!b) return;
+    b.disabled = view.disabled;
+    b.textContent = view.label;
+    b.title = view.disabled ? view.status : "Ask first, then update gatekeeper";
+  });
+  if($("gk-update-status")) $("gk-update-status").textContent = view.status;
+  if($("gk-update-detail")) $("gk-update-detail").textContent = view.detail;
+  if($("gk-update-progress")) $("gk-update-progress").textContent = view.progress;
+  ["gk-restart-unlock", "gk-restart-api", "gk-reboot", "gk-job-reboot"].forEach(id => {
+    const b = $(id); if(b) b.disabled = gkBusy;
+  });
+  return view;
+}
 function gkKv(rows){ return rows.map(r=>"<div class='kv'><span>"+esc(r[0])+"</span><b>"+esc(r[1])+"</b></div>").join(""); }
 function gkBytes(n){ if(n===null||n===undefined) return "\u2014"; const u=["B","KB","MB","GB","TB"]; let i=0; while(n>=1024&&i<4){n/=1024;i++;} return (Math.round(n*10)/10)+" "+u[i]; }
 async function fetchGatekeeper(){
+  if(gkFetching) return;
+  gkFetching = true; gkLastFetchAt = Date.now();
   try{
     const r=await fetch("/api/gatekeeper"); const j=await r.json();
     if(!j.ok){ $("gk-status").textContent=j.configured===false?"NOT CONFIGURED":"OFFLINE";
-      $("gk-head").innerHTML="<div class='kv'><span>"+esc(j.error||"unreachable")+"</span><b>\u2014</b></div>"; return; }
+      $("gk-head").innerHTML="<div class='kv'><span>"+esc(j.error||"unreachable")+"</span><b>\u2014</b></div>";
+      gkUpdateState.online = false; gkUpdateState.configured = j.configured;
+      gkUpdateState.stale = false; gkUpdateState.waiting = null;
+      gkUpdateState.offlineReason = j.error || "Gatekeeper unreachable.";
+      syncGkUpdateUI(); return; }
+    /* A stale payload is last-good data while gatekeeper is
+       unreachable: render it, but the update buttons stay disabled. */
+    gkUpdateState.online = !j.stale; gkUpdateState.configured = true;
+    gkUpdateState.stale = !!j.stale;
+    gkUpdateState.offlineReason = j.stale ? (j.error || "Gatekeeper unreachable.") : "";
     const v=j.vitals||{}, sw=j.software||{}, ts=j.tailscale||{};
     $("gk-status").textContent=j.stale?"STALE":"ONLINE";
     $("gk-head").innerHTML=gkKv([
@@ -3649,6 +3802,10 @@ async function fetchGatekeeper(){
     const listening = sw.listening || [];
     $("gk-network").innerHTML += "<div class='gk-listening'><span>Listening</span><div>" + (listening.length ? listening.map(x=>"<code>"+esc(x)+"</code>").join("") : "<b>\u2014</b>") + "</div></div>";
     const ups=Array.isArray(sw.upgradable)?sw.upgradable:null;
+    gkUpdateState.waiting = ups === null ? null : ups.length;
+    gkUpdateState.aptAgeS = sw.apt_lists_age_s != null ? sw.apt_lists_age_s : null;
+    gkUpdateState.aptError = sw.apt_error || null;
+    gkUpdateState.rebootRequired = !!sw.reboot_required;
     $("gk-updates-count").textContent=ups===null?"UNKNOWN":ups.length?ups.length+" WAITING":"UP TO DATE";
     $("gk-updates").innerHTML=(ups===null?gkKv([["apt check failed \u2014 update state unknown", sw.apt_error||"\u2014"]])
       :ups.length?gkKv(ups.slice(0,50).map(u=>[u.name,u.candidate||""]))
@@ -3656,14 +3813,28 @@ async function fetchGatekeeper(){
       gkKv([["apt lists age", sw.apt_lists_age_s!=null?uptimeStr(sw.apt_lists_age_s):"\u2014"]]);
     renderGkJob(j.maintenance?j.maintenance.job:null, sw);
   }catch(e){ $("gk-status").textContent="OFFLINE";
-    $("gk-head").innerHTML="<div class='kv'><span>Bridge could not reach gatekeeper</span><b>\u2014</b></div>"; }
+    $("gk-head").innerHTML="<div class='kv'><span>Bridge could not reach gatekeeper</span><b>\u2014</b></div>";
+    gkUpdateState.online = false; gkUpdateState.stale = false;
+    gkUpdateState.waiting = null;
+    gkUpdateState.offlineReason = "Bridge could not reach gatekeeper (" + e.message + ").";
+    syncGkUpdateUI();
+  }finally{ gkFetching = false; }
 }
-function gatekeeperOpen(){ fetchGatekeeper(); loadGkCleanup(); }
+function gatekeeperOpen(){ syncGkUpdateUI(); fetchGatekeeper(); loadGkCleanup(); }
 function gatekeeperTick(){ if(!$("tab-gatekeeper").hidden) fetchGatekeeper(); }
 setInterval(gatekeeperTick, 5000);
+/* 1s ticker: honest elapsed time while starting/running, and a
+   2s status pull so step/result changes land promptly. */
+setInterval(() => {
+  if($("tab-gatekeeper").hidden) return;
+  if(gkJobRunning(gkUpdateState.job) || gkUpdateState.startingAt){
+    syncGkUpdateUI();
+    if(Date.now() - gkLastFetchAt >= 2000) fetchGatekeeper();
+  }
+}, 1000);
 
 /* ---- Gatekeeper cleanup + command (POST /api/gatekeeper/action) ---- */
-let gkCleanupData = null, gkCleanupBusy = false, gkBusy = false, gkJobLoggedFor = null;
+let gkCleanupData = null, gkCleanupBusy = false, gkJobLoggedFor = null;
 function gkLog(id, ok, out, stateLabel){
   const log = $(id);
   const time = new Date().toLocaleTimeString("en-US", {hour12:false});
@@ -3738,7 +3909,7 @@ async function gkAction(action, label, confirmText){
   if(gkBusy) return;
   if(!confirm(confirmText)) return;
   gkBusy = true;
-  ["gk-update-all","gk-restart-unlock","gk-restart-api","gk-reboot"].forEach(id => { const b = $(id); if(b) b.disabled = true; });
+  syncGkUpdateUI();
   gkLog("gk-command-log", true, "running " + label + " …");
   try{
     const r = await fetch("/api/gatekeeper/action", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -3753,40 +3924,48 @@ async function gkAction(action, label, confirmText){
       "; it may still be running -- check the Gatekeeper tab / job state before retrying", "UNKNOWN");
   }
   gkBusy = false;
-  ["gk-update-all","gk-restart-unlock","gk-restart-api","gk-reboot"].forEach(id => { const b = $(id); if(b) b.disabled = false; });
+  syncGkUpdateUI();
   setTimeout(fetchGatekeeper, 3000);
 }
 function renderGkJob(job, sw){
+  gkUpdateState.job = job || null;
   const box = $("gk-update-job");
+  syncGkUpdateUI();
   if(!box) return;
   const rebootBtn = "<button class='admin-btn danger' id='gk-job-reboot'>Reboot gatekeeper now<small>only when you say so &mdash; the update never reboots by itself</small></button>";
-  if(job && (job.state === "running" || job.state === "starting")){
-    $("gk-update-all").disabled = true;
-    $("gk-update-all").textContent = job.state === "starting" ? "UPDATE STARTING…" : "UPDATE RUNNING…";
-    box.innerHTML = gkKv([["Update Everything", job.state + " — " + (job.current_step || "starting")],
-      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "—"]]);
+  if(gkJobRunning(job)){
+    const elapsed = job.started_at ? (Date.now() / 1000 - job.started_at) : null;
+    const done = (job.steps || []).map(x => (x.ok ? "\u2713 " : "\u2717 ") + x.name).join(" \u00b7 ");
+    box.innerHTML = gkKv([["Update Gatekeeper", job.state + " \u2014 " + (job.current_step || "starting")],
+      ["Elapsed", gkElapsedStr(elapsed)],
+      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "\u2014"],
+      ["Completed steps", done || "none yet"]]);
     return;
   }
-  if(!gkBusy){ $("gk-update-all").disabled = false; $("gk-update-all").textContent = "UPDATE EVERYTHING"; }
   if(job && (job.state === "done" || job.state === "failed")){
-    const steps = (job.steps || []).map(x => (x.ok ? "✓ " : "✗ ") + x.name).join(" · ");
+    const steps = (job.steps || []).map(x => (x.ok ? "\u2713 " : "\u2717 ") + x.name +
+      (x.seconds != null ? " (" + gkElapsedStr(x.seconds) + ")" : "")).join(" \u00b7 ");
     const svc = job.services || {};
-    const rows = [["Last update", job.state + (job.finished_at ? " — " + dateStr(new Date(job.finished_at*1000).toISOString()) : "")],
-      ["Steps", steps || "—"],
+    const rows = [["Last update", job.state + (job.finished_at ? " \u2014 " + dateStr(new Date(job.finished_at*1000).toISOString()) : "")],
+      ["Took", (job.started_at && job.finished_at) ? gkElapsedStr(job.finished_at - job.started_at) : "\u2014"],
+      ["Steps", steps || "\u2014"],
       ["Updates still waiting", job.upgradable_after != null ? String(job.upgradable_after) : "unknown"],
-      ["Services after", Object.keys(svc).map(k => k + ": " + svc[k]).join(" · ") || "—"]];
+      ["Services after", Object.keys(svc).map(k => k + ": " + svc[k]).join(" \u00b7 ") || "\u2014"]];
+    if(job.state === "failed" && job.error) rows.push(["Error", job.error]);
     if(job.eeprom) rows.push(["Bootloader EEPROM",
       job.eeprom.update_available === true ? "update available (checked only, not staged)" :
       job.eeprom.update_available === false ? "up to date" :
-      "unknown" + (job.eeprom.error ? " — " + job.eeprom.error : "")]);
+      "unknown" + (job.eeprom.error ? " \u2014 " + job.eeprom.error : "")]);
     rows.push(["Reboot required", job.reboot_required ? "YES" + ((job.reboot_pkgs || []).length ? " (" + job.reboot_pkgs.join(", ") + ")" : "") : "no"]);
     box.innerHTML = gkKv(rows) + (job.reboot_required ? rebootBtn : "");
     if(job.finished_at && gkJobLoggedFor !== job.finished_at){
       gkJobLoggedFor = job.finished_at;
       gkLog("gk-command-log", job.state === "done",
-        "Update Everything " + job.state + "; updates still waiting: " +
+        "Update Gatekeeper " + job.state +
+        ((job.started_at && job.finished_at) ? " in " + gkElapsedStr(job.finished_at - job.started_at) : "") +
+        "; updates still waiting: " +
         (job.upgradable_after != null ? job.upgradable_after : "unknown") +
-        "; reboot required: " + (job.reboot_required ? "YES — offered separately, not done" : "no") +
+        "; reboot required: " + (job.reboot_required ? "YES \u2014 offered separately, not done" : "no") +
         (job.eeprom && job.eeprom.update_available === true ? "; EEPROM update available (not staged)" :
          job.eeprom && job.eeprom.update_available !== false ? "; EEPROM state unknown" : ""));
       loadGkCleanup();
@@ -3795,11 +3974,11 @@ function renderGkJob(job, sw){
     // A stale/corrupt job is visible, never silently absent. The
     // helper refuses a retry while a unit is actually active; the
     // button stays available only as a deliberate retry after the
-    // operator reads this unknown outcome.
+    // operator reads this unknown outcome (confirm repeats it).
     box.innerHTML = gkKv([
-      ["Update Everything", "unknown — outcome not proven"],
+      ["Update Gatekeeper", "unknown \u2014 outcome not proven"],
       ["Previous state", job.previous_state || job.state || "unknown"],
-      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "—"],
+      ["Started", job.started_at ? dateStr(new Date(job.started_at*1000).toISOString()) : "\u2014"],
       ["Detail", job.error || "update job state is unknown; check gatekeeper before retrying"]]);
   }else if(sw && sw.reboot_required){
     box.innerHTML = gkKv([["Reboot required", "YES"]]) + rebootBtn;
@@ -3807,13 +3986,65 @@ function renderGkJob(job, sw){
     box.innerHTML = "";
   }
   const rb = $("gk-job-reboot");
-  if(rb) rb.addEventListener("click", () => gkAction("reboot", "Reboot gatekeeper", GK_REBOOT_CONFIRM));
+  if(rb){ rb.disabled = gkBusy;
+    rb.addEventListener("click", () => gkAction("reboot", "Reboot gatekeeper", GK_REBOOT_CONFIRM)); }
+}
+async function runGkUpdate(){
+  /* Both UPDATE GATEKEEPER buttons (top hero + OS-updates card)
+     share this handler, the confirm, and the synced state. The
+     existing Bridge passkey session authorizes the POST; there is
+     deliberately no per-press passkey step. */
+  if(syncGkUpdateUI().disabled) return;
+  const st = gkUpdateState;
+  const waiting = st.waiting === null
+    ? "Waiting count is currently unknown (apt check failed); the update refreshes the apt lists first."
+    : st.waiting > 0
+      ? st.waiting + (st.waiting === 1 ? " update is" : " updates are") +
+        " waiting in the current apt lists" +
+        (st.aptAgeS != null ? " (lists " + gkElapsedStr(st.aptAgeS) + " old)" : "") + "."
+      : "No updates are waiting in the current apt lists" +
+        (st.aptAgeS != null ? " (lists " + gkElapsedStr(st.aptAgeS) + " old)" : "") +
+        "; the update refreshes the lists first, so anything new is picked up.";
+  const unknownWarn = (st.job && (st.job.state === "unknown" || st.job.stale || st.job.error))
+    ? "\n\nWARNING: the previous update outcome is UNKNOWN (" +
+      (st.job.error || "job state unknown") +
+      "). Gatekeeper refuses to start if an update is actually still running."
+    : "";
+  if(!confirm("UPDATE GATEKEEPER?\n\n" + waiting +
+    "\n\nRuns apt-get update, then full-upgrade (existing config files are kept), then autoremove of orphaned packages on gatekeeper. The bootloader EEPROM is only checked, never staged. It does NOT reboot \u2014 if a reboot is needed afterwards, this tab will say so and offer it separately." +
+    "\n\nTakes a few minutes; elapsed time, current step and the final result show at the top of this tab. SSH, Tailscale or the unlock site may restart briefly if their packages update. deathstar.core is not touched." +
+    "\n\nYour existing Bridge passkey session authorizes this \u2014 no extra passkey prompt." +
+    unknownWarn)) return;
+  gkBusy = true; st.startingAt = Date.now(); syncGkUpdateUI();
+  gkLog("gk-command-log", true, "starting UPDATE GATEKEEPER \u2026");
+  try{
+    const r = await fetch("/api/gatekeeper/action", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({action:"update-everything"}), cache:"no-store"});
+    const j = await r.json();
+    if(j.job) renderGkJob(j.job, null);
+    if(j.ok){
+      gkLog("gk-command-log", true,
+        "Update started on gatekeeper \u2014 elapsed time, step and result show at the top of this tab.");
+    }else{
+      gkLog("gk-command-log", false, j.error || "gatekeeper update failed to start",
+        (j.unknown || j.may_have_applied || j.timed_out ||
+        j.still_running || j.state === "running" ||
+        j.state === "unknown") ? "UNKNOWN" : null);
+    }
+  }catch(e){
+    gkLog("gk-command-log", false,
+      "Update Gatekeeper outcome unknown: " + e.message +
+      "; it may still be running -- check the progress at the top of this tab before retrying", "UNKNOWN");
+  }
+  gkBusy = false; st.startingAt = null; syncGkUpdateUI();
+  fetchGatekeeper();
 }
 const GK_REBOOT_CONFIRM = "Reboot gatekeeper?\n\nThe unlock page and this tab's gatekeeper data will be down for about a minute. deathstar.core keeps running. If deathstar.core is waiting to be unlocked, wait until it is up before rebooting gatekeeper.";
 $("gk-cleanup-all").addEventListener("click", () => runGkCleanup("all"));
 $("gk-cleanup-refresh").addEventListener("click", loadGkCleanup);
-$("gk-update-all").addEventListener("click", () => gkAction("update-everything", "Update Everything",
-  "Update EVERYTHING on gatekeeper?\n\nRuns apt-get update, then full-upgrade (existing config files are kept), then autoremove of orphaned packages. The bootloader EEPROM is only checked, never staged. It does NOT reboot — if a reboot is needed afterwards, this tab will say so and offer it separately.\n\nTakes a few minutes; progress shows here. SSH, Tailscale or the unlock site may restart briefly if their packages update. deathstar.core is not touched."));
+$("gk-update-top").addEventListener("click", runGkUpdate);
+$("gk-update-all").addEventListener("click", runGkUpdate);
+syncGkUpdateUI();
 $("gk-restart-unlock").addEventListener("click", () => gkAction("restart-unlock", "Restart unlock site",
   "Restart the unlock site (gatekeeper-unlock.service)?\n\nThe unlock page will be down for a few seconds. deathstar.core keeps running; only unlocking it after a reboot would wait."));
 $("gk-restart-api").addEventListener("click", () => gkAction("restart-api", "Restart gatekeeper API",

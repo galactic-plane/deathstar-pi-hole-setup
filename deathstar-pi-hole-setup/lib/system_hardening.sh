@@ -1629,10 +1629,13 @@ ds_sys_suricata_upkeep() {
 #===============================================================================
 # The monitor is deployed by hand (a reviewed copy to ~/image-scan, with Syft and Grype in its bin/).
 # Only then, and only with the monitoring stack and the Bridge's folder (its reports go there), are
-# its two jobs added. A job of the user's that already runs it wins.
+# its two jobs added, plus a safety net for the Bridge's Versions cache (the Bridge's own thread is
+# the primary refresher). A job of the user's that already does either one wins.
 ds_sys_image_monitor_upkeep() {
-    local dir="${HOME}/image-scan" script entry new existing backup
+    local dir="${HOME}/image-scan" bridge="${HOME}/network-dashboard" script vscript entry new existing backup
+    local scan_new="" versions_new="" what
     script="${dir}/image_monitor.py"
+    vscript="${bridge}/versions_tab.py"
     if [[ ! -f "${script}" || ! -f "$(ds_monitoring_dir)/docker-compose.yml" || ! -d "${HOME}/network-dashboard" ]]; then
         _dsh_info "Image CVE scan is not deployed here (${script}, the monitoring stack and the Bridge's folder) - no cron jobs for it"
         return 0
@@ -1648,43 +1651,59 @@ ds_sys_image_monitor_upkeep() {
         return 1
     fi
     if [[ "${HOME}" == *[%\']* ]]; then
-        _dsh_warn "${HOME} contains a '%' or a quote, which cron cannot take in a command - add the image scan jobs by hand"
+        _dsh_warn "${HOME} contains a '%' or a quote, which cron cannot take in a command - add the image scan and Versions refresh jobs by hand"
         _dsy_problem "Image CVE scan: the home path cannot be written into a cron job"
         return 1
     fi
     if ! DSY_CRONTAB_TEXT="$(_dsy_crontab_read)"; then
         DSY_CRONTAB_TEXT=""
-        _dsh_warn "Could not read your crontab (crontab -l failed), so it was left alone and the image scan was not scheduled"
+        _dsh_warn "Could not read your crontab (crontab -l failed), so it was left alone and no image scan or Versions refresh job was added"
         _dsh_fix "Look at what 'crontab -l' says, then re-run ./update.sh"
         _dsy_problem "Image CVE scan: could not read the crontab, so nothing was changed"
         return 1
     fi
     if _dsy_scheduled 'image_monitor\.py'; then
         _dsh_ok "The image CVE scan is run by a cron job that already exists"
-        return 0
-    fi
-    if ! mkdir -p "${dir}/logs"; then
+    elif ! mkdir -p "${dir}/logs"; then
         _dsh_warn "Could not create ${dir}/logs, so the image scan was not scheduled"
         _dsy_problem "Image CVE scan: could not create its log folder"
         return 1
+    else
+        entry="nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${script}'"
+        scan_new="# deathstar-pi-hole-setup: image CVE scan, daily (lib/system_hardening.sh)"$'\n'
+        scan_new+="23 5 * * 1-6 ${entry} daily >>'${dir}/logs/monitor.log' 2>&1"$'\n'
+        scan_new+="# deathstar-pi-hole-setup: image CVE scan, weekly fresh SBOMs (lib/system_hardening.sh)"$'\n'
+        scan_new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/monitor.log' 2>&1"$'\n'
     fi
-
-    entry="nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '${script}'"
-    new="# deathstar-pi-hole-setup: image CVE scan, daily (lib/system_hardening.sh)"$'\n'
-    new+="23 5 * * 1-6 ${entry} daily >>'${dir}/logs/monitor.log' 2>&1"$'\n'
-    new+="# deathstar-pi-hole-setup: image CVE scan, weekly fresh SBOMs (lib/system_hardening.sh)"$'\n'
-    new+="43 5 * * 0 ${entry} weekly >>'${dir}/logs/monitor.log' 2>&1"$'\n'
+    # Its marker must not start like the scan's: remove.sh takes those out, and the Bridge stays
+    if _dsy_scheduled 'versions_tab.*(--refresh-if-stale|refresh_if_stale)'; then
+        _dsh_ok "The Bridge's Versions cache is refreshed by a cron job that already exists"
+    elif grep -qs -- '--refresh-if-stale' "${vscript}"; then
+        versions_new="# deathstar-pi-hole-setup: Bridge Versions cache safety net (lib/system_hardening.sh)"$'\n'
+        versions_new+="47 5,11,17,23 * * * flock -n '${bridge}/versions-refresh.lock' /usr/bin/python3 '${vscript}' --refresh-if-stale >>'${bridge}/versions-refresh.log' 2>&1"$'\n'
+    else
+        _dsh_info "No Versions refresh cron job: ${vscript} is missing or too old for --refresh-if-stale"
+    fi
+    new="${scan_new}${versions_new}"
+    [[ -n "${new}" ]] || return 0
     existing="${DSY_CRONTAB_TEXT}"
     # Its own suffix: the Suricata step just before can save the crontab in the same second
     backup="$(_dsy_backup_dir)/crontab.$(_dsy_stamp)-image-scan"
     if mkdir -p "$(_dsy_backup_dir)" && (umask 077; printf '%s\n' "${existing}" >"${backup}") && \
        { [[ -z "${existing}" ]] && printf '%s' "${new}" || printf '%s\n%s' "${existing}" "${new}"; } | crontab - ; then
-        _dsh_ok "Scheduled the image CVE scan: daily Monday to Saturday 05:23, fresh SBOMs Sunday 05:43 (crontab saved as ${backup})"
+        if [[ -n "${scan_new}" ]]; then
+            _dsh_ok "Scheduled the image CVE scan: daily Monday to Saturday 05:23, fresh SBOMs Sunday 05:43 (crontab saved as ${backup})"
+        fi
+        if [[ -n "${versions_new}" ]]; then
+            _dsh_ok "Scheduled the Versions cache safety net: 05:47, 11:47, 17:47 and 23:47 (crontab saved as ${backup})"
+        fi
         return 0
     fi
-    _dsh_warn "Could not write the image scan's cron jobs"
+    what="Image CVE scan"
+    [[ -n "${scan_new}" ]] || what="Versions cache refresh"
+    _dsh_warn "${what}: could not write the cron job(s)"
     _dsh_fix "Add these lines with 'crontab -e': ${new//$'\n'/ | }"
-    _dsy_problem "Image CVE scan: could not write the crontab"
+    _dsy_problem "${what}: could not write the crontab"
     return 1
 }
 

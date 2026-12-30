@@ -1270,7 +1270,8 @@ state pihole "pihole/pihole:latest" old
 state pihole "pihole/pihole:2025.01.0" custom
 state pihole-exporter "ekofr/pihole-exporter:latest" old
 state ntfy "binwiederhier/ntfy:latest" old
-state ntfy "binwiederhier/ntfy:v2.39.0" current
+state ntfy "binwiederhier/ntfy:v2.41.0" current
+state ntfy "binwiederhier/ntfy:v2.39.0" old
 state pihole "pihole/pihole:2026.11.0" old
 state grafana "grafana/grafana:13.4.0" old
 state ntfy "binwiederhier/ntfy:v2.38.4" old
@@ -1356,6 +1357,10 @@ sed -i -e "s|$(ds_stack_image grafana)|grafana/grafana:13.4.0|" -e "s|$(ds_stack
 run_mon
 t_eq "Grafana and ntfy are moved, nothing is left alone" "${DSM_CHANGES} ${DSM_LEFT_ALONE}" "2 0"
 t_ok "and the file is today's again, byte for byte" cmp "${MON}/docker-compose.yml" "${FIX}/monitoring-current.yml"
+sed -i "s|$(ds_stack_image ntfy)|binwiederhier/ntfy:v2.39.0|" "${MON}/docker-compose.yml"
+run_mon
+t_eq "ntfy v2.39.0 is moved too" "${DSM_CHANGES} ${DSM_LEFT_ALONE}" "1 0"
+t_ok "to today's file, byte for byte" cmp "${MON}/docker-compose.yml" "${FIX}/monitoring-current.yml"
 sed "s|$(ds_stack_image pihole)|pihole/pihole:2026.11.0|" "${FIX}/pihole-current.yml" >"${PIH}/docker-compose.yml"
 run_pihole
 t_eq "Pi-hole is moved, nothing is left alone" "${DSM_CHANGES} ${DSM_LEFT_ALONE}" "1 0"

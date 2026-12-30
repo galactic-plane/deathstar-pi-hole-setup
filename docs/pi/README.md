@@ -8,12 +8,13 @@ How to operate the Death Star Pi (scripts, services, security stack) and the gat
 
 **Tested status** (more in the [main README](../../README.md#tested-status)):
 
-- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-29, after a restart) reported 92 passed, 12 warnings, 0 failed.
+- The scripts run in production on a Pi 5 (16 GB, 1 TB NVMe). The last recorded audit there (2026-12-30) reported 92 passed, 12 warnings, 0 failed.
+- **Image findings remain (2026-12-30 rescan):** 1 critical and 178 high fixable CVEs, 0 known exploited, mostly Grafana, with no newer image tag. That is upstream lag, not an all-clear. Firefox 162.0.2 is not yet in the Pi's apt (candidate 162.0), so it is not installed.
 - **Merged is not deployed.** Code goes to the Pi only after the stormtrooper replica passes a full-script test. The [local-build handling](#known-local-builds) passed that test and is on the Pi, but `update.sh` has not been re-run there since.
 - `setup.sh` from blank media has not been rehearsed end to end.
 - The encrypted root has booted and been unlocked for real, and `update.sh` passed the [unlock guard](#encrypted-root-and-remote-unlock) on the Pi on 2026-12-29. The guard's boot-file restore has only run against fakes.
 - `bridge/` and `gatekeeper/` were imported byte for byte from the live devices, where they were built and run. Nothing was deployed from this repository, and tests use stand-ins.
-- The gatekeeper's "Update Everything" was run live once (an EEPROM update was reported available: check only, not staged; no reboot needed). Its "CLEAN EVERYTHING" has **not** been run live.
+- The gatekeeper's **UPDATE GATEKEEPER** was run live on 2026-12-30 (nothing to upgrade, no reboot needed; EEPROM [checked only](#the-status-api)). Its "CLEAN EVERYTHING" has **not** been run live.
 - **The unlock page is proven once:** on 2026-12-29 it unlocked the core after a deliberate restart ([details](#tested-status-and-known-gaps)). Keep SSH to the initramfs working as the fallback.
 
 ## Script Overview
@@ -220,7 +221,7 @@ A second run is **not** a no-op: the migration finds nothing, but the full OS up
 3. Cancel
 ```
 
-Both methods first apply the hardening that asks nothing: journal, X11 off, ModemManager off, diagnostic tools, stale port 3000 rule, Docker log defaults, Suricata and image-scan cron jobs. It never changes how you log in and never turns Raspberry Pi Connect on or off.
+Both methods first apply the hardening that asks nothing: journal, X11 off, ModemManager off, diagnostic tools, stale port 3000 rule, Docker log defaults, Suricata and [image-scan and Versions-refresh](#image-cve-monitoring) cron jobs. It never changes how you log in and never turns Raspberry Pi Connect on or off.
 
 **Option 1, Docker Compose:**
 
@@ -307,7 +308,7 @@ If Pi-hole uses Unbound and you remove monitoring, DNS stops. The script prints 
 ### What `remove.sh` Leaves Behind
 
 - **Disk encryption:** LUKS, `/etc/crypttab`, hooks, Dropbear config, `pi-backup` user, EEPROM boot order. No `apt autoremove` on such a Pi.
-- **The Bridge** (files, cron lines, firewall rule), the **Fing agent** and `pi-audit.sh`.
+- **The Bridge** (files, cron lines including the Versions cache refresh, firewall rule), the **Fing agent** and `pi-audit.sh`.
 - `~/image-scan/`, its reports and rollback images.
 - **Local AI, Tor, netscan.** Removing `dnsutils`, the `docker` group or monitoring can still take away what they or the Bridge use.
 - **Hardening** and UFW rules (undo: [System Hardening](#system-hardening)), `~/.deathstar-backups/`, unused boot copies.
@@ -430,7 +431,7 @@ A container `FingAgent` started by hand outside Compose; local read-only API on 
 
 A stock install runs `fing/fing-agent:latest`: `update.sh` pulls a newer image and you recreate the container.
 
-**The production Pi runs a local patched derivative** (adopted 2026-12-26), from [`stack/internet-monitoring/fing/Dockerfile.fing-agent-patched`](../../deathstar-pi-hole-setup/stack/internet-monitoring/fing/Dockerfile.fing-agent-patched): `fing/fing-agent` v1.2.0 pinned at `sha256:5b9844651285ab58e5d2885a2ba87f2183b0abb95e2c5cdd7f30a60743d8eef3`, `apt-get upgrade`, and `ndt7-client` removed. Its SBOM-covered packages scanned 0 fixable, 0 KEV.
+**The production Pi runs a local patched derivative** (first adopted 2026-12-26, rebuilt 2026-12-30 as `fing-agent-patched:candidate-20261230-ndt7removed`), from [`stack/internet-monitoring/fing/Dockerfile.fing-agent-patched`](../../deathstar-pi-hole-setup/stack/internet-monitoring/fing/Dockerfile.fing-agent-patched): `fing/fing-agent` v1.2.0 pinned at `sha256:5b9844651285ab58e5d2885a2ba87f2183b0abb95e2c5cdd7f30a60743d8eef3`, `apt-get upgrade`, and `ndt7-client` removed. The rebuild's SBOM-covered packages scanned 0 fixable.
 
 - **Fing is not "fixed":** the bundled OpenSSL 1.0.2l (`libssl`/`libcrypto.so.1.0.0` in `FingAgent/lib`) is end-of-life and outside the SBOM scan.
 - **Lost:** the on-demand M-Lab ndt7 internet speed test. Discovery, the API, UPnP, mDNS and cloud attach still work.
@@ -443,7 +444,7 @@ A stock install runs `fing/fing-agent:latest`: `update.sh` pulls a newer image a
       --label local.candidate=fing-apt-patched-ndt7removed-$day -f Dockerfile.fing-agent-patched .
   ```
 - **Recreate** `FingAgent` from the new tag with the same options: that name, host network, `NET_ADMIN`, the data volume `fing-data-volume` (back it up first; it holds the agent's identity). This repository records no full `docker run`; read the rest from the running container with `docker inspect`, whose output includes secrets.
-- **Roll back** by recreating it from `fing-agent-rollback:20261226-prepatch`, kept on the Pi.
+- **Roll back** by recreating it from the previous build, `fing-agent-patched:candidate-20261226-ndt7removed`, or the unpatched `fing-agent-rollback:20261226-prepatch`; both are kept on the Pi.
 - **Never** recreate it from `latest`: that drops the patches. Never commit its volume, identity or API key.
 
 ### Safe to Re-run
@@ -589,7 +590,7 @@ The production Pi's root was encrypted by hand. **No script creates, re-keys, re
 
 ## Outside This Repo: the Bridge, Local AI, Tor and netscan
 
-These run on the live Pi. **No script here installs or configures them**; `setup.sh` and `update.sh` only schedule the image scan once you deploy it, and UFW rules for them are preserved. Absent ones are normal.
+These run on the live Pi. **No script here installs or configures them**; once you deploy the image scan, `setup.sh` and `update.sh` only schedule it and the Bridge's [Versions cache refresh](#versions-cache), and UFW rules for them are preserved. Absent ones are normal.
 
 ### The Death Star Bridge source (`bridge/`)
 
@@ -608,6 +609,10 @@ Files are listed in [bridge/README.md](../../bridge/README.md). The source keeps
 3. `~/network-dashboard/restart.sh` (not needed for `index.html` or `cast-volume.sh`), run `./pi-audit.sh`, open the page. **Rollback:** restore the `.bak-<date>` file and restart.
 
 `image_monitor.py` goes to `~/image-scan/` instead.
+
+#### Versions cache
+
+The Versions and Security tabs, Reactor and the Command tab read `versions_cache.json`. It is stale after 6 h, or as soon as the [image monitor](#image-cve-monitoring) writes a newer manifest or scan. No page view is needed: the running Bridge checks 60 s after it starts and then every 15 minutes, and a cron job (`versions_tab.py --refresh-if-stale`, at 05:47, 11:47, 17:47 and 23:47) backs it up. The job's log line says `ran` even when the refresh failed; the old data then stays stale.
 
 #### Cleanup
 
@@ -700,18 +705,19 @@ done
 /usr/bin/python3 ~/image-scan/image_monitor.py weekly      # first run; takes a while
 ```
 
-Then `./update.sh` adds these (when tools, stack and Bridge folder exist and no job runs it):
+Then `./update.sh` adds these when the tools, stack and Bridge folder exist. The first two are skipped if a job already runs the monitor. The third, the [Versions cache](#versions-cache) safety net, is skipped if a job already refreshes it, and needs a deployed `versions_tab.py` with `--refresh-if-stale`:
 
 ```text
 23 5 * * 1-6 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '/home/<user>/image-scan/image_monitor.py' daily >>'/home/<user>/image-scan/logs/monitor.log' 2>&1
 43 5 * * 0 nice -n 19 ionice -c 3 taskset -c 0-1 /usr/bin/python3 '/home/<user>/image-scan/image_monitor.py' weekly >>'/home/<user>/image-scan/logs/monitor.log' 2>&1
+47 5,11,17,23 * * * flock -n '/home/<user>/network-dashboard/versions-refresh.lock' /usr/bin/python3 '/home/<user>/network-dashboard/versions_tab.py' --refresh-if-stale >>'/home/<user>/network-dashboard/versions-refresh.log' 2>&1
 ```
 
 A run of `image_monitor.py daily` rescans and clears stale unknowns.
 
 #### Known local builds
 
-The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2 on a current Python) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image.
+The production Pi builds its own `deathstar/speedtest-exporter` (tzockt 2.1.2; `2.1.2-local4` on `python:3.15.3-alpine` since 2026-12-30) and `deathstar/nmap` (7.993 from source) images, replacing the abandoned upstream ones. **Their build files are only on the Pi** (`~/internet-monitoring/speedtest-exporter/`, `~/netscan/nmap/`), not here; `setup.sh` still installs the [pinned](../../README.md#pinned-images) old speedtest image.
 
 `lib/stack_versions.sh` lists them, with `ntopng-arm64`, by name with any tag (`DS_LOCAL_SERVICE_IMAGES`, `DS_LOCAL_BUILD_IMAGE_GLOBS`):
 
@@ -772,7 +778,7 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 
 ## The gatekeeper appliance (`gatekeeper/`)
 
-A second Pi 5 (4 GB), **not the Death Star Pi**, built by hand. It serves the [unlock page](#the-unlock-page) and a [token API](#the-status-api) for the Bridge. Headless, SSH keys only, its firewall admits only LAN and tailnet, DNS via Pi-hole, unattended security updates.
+A second Pi 5 (4 GB), **not the Death Star Pi**, built by hand. It serves the [unlock page](#the-unlock-page) and a [token API](#the-status-api) for the Bridge. Headless, SSH keys only, its firewall admits only LAN and tailnet, DNS via Pi-hole, unattended security updates, rpcbind and NFS units masked.
 
 **Fence:** `gatekeeper/` is a byte-for-byte copy of the live files ([README](../../gatekeeper/README.md)). **No script here installs it**, `push_to_pi.sh` never sends it, and `setup.sh`, `update.sh` and `remove.sh` exit 1 before changing anything where `gatekeeper-api.service`, `gatekeeper-unlock.service` or `/usr/local/sbin/gatekeeper-maintenance` exists. `pi-audit.sh` never contacts it. Fix on the appliance first, then re-import.
 
@@ -815,13 +821,17 @@ Ten wrong tokens in a minute from one source get 429. An action still running af
 | `restart-unlock`, `restart-api`, `reboot` | Restart the page (checks 8443) or the API; reboot |
 | `update-everything` | `apt-get update`, `full-upgrade` (`--force-confold`), `autoremove`, service check, `rpi-eeprom-update` **check only**. **Never reboots**; reports `reboot_required`, and the tab offers Reboot only on a click |
 
+`update-everything` is what the Bridge's **UPDATE GATEKEEPER** button runs. It never stages an EEPROM update. To apply one by hand, run `sudo rpi-eeprom-update -a` on the appliance, then reboot it, but not while the core is waiting to be unlocked (done on 2026-12-30 for the 2 Dec 2026 bootloader; boot settings were unchanged).
+
 No Docker category (there is no Docker). Cleanup follows no symlink and crosses no mount. **Always preserved:** all of `~/unlock`, API code, token and backups, SSH and host keys, Tailscale state, apt lists, existing conffiles.
 
 An update stops if `apt-get update` fails to fetch, and then counts nothing as waiting; a failed EEPROM check reads unknown, and a job whose unit died reads unknown, not running.
 
 **Three allowlist layers:** the Bridge module (`bridge/gatekeeper_tab.py`, `POST /api/gatekeeper/action`, `GET /api/gatekeeper/cleanup`, `POST /api/gatekeeper/enroll`, behind the Bridge's login), the API, and a root-owned helper with exact-command sudoers (21 `NOPASSWD` lines, no wildcards; each runs `systemd-run --wait --collect --pipe --quiet --unit=gatekeeper-maint-<arg> /usr/local/sbin/gatekeeper-maintenance <arg>`). The token stays on the Bridge, never in the browser. One changing action runs at a time (`/run/gatekeeper-maintenance.lock`). Job: `/var/lib/gatekeeper-maintenance/job.json`; logs: `/var/log/gatekeeper-maintenance/update-*.log` (newest 10).
 
-**Bridge tab:** vitals with uptime, system, network, updates, job progress, cleanup and commands; refreshes every 5 s; every button asks first and is disabled while busy. It reads **NOT CONFIGURED** (no or placeholder URL/token), **OFFLINE** or **STALE**.
+**Bridge tab:** vitals with uptime, system, network, updates, job progress, cleanup and commands; refreshes every 5 s (2 s while an update runs); every button asks first and is disabled while busy. It reads **NOT CONFIGURED** (no or placeholder URL/token), **OFFLINE** or **STALE**.
+
+**UPDATE GATEKEEPER** sits at the top of the tab and again on the updates card; both behave the same. They show the waiting count (or unknown) and the age of the apt lists, then elapsed time, the current step and the result; a needed reboot is offered separately. They are off while loading, offline, not configured, stale, running or busy. Your Bridge passkey session authorizes the press; there is no extra passkey prompt.
 
 ### Setting one up by hand
 
@@ -854,12 +864,19 @@ Use the user `gate-keeper`: units, helper and sudoers hard-code it and `/home/ga
 7. `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_unlock -N ''`; add the public half to the Pi's Dropbear `authorized_keys`, rebuild its initramfs, and save the initramfs host key as `~/unlock/initramfs_known_hosts`, taken from the Pi itself, not over the network.
 8. Put `cert.pem` and `key.pem` in `~/unlock/` (make the request on the appliance so the CA key never leaves the core).
 9. Install `gatekeeper-unlock.service` as in step 3 and allow TCP 8443 from LAN and `tailscale0`.
+10. Mask rpcbind and NFS, which the appliance does not need. **Only if it mounts no NFS share** (`findmnt -t nfs,nfs4` and `grep nfs /etc/fstab` show none):
+    ```bash
+    sudo systemctl mask --now rpcbind.service rpcbind.socket nfs-common.service nfs-blkmap.service
+    sudo ss -tuln 'sport = :111'     # must list no listener; check again after a reboot
+    ```
 
 Never commit `token`, `local_config.json`, `enrolled.db` or its backups, certificates, keys or the pinned host key.
 
 ### Tested status and known gaps
 
 The page and API were built and run on the live appliance. **End to end is proven once:** on 2026-12-29 the owner restarted the Death Star Pi, this page unlocked it, and the Pi was verified healthy. The 2026-12-26 attempt had failed (no terminal for `cryptroot-unlock`, fixed with `ssh -tt`). One restart does not prove every reboot, power cut or enrolled device, so keep SSH to the initramfs working. The repository tests use only stand-ins; "CLEAN EVERYTHING" has not been run live.
+
+On 2026-12-30 the appliance was updated, its apt cache emptied, rpcbind/NFS masked (no port 111 listener after a reboot) and the EEPROM updated. The unlock page, API, SSH, Tailscale and enrolled devices were checked afterwards; the core was not rebooted, so no new unlock was run.
 
 Minor, accepted for now: with two silently unreachable routes the status probes can push an attempt past the page's 180 s (it then reports not verified up). Only a whole echo of the passphrase is removed from the SSH output, so if the far end echoed it in pieces, a passphrase containing a verdict phrase (such as `bad password`) could be misread; `cryptroot-unlock` reads with echo off.
 
