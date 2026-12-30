@@ -478,6 +478,89 @@ image_env
 scan_upkeep
 t_eq "a crontab that cannot be written needs attention" "${SCAN_RC}" 1
 
+#===============================================================================
+t_section "the Versions cache safety net: beside the scan jobs, added once, never over the user's own"
+#===============================================================================
+# bridge_env: image_env with the Bridge's real Versions module deployed
+bridge_env() {
+    image_env
+    cp "${T_ROOT}/bridge/versions_tab.py" "${HOME}/network-dashboard/"
+}
+versions_job() {
+    printf "47 5,11,17,23 * * * flock -n '%s/versions-refresh.lock' /usr/bin/python3 '%s/versions_tab.py' --refresh-if-stale >>'%s/versions-refresh.log' 2>&1" \
+        "${HOME}/network-dashboard" "${HOME}/network-dashboard" "${HOME}/network-dashboard"
+}
+versions_jobs() {
+    grep -c 'versions_tab\.py' "${FAKE_STATE}/crontab" 2>/dev/null || true
+}
+
+bridge_env
+scan_upkeep
+t_eq "fresh install: succeeds" "${SCAN_RC}" 0
+t_ok "the safety net runs at 05:47, 11:47, 17:47 and 23:47, under flock" \
+    grep -qxF "$(versions_job)" "${FAKE_STATE}/crontab"
+t_eq "with a marker naming this repo" "$(grep -B1 'versions_tab' "${FAKE_STATE}/crontab" | head -n1)" \
+    "# deathstar-pi-hole-setup: Bridge Versions cache safety net (lib/system_hardening.sh)"
+t_eq "beside the daily and weekly scan" "$(grep -c 'image_monitor\.py' "${FAKE_STATE}/crontab")" 2
+t_eq "all three in one write" "$(scan_writes)" 1
+t_has "and both are said" "$(<"${T_TMP}/out")" "Scheduled the Versions cache safety net"
+: >"${FAKE_STATE}/calls.log"
+scan_upkeep
+t_eq "a second run writes nothing" "$(scan_writes)" 0
+t_eq "and there is still one safety net job" "$(versions_jobs)" 1
+
+bridge_env
+printf '%s\n' "23 5 * * * /usr/bin/python3 ${HOME}/image-scan/image_monitor.py daily" >"${FAKE_STATE}/crontab"
+cp "${FAKE_STATE}/crontab" "${T_TMP}/cron.before"
+scan_upkeep
+t_eq "an existing image scan job: succeeds" "${SCAN_RC}" 0
+t_eq "still gains the safety net once" "$(versions_jobs)" 1
+t_ok "the user's line is untouched" grep -qxF "$(<"${T_TMP}/cron.before")" "${FAKE_STATE}/crontab"
+t_eq "no second image scan job" "$(grep -c 'image_monitor\.py' "${FAKE_STATE}/crontab")" 1
+t_lacks "and none is claimed" "$(<"${T_TMP}/out")" "Scheduled the image CVE scan"
+: >"${FAKE_STATE}/calls.log"
+scan_upkeep
+t_eq "the next run writes nothing" "$(scan_writes)" 0
+
+bridge_env
+# The form the live Pi runs
+printf '%s\n' '47 5,11,17,23 * * * flock -n ~/network-dashboard/versions-refresh.lock /usr/bin/python3 ~/network-dashboard/versions_tab.py --refresh-if-stale >>~/network-dashboard/versions-refresh.log 2>&1 # mine' \
+    >"${FAKE_STATE}/crontab"
+scan_upkeep
+t_eq "a safety net job of the user's own is not duplicated" "$(versions_jobs)" 1
+t_eq "while the scan jobs are still added" "$(grep -c 'image_monitor\.py' "${FAKE_STATE}/crontab")" 2
+t_has "and said" "$(<"${T_TMP}/out")" "refreshed by a cron job that already exists"
+
+bridge_env
+: >"${HOME}/network-dashboard/versions_tab.py"
+scan_upkeep
+t_eq "a Versions module without --refresh-if-stale gets no job" "$(versions_jobs)" 0
+t_has "and it is said" "$(<"${T_TMP}/out")" "too old for --refresh-if-stale"
+
+bridge_env
+echo '17 3 * * * /usr/bin/something' >"${FAKE_STATE}/crontab"
+: >"${FAKE_STATE}/crontab.readfail"
+scan_upkeep
+t_eq "an unreadable crontab changes nothing with the Bridge deployed" "${SCAN_RC}" 1
+t_eq "(unchanged)" "$(<"${FAKE_STATE}/crontab")" '17 3 * * * /usr/bin/something'
+t_eq "(never written)" "$(scan_writes)" 0
+
+bridge_env
+mv "${HOME}" "${T_TMP}/env/100%home"
+export HOME="${T_TMP}/env/100%home" DS_CONFIG_DIR="${T_TMP}/env/100%home"
+echo '17 3 * * * /usr/bin/something' >"${FAKE_STATE}/crontab"
+scan_upkeep
+t_eq "a home path with % is refused" "${SCAN_RC}" 1
+t_eq "(unchanged)" "$(<"${FAKE_STATE}/crontab")" '17 3 * * * /usr/bin/something'
+t_has "and both jobs are named to add by hand" "$(<"${T_TMP}/out")" "image scan and Versions refresh jobs by hand"
+
+bridge_env
+printf '%s\n' "23 5 * * * python3 ${HOME}/image-scan/image_monitor.py daily" >"${FAKE_STATE}/crontab"
+: >"${FAKE_STATE}/crontab.writefail"
+scan_upkeep
+t_eq "a safety net that cannot be written needs attention" "${SCAN_RC}" 1
+t_has "and names what failed" "$(<"${T_TMP}/out")" "Versions cache refresh: could not write"
+
 (
     for fn in ds_sys_docker_defaults_merge ds_sys_journal_apply ds_sys_ssh_hardening_apply ds_ufw_remove_stale \
         ds_sys_modemmanager_disable ds_sys_diag_tools_install ds_sys_suricata_upkeep; do

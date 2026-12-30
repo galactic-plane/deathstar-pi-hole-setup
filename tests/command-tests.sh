@@ -627,7 +627,7 @@ attempt("every RepoDigest is considered, the one for the ref's repository winnin
 
 
 def derivative_row(labels):
-    ref = "fing-agent-patched:candidate-20261226-ndt7removed"
+    ref = "fing-agent-patched:candidate-20261230-ndt7removed"
     image = {"Id": IID, "RepoDigests": ["fing-agent-patched@" + IID], "Config": {"Labels": labels},
              "RootFS": {"Layers": ["l"]}}
     container = {"Name": "/FingAgent", "Image": IID, "State": {"Status": "running"}, "Config": {"Image": ref}}
@@ -640,11 +640,14 @@ def derivative_row(labels):
     v._run, v._run_rc, v._app_versions = run, run_rc, lambda: {}
     row = v._containers()[0][0]
     text = row.get("identity") or ""
-    return row["update"]["state"], "1.0.2l" in text, "speed test" in text
+    return (row["update"]["state"], "1.0.2l" in text, "speed test" in text,
+            "rollback fing-agent-patched:candidate-20261226-ndt7removed" in text)
 
 
-attempt("the Versions row reads the labelled derivative local, stating OpenSSL 1.0.2l and the lost speed test",
-        lambda: [derivative_row(LABELS), derivative_row({})], [("local", True, True), ("unknown", False, False)])
+attempt("the Versions row reads the labelled derivative local, stating OpenSSL 1.0.2l, the lost speed test "
+        "and the previous build as rollback",
+        lambda: [derivative_row(LABELS), derivative_row({})],
+        [("local", True, True, True), ("unknown", False, False, False)])
 
 
 def manifest_files(entries):
@@ -1008,6 +1011,9 @@ const [root] = process.argv.slice(-1);
 const { load, check } = require(root + "/tests/lib/page.js");
 const file = root + "/bridge/index.html";
 const page = fs.readFileSync(file, "utf8");
+// The update buttons' shared view logic, which gkAction and renderGkJob call
+const UPDATE = ["gkElapsedStr", "gkJobRunning", "gkLastResultText", "gkUpdateView", "syncGkUpdateUI"];
+const updateState = (page.match(/^let gkUpdateState = [\s\S]*?\};$/m) || [""])[0];
 
 const stubs = `
 const logs = [], els = new Proxy({logs}, {get: (t, k) => t[k] || (t[k] = {value: "", textContent: "",
@@ -1018,6 +1024,7 @@ function gkLog(id, ok, out, s) { logs.push(label(ok, s)); }
 function cmdEnrollLog(ok, out, s) { logs.push(label(ok, s)); }
 let reply, gkBusy = false, cmdEnrollBusy = false, gkCleanupBusy = false, gkCleanupData = {categories: [
     {id: "tmp", label: "t", bytes: 1, count: 1, desc: "d"}]}, gkJobLoggedFor = null;
+${updateState}
 els.setReply = r => { reply = r; };
 const fetch = async () => {
     if (reply === "throw") throw new Error("offline");
@@ -1051,7 +1058,7 @@ const REPLIES = [
         return got;
     }, ["OK", "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN", "FAILED"]);
     await check("a gatekeeper timeout or unknown outcome logs UNKNOWN for actions, never FAILED", async () => {
-        const w = load(file, ["gkAction"], stubs);
+        const w = load(file, ["gkAction", ...UPDATE], stubs);
         const got = [];
         for (const r of [REPLIES[2], REPLIES[3], REPLIES[1], "throw", REPLIES[6]]) {
             got.push(await lastLog(w, () => w.gkAction("update-everything", "Update", "?"), r));
@@ -1069,14 +1076,14 @@ const REPLIES = [
     const job = (state, eeprom) => ({state, finished_at: state === "done" ? 5 : null, eeprom, steps: [],
                                      current_step: "x", upgradable_after: null});
     await check("the EEPROM row says up to date only when the check said so", () => {
-        const w = load(file, ["renderGkJob"], stubs);
+        const w = load(file, ["renderGkJob", ...UPDATE], stubs);
         return [{update_available: true}, {update_available: false}, {update_available: null}, {}].map(e => {
             w.renderGkJob(job("done", e), {});
             return /Bootloader EEPROM: ([a-z]+( [a-z]+)*)/.exec(w.els["gk-update-job"].innerHTML)[1];
         });
     }, ["update available", "up to date", "unknown", "unknown"]);
     await check("a starting job disables Update and a stale one shows as unknown", () => {
-        const w = load(file, ["renderGkJob"], stubs);
+        const w = load(file, ["renderGkJob", ...UPDATE], stubs);
         w.renderGkJob(job("starting"), {});
         const starting = [w.els["gk-update-all"].disabled, w.els["gk-update-job"].innerHTML.includes("starting")];
         w.renderGkJob({state: "unknown", stale: true, previous_state: "running"}, {});

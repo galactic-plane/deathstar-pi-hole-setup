@@ -1039,7 +1039,7 @@ def update_start():
             [c for c in acted() if c[:2] != ["apt-get", "-s"]])
 
 
-attempt("Update Everything starts one run, refuses a second, and its dry run only simulates", update_start,
+attempt("update-everything starts one run, refuses a second, and its dry run only simulates", update_start,
         (True, [], True, ["systemd-run", "--collect", "--unit=gatekeeper-update", api.HELPER, "update-run"],
          True, []))
 
@@ -1212,11 +1212,18 @@ const fs = require("fs");
 const [root, file] = process.argv.slice(-2);
 const { load, check } = require(root + "/tests/lib/page.js");
 const replies = JSON.parse(fs.readFileSync(file, "utf8"));
-const ui = load(root + "/bridge/index.html", ["esc", "uptimeStr", "gkKv", "gkBytes", "fetchGatekeeper"],
-    `const els = {}, $ = id => els[id] || (els[id] = {textContent: "", innerHTML: ""});
+const page = fs.readFileSync(root + "/bridge/index.html", "utf8");
+const line = start => page.split("\n").find(l => l.startsWith(start)) || "";
+// The update buttons' shared view logic, and the state it reads
+const UPDATE = ["gkElapsedStr", "gkJobRunning", "gkLastResultText", "gkUpdateView", "syncGkUpdateUI"];
+const state = (page.match(/^let gkUpdateState = [\s\S]*?\};$/m) || [""])[0] + "\n" + line("let gkBusy");
+const ui = load(root + "/bridge/index.html", ["esc", "uptimeStr", "gkKv", "gkBytes", "fetchGatekeeper",
+    "renderGkJob", ...UPDATE],
+    `const els = {}, $ = id => els[id] || (els[id] = {textContent: "", innerHTML: "", addEventListener() {}});
      let reply; const fetch = async () => ({json: async () => reply});
      els.answer = value => { reply = value; };
-     const pct = () => null, fmt = String, fmt1 = String, dateStr = String;`);
+     const pct = () => null, fmt = String, fmt1 = String, dateStr = String;
+     ${state}`);
 const tab = async name => {
     for (const el of Object.values(ui.els)) if (typeof el === "object") el.textContent = el.innerHTML = "";
     ui.els.answer(replies[name]);
@@ -1244,13 +1251,21 @@ const tab = async name => {
                     page.updates.includes("No package updates waiting")];
         }, ["UNKNOWN", true, false]);
     await check("nothing waiting reads UP TO DATE", async () => (await tab("good")).count, "UP TO DATE");
+    await check("only a live pull turns the update buttons on; stale, offline and not configured keep them off",
+        async () => {
+            replies.stale = Object.assign({}, replies.good, {stale: true, error: "gatekeeper timed out"});
+            const got = [];
+            for (const name of ["good", "stale", "offline", "placeholder", "apt_failed"]) {
+                await tab(name);
+                got.push(ui.els["gk-update-top"].disabled);
+            }
+            return got;
+        }, [false, true, true, true, false]);
 
     // B-030: the cleanup and command buttons. confirm() and the Bridge are stand-ins
-    const page = fs.readFileSync(root + "/bridge/index.html", "utf8");
-    const line = start => page.split("\n").find(l => l.startsWith(start)) || "";
     const act = () => load(root + "/bridge/index.html",
         ["esc", "uptimeStr", "dateStr", "gkKv", "gkBytes", "fmtBytes", "gkLog", "renderGkCleanup",
-         "loadGkCleanup", "runGkCleanup", "gkAction", "renderGkJob", "fetchGatekeeper"],
+         "loadGkCleanup", "runGkCleanup", "gkAction", "renderGkJob", "fetchGatekeeper", ...UPDATE],
         `const make = () => ({textContent: "", innerHTML: "", disabled: false, children: [], lastChild: null,
                               prepend(n) { this.children.unshift(n); this.lastChild = n;
                                            this.innerHTML = this.children.map(c => c.innerHTML).join(""); },
@@ -1270,6 +1285,7 @@ const tab = async name => {
          els.control = {set answer(v) { answer = v; }, set reply(v) { reply = v; }, set held(v) { held = v; },
                         asked, posts};
          ${line("let gkCleanupData")}
+         ${state}
          ${line("const GK_REBOOT_CONFIRM")}`);
     await check("Vitals show the appliance's uptime", async () => {
         const ui = act();
@@ -1307,12 +1323,12 @@ const tab = async name => {
         const text = line("const GK_REBOOT_CONFIRM");
         return [text.includes("unlock page"), text.includes("waiting to be unlocked")];
     }, [true, true]);
-    await check("a running update shows its step and disables Update Everything", async () => {
+    await check("a running update shows its step and disables UPDATE GATEKEEPER", async () => {
         const ui = act();
         ui.renderGkJob({state: "running", current_step: "apt-get update"}, {});
         return [ui.els["gk-update-all"].disabled, ui.els["gk-update-all"].textContent,
                 ui.els["gk-update-job"].innerHTML.includes("apt-get update"), ui.els.control.posts];
-    }, [true, "UPDATE RUNNING\u2026", true, []]);
+    }, [true, "UPDATE GATEKEEPER \u2014 RUNNING\u2026", true, []]);
     await check("a finished update offers a reboot only when required, and never sends one itself", async () => {
         const done = reboot => ({state: "done", finished_at: 1, steps: [], reboot_required: reboot,
                                  eeprom: {update_available: true}, upgradable_after: null});
@@ -1334,6 +1350,180 @@ JS
     done <"${T_TMP}/gk-page"
 else
     t_fail "no payloads for the Gatekeeper tab's page were written"
+fi
+
+#===============================================================================
+t_section "B-055: the two UPDATE GATEKEEPER buttons, run from bridge/index.html"
+#===============================================================================
+if ! command -v node >/dev/null 2>&1; then
+    t_skip "the UPDATE GATEKEEPER buttons" "node is missing"
+else
+    timeout 60 node - "${T_ROOT}" >"${T_TMP}/gk-update" <<'JS'
+const fs = require("fs");
+const [root] = process.argv.slice(-1);
+const { load, check } = require(root + "/tests/lib/page.js");
+const file = root + "/bridge/index.html";
+const page = fs.readFileSync(file, "utf8");
+const line = start => page.split("\n").find(l => l.startsWith(start)) || "";
+const block = (page.match(/GK-UPDATE-STATE-BEGIN[\s\S]*?\*\/([\s\S]*?)\/\* GK-UPDATE-STATE-END/) || [])[1] || "";
+const view = () => new Function(block + "\nreturn gkUpdateView;")();
+
+const NOW = 1000000000 * 1000;
+const base = extra => Object.assign({online: true, configured: true, stale: false, offlineReason: "", waiting: 0,
+    aptAgeS: 3600, aptError: null, rebootRequired: false, job: null, busy: false, startingAt: null}, extra);
+const see = extra => view()(base(extra), NOW);
+const running = state => see({job: {state, current_step: "apt-get -y full-upgrade", started_at: NOW / 1000 - 75,
+                                    steps: [{name: "apt-get update", ok: true}]}});
+
+const page_ui = () => {
+    const ui = load(file, ["gkElapsedStr", "gkJobRunning", "gkLastResultText", "gkUpdateView", "syncGkUpdateUI",
+        "gkLog", "renderGkJob", "runGkUpdate"],
+        `const make = () => ({textContent: "", innerHTML: "", disabled: false, title: "", children: [], handlers: [],
+                              lastChild: null, prepend(n) { this.children.unshift(n); this.lastChild = n; },
+                              removeChild() {}, addEventListener(kind, fn) { this.handlers.push(fn); }});
+         const els = {}, $ = id => els[id] || (els[id] = make());
+         const document = {createElement: () => ({innerHTML: ""})};
+         const esc = String, dateStr = String, gkKv = rows => rows.map(r => r.join(": ")).join(" | "),
+               loadGkCleanup = () => {}, fetchGatekeeper = () => {}, GK_REBOOT_CONFIRM = "";
+         let asked = [], answer = true, posts = [], reply = {ok: true}, held = null, gkJobLoggedFor = null;
+         const confirm = text => { asked.push(text); return answer; };
+         const fetch = async (url, options) => {
+             posts.push([url, JSON.parse(options.body)]);
+             if (held) await held;
+             return {json: async () => reply};
+         };
+         els.control = {set answer(v) { answer = v; }, set held(v) { held = v; }, asked, posts,
+                        set(extra) { Object.assign(gkUpdateState, extra); }};
+         ${(page.match(/^let gkUpdateState = [\s\S]*?\};$/m) || [""])[0]}
+         ${line("let gkBusy")}
+         ${line('$("gk-update-top").addEventListener')}
+         ${line('$("gk-update-all").addEventListener')}`);
+    ui.ready = extra => { ui.els.control.set(base(extra)); ui.syncGkUpdateUI(); };
+    ui.click = id => ui.els[id].handlers[0]();
+    ui.both = () => ["gk-update-top", "gk-update-all"].map(id =>
+        [ui.els[id].disabled, ui.els[id].textContent, ui.els[id].title]);
+    return ui;
+};
+
+(async () => {
+    await check("both buttons are in the page, named UPDATE GATEKEEPER and disabled until a live pull", () =>
+        ["gk-update-top", "gk-update-all"].map(id =>
+            new RegExp('<button[^>]*id="' + id + '"[^>]*disabled>UPDATE GATEKEEPER</button>').test(page)),
+        [true, true]);
+    await check("the hero button sits above the OS updates card", () =>
+        page.indexOf('id="gk-update-top"') > 0 && page.indexOf('id="gk-update-top"') < page.indexOf('id="gk-vitals"'),
+        true);
+    await check("the old name is gone", () => /UPDATE EVERYTHING|Update Everything/.test(page), false);
+
+    await check("loading keeps the button off", () => {
+        const got = view()(base({online: null}), NOW);
+        return [got.disabled, got.status];
+    }, [true, "Checking gatekeeper\u2026"]);
+    await check("offline, not configured and stale keep it off and say which", () =>
+        [{online: false}, {online: false, configured: false}, {online: false, stale: true}].map(extra => {
+            const got = see(extra);
+            return [got.disabled, got.status];
+        }), [[true, "Gatekeeper offline \u2014 update unavailable"],
+             [true, "Gatekeeper update unavailable \u2014 not configured"],
+             [true, "Gatekeeper unreachable \u2014 showing last good data"]]);
+    await check("0, 1, N and unknown waiting are told apart, each with the button on", () =>
+        [0, 1, 4, null].map(waiting => {
+            const got = see({waiting});
+            return [got.disabled, got.status];
+        }), [[false, "No updates waiting in current apt lists"], [false, "1 update waiting"],
+             [false, "4 updates waiting"], [false, "Waiting count unknown"]]);
+    await check("the age of the apt lists is shown with the count, and zero is called possibly stale", () => {
+        const got = see({waiting: 0}).detail;
+        return [got.includes("Apt lists are 1h 00m 00s old."), got.includes("can be stale")];
+    }, [true, true]);
+    await check("starting and running show elapsed time and the step, never a percentage", () =>
+        ["starting", "running"].map(state => {
+            const got = running(state);
+            return [got.disabled, got.label.endsWith(state.toUpperCase() + "\u2026"),
+                    got.progress.includes("Elapsed 1m 15s"),
+                    got.progress.includes("current step: apt-get -y full-upgrade"),
+                    got.progress.includes("\u2713 apt-get update"),
+                    /[0-9]\s*%|percent complete/.test(got.status + got.detail + got.progress)];
+        }), [[true, true, true, true, true, false], [true, true, true, true, true, false]]);
+    await check("before gatekeeper reports the job, the elapsed time runs from the press", () => {
+        const got = see({startingAt: NOW - 9000});
+        return [got.disabled, got.progress];
+    }, [true, "Elapsed 0m 09s \u00b7 starting"]);
+    await check("another gatekeeper action keeps it off", () => see({busy: true, waiting: 2}).disabled, true);
+    await check("done, failed and unknown outcomes are each shown as what they are", () => {
+        const job = state => ({state, started_at: 100, finished_at: 107, upgradable_after: state === "done" ? 0 : null,
+                               reboot_required: false});
+        return [see({job: job("done")}).progress, see({job: job("failed")}).progress,
+                see({job: {state: "unknown", stale: true}}).progress.startsWith("Last update outcome UNKNOWN")];
+    }, ["Last update done \u00b7 took 0m 07s \u00b7 updates still waiting: 0 \u00b7 reboot required: no.",
+        "Last update failed \u00b7 took 0m 07s \u00b7 updates still waiting: unknown \u00b7 reboot required: no.",
+        true]);
+    await check("a required reboot is surfaced on its own, never done by the update", () => {
+        const got = see({rebootRequired: true,
+                         job: {state: "done", started_at: 1, finished_at: 2, reboot_required: true}});
+        return [got.detail.includes("offered separately below, never done by the update"),
+                got.progress.includes("reboot required: YES (offered separately, not done)")];
+    }, [true, true]);
+
+    await check("both buttons always carry the same state, label and title", () => {
+        const ui = page_ui();
+        return [{waiting: 2}, {online: false}, {job: {state: "running"}}, {busy: false, job: null}].map(extra => {
+            ui.ready(extra);
+            const [top, card] = ui.both();
+            return JSON.stringify(top) === JSON.stringify(card);
+        });
+    }, [true, true, true, true]);
+    await check("either button asks once, then sends exactly the one allowlisted action", async () => {
+        const got = [];
+        for (const id of ["gk-update-top", "gk-update-all"]) {
+            const ui = page_ui();
+            ui.ready({waiting: 2});
+            await ui.click(id);
+            got.push([ui.els.control.asked.length, ui.els.control.posts]);
+        }
+        return got;
+    }, [1, 2].map(() => [1, [["/api/gatekeeper/action", {action: "update-everything"}]]]));
+    await check("the confirm names the count and list age, and asks for no passkey per press", async () => {
+        const ui = page_ui();
+        ui.els.control.answer = false;
+        ui.ready({waiting: 3});
+        await ui.click("gk-update-top");
+        const text = ui.els.control.asked[0];
+        return [text.includes("3 updates are waiting"), text.includes("(lists 1h 00m 00s old)"),
+                text.includes("does NOT reboot"), text.includes("no extra passkey prompt"),
+                text.includes("WARNING"), ui.els.control.posts.length];
+    }, [true, true, true, true, false, 0]);
+    await check("an unknown previous outcome is repeated in the confirm", async () => {
+        const ui = page_ui();
+        ui.els.control.answer = false;
+        ui.ready({job: {state: "unknown", stale: true}});
+        await ui.click("gk-update-all");
+        return ui.els.control.asked[0].includes("WARNING: the previous update outcome is UNKNOWN");
+    }, true);
+    await check("a disabled button sends nothing, and neither does a second press while one starts", async () => {
+        const off = page_ui();
+        off.ready({online: false});
+        await off.click("gk-update-top");
+        const ui = page_ui();
+        let release;
+        ui.els.control.held = new Promise(resolve => { release = resolve; });
+        ui.ready({waiting: 1});
+        const first = ui.click("gk-update-top");
+        const during = ui.both().map(b => [b[0], b[1]]);
+        await ui.click("gk-update-all");
+        release();
+        await first;
+        return [off.els.control.asked.length + off.els.control.posts.length, during,
+                ui.els.control.posts.length];
+    }, [0, [[true, "UPDATE GATEKEEPER \u2014 STARTING\u2026"], [true, "UPDATE GATEKEEPER \u2014 STARTING\u2026"]], 1]);
+    console.log("done\tyes\tyes");
+})();
+JS
+    t_eq "the UPDATE GATEKEEPER checks ran to the end" "$?" 0
+    t_has "every UPDATE GATEKEEPER check reported" "$(<"${T_TMP}/gk-update")" $'done\tyes\tyes'
+    while IFS=$'\t' read -r name got want; do
+        t_eq "${name}" "${got}" "${want}"
+    done <"${T_TMP}/gk-update"
 fi
 
 #===============================================================================

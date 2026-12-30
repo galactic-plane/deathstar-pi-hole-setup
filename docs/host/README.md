@@ -195,11 +195,11 @@ says nothing about a real Pi or appliance**.
 | Suite | Covers |
 |---|---|
 | `audit` | `pi-audit.sh`: vitals, firewall, hardening, encryption, Bridge and add-ons, watchdog, unlock allowlist, image scan coverage, age limits |
-| `bridge` | Versions tab, image monitor, honest unknown states, model calls, announcements, Cast, HTTPS with stalled clients |
+| `bridge` | Versions tab and its cache refresh, image monitor, honest unknown states, model calls, announcements, Cast, HTTPS with stalled clients |
 | `cleanup` | The Bridge's Cleanup: allowlist, dry run, what each category may remove |
 | `command` | Command tab, enrollment proxy, local builds and the Fing derivative, orphan watchdog, page logs and layout, Prometheus rules |
 | `firewall` | UFW rules kept across the reset, and the stale port 3000 rule |
-| `gatekeeper` | API token, source and throttle checks, one allowlist across tab, API, helper and sudoers, enrollment, protected files, update never reboots, the Bridge tab, the appliance fence |
+| `gatekeeper` | API token, source and throttle checks, one allowlist across tab, API, helper and sudoers, enrollment, protected files, update never reboots, the Bridge tab and its update buttons, the appliance fence |
 | `gatekeeper-unlock` | Enrolled devices only, enroll.py, fail-closed database, rate limit, passphrase handling, terminal and outcomes, core status, stalled TLS clients, the page |
 | `integrity` | `integrity-check.sh` itself: exit status, summary, secret rules |
 | `login` | The console autologin guard |
@@ -209,7 +209,7 @@ says nothing about a real Pi or appliance**.
 | `status` | `status.sh` container names, inventory path and verdicts |
 | `suricata` | Cron jobs, log rotation and the first rule load |
 | `swap` | The checked Unbound move, rollback, playbook guard, ntopng rebuilds and package pins, local builds never pulled or pruned |
-| `system` | Journal, SSH X11, Docker log defaults, ModemManager, tools, image scan cron |
+| `system` | Journal, SSH X11, Docker log defaults, ModemManager, tools, image scan and Versions refresh cron |
 | `unlock` | Boot-file guard on an encrypted root; the Ansible version floor and pinned PADD |
 
 - A suite names what it skips when a tool is missing, such as `jq`, `node`, `openssl`, `python3`, `visudo` or

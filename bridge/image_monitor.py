@@ -136,7 +136,7 @@ KNOWN = {
         exposure="host network (LAN device discovery)"),
     "fing-agent-patched": dict(
         kind="local-build",
-        source="local derivative (2026-12-26): FROM fing/fing-agent "
+        source="local derivative (rebuilt 2026-12-30): FROM fing/fing-agent "
                "v1.2.0 pinned sha256:5b9844651285ab58e5d2885a2ba87f2183"
                "b0abb95e2c5cdd7f30a60743d8eef3 + apt-get update/upgrade "
                "(Ubuntu 22.04 packages) + rm "
@@ -145,7 +145,8 @@ KNOWN = {
                "fing/fing-agent:latest reference drifts or apt fixes "
                "land; apt upgrade is date-dependent, tag carries the "
                "build date. Rollback: "
-               "fing-agent-rollback:20261226-prepatch. Residual risk "
+               "fing-agent-patched:candidate-20261226-ndt7removed (previous build) "
+               "and fing-agent-rollback:20261226-prepatch. Residual risk "
                "outside the SBOM: bundled OpenSSL 1.0.2l "
                "(libssl/libcrypto.so.1.0.0 in FingAgent/lib, loaded "
                "via LD_LIBRARY_PATH) is EOL and unscanned -- 0 "
@@ -161,7 +162,7 @@ KNOWN = {
     "deathstar/speedtest-exporter": dict(
         kind="local-build",
         source="local build: ~/internet-monitoring/speedtest-exporter/Dockerfile "
-               "(tzockt v2.1.2 code on python:3.13-alpine, Alpine 3.25.1)",
+               "(tzockt v2.1.2 code on python:3.15.3-alpine, Alpine 3.25.1)",
         exposure="back-tier only, expose 9798, no published port"),
     "deathstar/nmap": dict(
         kind="local-build",

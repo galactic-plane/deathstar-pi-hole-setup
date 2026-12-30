@@ -1,5 +1,6 @@
 # Fixture: the live Pi's ~/internet-monitoring/docker-compose.yml as it runs
-# after the 2026-12-19 upgrades and the 2026-12-23 Grafana and ntfy updates, in
+# after the 2026-12-19 upgrades, the 2026-12-23 Grafana and the 2026-12-30 ntfy
+# updates, in
 # the structure that file really has. All ten monitoring services are defined
 # here by hand and there is no
 # docker-compose.override.yml. What makes it a faithful copy, and what a
@@ -188,7 +189,7 @@ services:
       - back-tier
 
   ntfy:
-    image: binwiederhier/ntfy:v2.39.0
+    image: binwiederhier/ntfy:v2.41.0
     restart: always
     command: ["serve"]
     volumes:

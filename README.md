@@ -10,7 +10,7 @@ Scripts and source for a home-network server on a Raspberry Pi 5: Pi-hole ad-blo
 | [`gatekeeper/`](gatekeeper/README.md) | A second Pi: unlock page for the encrypted root, its enrolled-device database, and a token API for status and a fixed set of maintenance actions | By hand |
 | Optional extras | [Image CVE monitoring](docs/pi/README.md#image-cve-monitoring), [local AI](docs/pi/README.md#local-ai), Tor, netscan, Fing agent | By hand; the audit checks them |
 
-No script here installs the extras. `setup.sh` and `update.sh` only schedule the image scan once you have deployed it, and `remove.sh` can remove those cron jobs.
+No script here installs the extras. Once you have deployed the image scan, `setup.sh` and `update.sh` schedule it, plus a refresh job for the Bridge's Versions cache; `remove.sh` can remove the scan jobs (the refresh job stays with the Bridge).
 
 ![Home lab overview: LAN clients, router, internet and Tailscale; the admin devices (phone, PC, stormtrooper); deathstar.core with Pi-hole and Unbound, the Bridge, the Docker monitoring stack, local AI, Tor and its encrypted root; the gatekeeper appliance with its unlock page and status and control API; and the change process, noting that the gatekeeper unlock was proven end to end on 2026-12-29.](docs/images/home-lab-diagram.png)
 
@@ -20,12 +20,12 @@ This is the house DNS server, so read this first.
 
 | What | Status |
 |---|---|
-| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-29, after a restart): 92 passed, 12 warnings (open image findings among them), 0 failed |
+| The stack on the production Pi 5 (16 GB, 1 TB NVMe, Debian 13) | In production. Last recorded audit (2026-12-30): 92 passed, 12 warnings, 0 failed. **Not an all-clear:** that day's image rescan still found 1 critical and 178 high fixable CVEs (0 known exploited), mostly Grafana, with no newer image tag |
 | Encrypted root | Migrated by hand on 2026-12-21 and proven through several real boots, including an unlock from the owner's phone. `update.sh` passed the scripts' boot-file guard on the Pi on 2026-12-29. No `remove.sh` run is recorded there, and the guard's restore path has only run against fakes |
-| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The Pi's copies were verified byte-identical to `d3ef8f2` on 2026-12-29. No `setup.sh` or `remove.sh` run from them is recorded there |
+| Script changes after the 2026-12-23 deploy | Unit-tested with fake commands. The Pi's copies were verified byte-identical to `d3ef8f2` on 2026-12-29; on 2026-12-30 the image pins and Fing definition were updated there ahead of the merge. The new Versions-refresh scheduling has not run there (that cron job was added by hand). No `setup.sh` or `remove.sh` run from them is recorded there |
 | `bridge/` | Imported byte for byte from the live Pi, where it was built and run. Here it is compile-checked and partly unit-tested; nothing has been deployed from this repository |
 | `gatekeeper/` | Imported byte for byte from the live appliance, which was built by hand. Here it is unit-tested with stand-ins; no script installs it |
-| Gatekeeper actions | "Update Everything" was run live once (EEPROM update reported available: checked only, not staged; no reboot needed). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
+| Gatekeeper actions | **UPDATE GATEKEEPER** run live 2026-12-30: nothing to upgrade, no reboot needed; it only *checks* the EEPROM. The pending EEPROM update (2 Dec 2026) was then applied by hand with a gatekeeper-only reboot, and rpcbind/NFS were [masked](docs/pi/README.md#setting-one-up-by-hand). "CLEAN EVERYTHING" has **not** been run live on the gatekeeper |
 | Unlocking from the gatekeeper page | **Proven once, 2026-12-29:** the owner restarted the Pi, the page unlocked its encrypted root and the Pi was verified healthy. A 2026-12-26 attempt had failed until `ssh -tt` gave `cryptroot-unlock` a terminal. One restart does not prove every reboot, power cut or enrolled device: keep SSH to the initramfs working as the fallback |
 | `./setup.sh` on blank media | Not rehearsed end to end |
 | `./update.sh` on a real older install | One Docker-method run on the production Pi (2026-12-29) exited 0 and found local-build faults. They are fixed, but `update.sh` has **not** been re-run there since. Otherwise unit tests, fixtures and the replica |
@@ -163,7 +163,7 @@ These versions are written once, in [`lib/stack_versions.sh`](deathstar-pi-hole-
 | `ping` | `prom/blackbox-exporter:v0.30.0` |
 | `nodeexp` | `prom/node-exporter:v1.13.1` |
 | `alertmanager` | `prom/alertmanager:v0.35.1` |
-| `ntfy` | `binwiederhier/ntfy:v2.39.0` |
+| `ntfy` | `binwiederhier/ntfy:v2.41.0` |
 | `unbound` | `klutchell/unbound:1.26.3` |
 | `suricata` | `jasonish/suricata:8.0.9` |
 | `speedtest` | `miguelndecarvalho/speedtest-exporter:latest@sha256:f1064d49124c7fc45faabb87c6c876a2fd04e92b3dc14d4b871301217ba30fed` |

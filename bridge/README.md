@@ -12,7 +12,7 @@ The Bridge is the web app on the live Pi (`~/network-dashboard`). This folder is
 |------|------------|
 | `app.py` | Server: page, API, passkey login, Cast, admin actions |
 | `index.html` | The page |
-| `versions_tab.py` | Versions and Security tabs |
+| `versions_tab.py` | Versions and Security tabs, and their [cache refresh](../docs/pi/README.md#versions-cache) (thread and cron) |
 | `reactor.py` | Reactor Core |
 | `eye.py` | The Eye |
 | `cleanup.py` | Cleanup on the Overview tab |
