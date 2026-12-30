@@ -1894,10 +1894,10 @@ ds_rollback_images() {
 # Function: ds_local_build_images
 # Prints the known local-build images (DS_LOCAL_BUILD_IMAGE_GLOBS in
 # stack_versions.sh) that are present, each once: the speedtest exporter and
-# its candidate, the nightly scan's nmap and ntopng. None of them exists in a
-# registry, so a cleanup that removed one could not pull it back - and nmap,
-# used only by a "docker run --rm" once a night, looks unused the rest of the
-# time.
+# its candidate, the nightly scan's nmap, ntopng and the Fing agent's patched
+# derivative. None of them exists in a registry, so a cleanup that removed
+# one could not pull it back - and nmap, used only by a "docker run --rm"
+# once a night, looks unused the rest of the time.
 #-------------------------------------------------------------------------------
 ds_local_build_images() {
     local ref

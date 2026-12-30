@@ -204,7 +204,7 @@ says nothing about a real Pi or appliance**.
 | `integrity` | `integrity-check.sh` itself: exit status, summary, secret rules |
 | `login` | The console autologin guard |
 | `migration` | Compose migration on sample files, known local builds and the fresh-install render |
-| `remove` | `remove.sh`: restores, exit status, cron cleanup, encryption untouched |
+| `remove` | `remove.sh`: restores, exit status, cron cleanup, Docker cleanup keeping rollback and local-build images, encryption untouched |
 | `setup` | `setup.sh`: state and resume, prompts, reboots, hardening, `DRY_RUN=1` |
 | `status` | `status.sh` container names, inventory path and verdicts |
 | `suricata` | Cron jobs, log rotation and the first rule load |
