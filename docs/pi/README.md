@@ -649,7 +649,7 @@ The second tab (`GET /api/command`, cached about 30 s). **Family Status** takes 
 | Card | Says |
 |------|------|
 | Exit node | Tailscale advertises it, forwarding and health |
-| Unlock | Gatekeeper services and the enrolled devices, with Enroll, Enable, Disable and Revoke (LAN or tailnet addresses; each asks first). Yellow at best: the live code [still calls the test reboot pending](#bridge-known-gaps). A stale or unreachable gatekeeper is down, its list unknown |
+| Unlock | Gatekeeper services and the enrolled devices, with Enroll, Enable, Disable and Revoke (LAN or tailnet addresses; each asks first). First match wins: not configured, unknown; stale or unreachable, red (its list unknown); a service down, red; service or Tailscale state missing, unknown; Tailscale not running, yellow; list unavailable, unknown; no device enabled, red; otherwise green. It also reports the [unlock proven end to end](#tested-status-and-known-gaps) on 2026-12-29: a fixed record, not a test of today, so keep SSH to the initramfs working |
 | Backup | Green only from a `backup_proof.json` marker (`{"ok": true, "last_success": "YYYY-MM-DD"}`, at most 8 days old, else yellow). A date in `backup_record.json` (`{"last_known": "YYYY-MM-DD"}`) reads yellow, recorded but not live. Neither, a future date or an unreadable file: unknown. Both files stay on the Pi |
 | Updates | Green only when the Pi, the gatekeeper and the containers are proven current; known local builds are counted apart |
 | Clients | Fing devices, named from `known_devices` or make and model; no IP or MAC is sent |
@@ -767,7 +767,6 @@ Minor, accepted for now; fix on the live Pi first, then re-import.
 - Watchdog: earlier busy checks still count after a gap in its runs.
 - A page open in a browser on the Pi itself could send the Bridge a request that skips login, since localhost is trusted.
 - Command tab: a Fing device listed in `ignored_device_ips` is not recognised.
-- Command tab: the Unlock card and its copyable diagnostics still report the unlock test reboot as pending, although it was [proven](#tested-status-and-known-gaps) on 2026-12-29.
 
 ---
 

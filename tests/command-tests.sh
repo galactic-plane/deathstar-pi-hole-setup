@@ -188,9 +188,88 @@ def healthy_world():
     return states(p, *SECTIONS), p["family"]["state"], p["family"]["label"]
 
 
-# Unlock stays yellow (the unlock page's test reboot is pending), backup unknown (no record), power yellow (no UPS)
+# Backup is unknown (no record), power yellow (no UPS)
 attempt("healthy sources: proven sections are green, the unproven ones never are", healthy_world,
-        (["green", "yellow", "unknown", "green", "unknown", "green", "green", "yellow"], "yellow", "Needs attention"))
+        (["green", "green", "unknown", "green", "unknown", "green", "green", "yellow"], "yellow", "Needs attention"))
+
+# pending_test_reboot, unlock_proven, unlock_proven_date
+PROOF = (False, True, "2026-12-29")
+
+
+def proof(unlock):
+    return unlock["pending_test_reboot"], unlock.get("unlock_proven"), unlock.get("unlock_proven_date")
+
+
+def unlock_line(payload):
+    return [line for line in payload["diagnostics"]["text"].splitlines() if line.startswith("Unlock: ")][0]
+
+
+def device(enabled=True):
+    return {"label": "made-up", "ip": "192.0.2.50", "enabled": enabled}
+
+
+def enrolled_with(*devices):
+    return {"ok": True, "count": len(devices), "devices": list(devices)}
+
+
+def proven_unlock():
+    p = build()
+    mixed = build(enrolled=enrolled_with(device(False), device()))
+    return (p["unlock"]["state"], mixed["unlock"]["state"], proof(p["unlock"]),
+            unlock_line(p).endswith("; enrolled=1; pending test reboot=False; unlock proven=2026-12-29"))
+
+
+attempt("a healthy gatekeeper with an enabled enrolled device is green, unlock proven 2026-12-29", proven_unlock,
+        ("green", "green", PROOF, True))
+
+
+def unreadable_enrolled():
+    answers = [build(enrolled={"ok": False, "count": None, "devices": []}),
+               build(enrolled=dict(enrolled_with(device()), stale=True))]
+    return [(p["unlock"]["state"], p["unlock"]["enrolled"]["ok"], proof(p["unlock"])) for p in answers]
+
+
+attempt("an unavailable or stale enrolled list is unknown, never green on the past proof", unreadable_enrolled,
+        [("unknown", False, PROOF)] * 2)
+
+
+def nobody_enabled():
+    answers = [build(enrolled=enrolled_with()), build(enrolled=enrolled_with(device(False), device(False)))]
+    return [(p["unlock"]["state"], p["family"]["state"]) for p in answers]
+
+
+attempt("an empty or all-disabled enrolled list is red, and so is the family", nobody_enabled, [("red", "red")] * 2)
+
+
+def health_still_decides():
+    def gatekeeper(unlock="active", api="active", ts="Running"):
+        return {"ok": True, "configured": True, "tailscale": {"state": ts} if ts else {},
+                "software": {"services": {"gatekeeper-unlock": unlock, "gatekeeper-api": api} if unlock else {}}}
+    cases = [{"ok": False, "configured": True, "error": "unreachable"}, {"ok": False, "configured": False},
+             gatekeeper(unlock="inactive"), gatekeeper(api="failed"), gatekeeper(ts="Stopped"),
+             gatekeeper(unlock=None), gatekeeper(ts=None), OSError("down")]
+    answers = [build(gatekeeper=g)["unlock"] for g in cases]
+    return [u["state"] for u in answers], [proof(u) for u in answers] == [PROOF] * len(cases)
+
+
+attempt("the past proof never overrides a down, unreachable, stopped or unreported gatekeeper", health_still_decides,
+        (["red", "unknown", "red", "red", "yellow", "unknown", "unknown", "unknown"], True))
+
+
+def failed_unlock_check():
+    def boom(*args):
+        raise RuntimeError("made up")
+    real, ct._unlock = ct._unlock, boom
+    try:
+        p = build()
+    finally:
+        ct._unlock = real
+    return (p["unlock"]["state"], p["unlock"]["detail"], proof(p["unlock"]),
+            unlock_line(p).endswith("; pending test reboot=False; unlock proven=2026-12-29"))
+
+
+attempt("a failed unlock check is unknown and still records the proof", failed_unlock_check,
+        ("unknown", "Unlock check failed", PROOF, True))
 
 
 def everything_dead():
@@ -1003,6 +1082,20 @@ const REPLIES = [
         w.renderGkJob({state: "unknown", stale: true, previous_state: "running"}, {});
         return [starting, w.els["gk-update-job"].innerHTML.includes("outcome not proven")];
     }, [[true, true], true]);
+
+    await check("the Unlock card shows the proof and its date, and never guesses one", () => {
+        const w = load(file, ["renderCommand", "cmdObj", "cmdArr", "cmdVal", "cmdNum", "cmdBool", "cmdWhen",
+            "cmdStateKind", "cmdBadge", "cmdDot", "cmdItemParts", "cmdListHtml", "cmdScalarRows", "cmdDetailRow",
+            "cmdFamilyLabel", "kvRow", "esc"], `
+const els = new Proxy({}, {get: (t, k) => t[k] || (t[k] = {textContent: "", innerHTML: ""})});
+const $ = id => els[id], fmt = String, dateStr = String;
+let commandRenderSig = "";`);
+        return [{unlock_proven: true, unlock_proven_date: "2026-12-29", pending_test_reboot: false},
+                {pending_test_reboot: true}, {}].map(unlock => {
+            w.renderCommand({unlock});
+            return /<span>Unlock proven<\/span><b>([^<]*)<\/b>/.exec(w.els["cmd-unlock"].innerHTML)[1];
+        });
+    }, ["yes — end to end 2026-12-29", "no — test reboot still pending", "UNKNOWN"]);
 
     const tab = page.slice(page.indexOf('<div id="tab-command"'));
     const css = page.slice(page.indexOf("#tab-command{color-scheme"), page.indexOf("</style>"));

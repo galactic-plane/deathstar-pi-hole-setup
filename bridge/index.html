@@ -3970,7 +3970,9 @@ function renderCommand(d, errMsg){
     kvRow("Gatekeeper API reachable", cmdBool(unlock.gatekeeper_api_ok)) +
     kvRow("Unlock service", svc) +
     kvRow("Enrolled devices", enrolled.ok === false ? "UNKNOWN — list unavailable" : cmdNum(enrolled.count)) +
-    kvRow("Pending test reboot", unlock.pending_test_reboot === true ? "YES — still to prove with Daniel present"
+    kvRow("Unlock proven", unlock.unlock_proven === true
+          ? "yes — end to end" + (unlock.unlock_proven_date ? " " + unlock.unlock_proven_date : "")
+          : unlock.pending_test_reboot === true ? "no — test reboot still pending"
           : unlock.pending_test_reboot === false ? "no" : "UNKNOWN") +
     cmdDetailRow("Detail", unlock.detail);
   const devices = cmdArr(enrolled.devices);

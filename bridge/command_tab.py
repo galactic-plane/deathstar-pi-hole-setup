@@ -29,6 +29,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 _CACHE_SECONDS = 30
+# Daniel restarted deathstar.core 2026-12-29 and the gatekeeper
+# unlock page unlocked the encrypted root end to end (B-041 fix
+# proven). Historical fact; current health still decides state.
+_UNLOCK_PROVEN_DATE = "2026-12-29"
 _cache = {"at": 0, "data": None}
 _lock = threading.Lock()
 
@@ -210,7 +214,9 @@ def _unlock(gk_mod, gk):
            "unlock_service": "unknown", "api_service": "unknown",
            "tailscale_state": "unknown",
            "enrolled": {"ok": False, "count": None, "devices": []},
-           "pending_test_reboot": True,
+           "pending_test_reboot": False,
+           "unlock_proven": True,
+           "unlock_proven_date": _UNLOCK_PROVEN_DATE,
            "detail": "Gatekeeper status unavailable"}
     # Enrolled allowlist is independent of status: try it even if the
     # status payload failed, and treat 404/errors as unknown.
@@ -262,15 +268,31 @@ def _unlock(gk_mod, gk):
         out["detail"] = ("Unlock services active; gatekeeper Tailscale "
                          "state: %s" % out["tailscale_state"])
     else:
-        # Never green yet: the deliberate test reboot through the
-        # unlock page is still pending, so the path is unproven.
-        out["state"] = "yellow"
-        enrolled_note = ("%d enrolled device(s)" % out["enrolled"]["count"]
-                         if out["enrolled"]["ok"]
-                         else "enrolled list unavailable")
-        out["detail"] = ("Unlock and API services active, %s; test "
-                         "reboot through the unlock page still pending"
-                         % enrolled_note)
+        # Proven end to end 2026-12-29 (Daniel restarted the core
+        # and the unlock page unlocked it), so healthy gatekeeper
+        # reads green -- but only with a readable enrolled list
+        # holding at least one enabled device. Unknown/empty
+        # enrollment is never an all-clear.
+        if not out["enrolled"]["ok"]:
+            out["state"] = "unknown"
+            out["detail"] = ("Unlock and API services active and "
+                             "unlock proven end to end %s, but the "
+                             "enrolled list is unavailable"
+                             % _UNLOCK_PROVEN_DATE)
+        elif not any(dev.get("enabled")
+                     for dev in out["enrolled"]["devices"]):
+            out["state"] = "red"
+            out["detail"] = ("Unlock and API services active and "
+                             "unlock proven end to end %s, but no "
+                             "enrolled device is enabled"
+                             % _UNLOCK_PROVEN_DATE)
+        else:
+            out["state"] = "green"
+            out["detail"] = ("Unlock and API services active, "
+                             "%d enrolled device(s); unlock proven "
+                             "end to end %s"
+                             % (out["enrolled"]["count"],
+                                _UNLOCK_PROVEN_DATE))
     return out
 
 
@@ -979,11 +1001,12 @@ def _diagnostics(p):
             len(ex["health"])),
         "Unlock: %s; gatekeeper api ok=%s; unlock service=%s; "
         "api service=%s; tailscale=%s; enrolled=%s; "
-        "pending test reboot=%s" % (
+        "pending test reboot=%s; unlock proven=%s" % (
             un["state"], un["gatekeeper_api_ok"], un["unlock_service"],
             un["api_service"], un["tailscale_state"],
             un["enrolled"]["count"] if un["enrolled"]["ok"] else "unknown",
-            un["pending_test_reboot"]),
+            un["pending_test_reboot"],
+            un.get("unlock_proven_date") or un.get("unlock_proven")),
         "Backup: %s; proof=%s; marker present=%s; last known=%s; "
         "age_days=%s; next_due=%s" % (
             bk["state"], bk.get("proof_state"), bk["marker_present"],
@@ -1061,7 +1084,9 @@ def _build():
         "unlock_service": "unknown", "api_service": "unknown",
         "tailscale_state": "unknown",
         "enrolled": {"ok": False, "count": None, "devices": []},
-        "pending_test_reboot": True, "detail": "Unlock check failed"}
+        "pending_test_reboot": False, "unlock_proven": True,
+        "unlock_proven_date": _UNLOCK_PROVEN_DATE,
+        "detail": "Unlock check failed"}
     backup = _section(_backup) or {
         "state": "unknown", "marker_present": False,
         "proof_state": "check-failed", "last_known": None,
